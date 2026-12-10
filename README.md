@@ -62,7 +62,7 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 |---|---|
 | Plain file | `name.ext` |
 | Copy N | `name (N).ext`: one space, then a positive number without leading zeros in parentheses, before the last extension (`archive.tar (1).gz`, `README (1)`, `.gitignore (1)`) |
-| Group | A plain name and its copies in one folder; at least two files, so a lone `Paper (2001).md` or `Report (1).pdf` is not a group |
+| Group | A plain name and its copies in one folder, compared ignoring case (`Notes.md` and `notes (1).md` are one group); at least two files, so a lone `Paper (2001).md` or `Report (1).pdf` is not a group |
 | Ladder | The copy numbers present in a group |
 | Kept copy | The highest-numbered copy, `(max)` |
 
@@ -73,14 +73,14 @@ A group is **clear** with no yellow or red result, **warned** with yellow but no
 | # | Rule | Fails as |
 |---|---|---|
 | 1 | Every group has the same highest copy number | yellow (describes the folder, not a group) |
-| 2 | The ladder is complete: plain file and copies 1 to max, no gaps | red |
+| 2 | The ladder is complete: plain file and copies 1 to max, no gaps, all spelled alike (`a.md` and `A (2).md` are not) | red |
 | 3 | `(max)` is the largest copy in bytes (ties allowed) | red |
 | 4 | `(max)` has at least as many characters as the plain file | red |
 | 5 | `(max)` has at least as many characters as every other copy | red |
 | 6 | `(max)` is the newest copy | red; yellow when it shares its time with a copy of different content |
 | 7 | The newest copy is the largest | red; yellow when copies with different content share the newest time |
 | 8 | No line of another copy is missing from `(max)` | yellow |
-| 9 | Safe to act on: every copy readable, `(max)` not empty, no nested copies (`a (1) (1).md`) | red, never acceptable |
+| 9 | Safe to act on: every copy readable, `(max)` not empty, no nested copies (`a (1) (1).md`), no two files for one copy number (`a (1).md` and `A (1).md` on a case-sensitive file system) | red, never acceptable |
 | 10 | Every folder was listed and none is named like a numbered copy | yellow (numbered folders are reported, never cleaned) |
 
 Rules 4, 5 and 8 apply only to files that decode as UTF-8 text (up to 64 MiB) and show n/a otherwise, for example for PDFs; when other copies are text but `(max)` is not, rules 4 and 5 are red. Characters are Unicode code points; lines are compared exactly, ignoring blank lines, so an edited line counts as missing.

@@ -11,7 +11,7 @@ import hashlib
 import os
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING
 
@@ -61,18 +61,32 @@ class CopyFile:
 class Group:
     """A plain name and its numbered copies in one folder.
 
+    Plain names are compared ignoring case (`str.casefold`) on every file system, so
+    ``a.md``, ``a (1).md`` and ``A (2).md`` are one group.
+
     Attributes:
         folder: Folder holding the group.
-        plain_name: File name of the plain file, whether or not it exists.
-        copies: Files of the group keyed by copy number, ascending; 0 is the plain file.
+        plain_name: File name of the plain file, whether or not it exists. It is spelled like
+            the plain file when there is one, and otherwise like the kept copy without its
+            number.
+        copies: Files of the group keyed by copy number, ascending; 0 is the plain file. When
+            several files share a number, this holds the first of them by name.
         nested: True when a file of this group also belongs to another group, as in
             ``a.md``, ``a (1).md``, ``a (1) (1).md``.
+        spellings: One file name for each spelling of the plain name that the files of `copies`
+            use, in ladder order, such as ``["a.md", "A (2).md"]``; more than one name means the
+            files do not all spell the plain name the same way.
+        slot_collisions: For each copy number that several files claim, such as ``a (1).md`` and
+            ``A (1).md`` on a case-sensitive file system, the names of all of those files,
+            sorted.
     """
 
     folder: Path
     plain_name: str
     copies: dict[int, CopyFile]
     nested: bool
+    spellings: list[str] = field(default_factory=list)
+    slot_collisions: dict[int, list[str]] = field(default_factory=dict)
 
     @property
     def plain_path(self) -> Path:
@@ -214,32 +228,7 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
 
     groups: list[Group] = []
     for folder, names in names_by_folder.items():
-        # Copy numbers per plain name, then the plain file where it exists.
-        numbered: dict[str, dict[int, str]] = defaultdict(dict)
-        for name in names:
-            parsed = parse_copy_name(name)
-            if parsed is not None:
-                plain_name, number = parsed
-                numbered[plain_name][number] = name
-        for plain_name, members in numbered.items():
-            if plain_name in names:
-                members[0] = plain_name
-        # A lone numbered name, with neither a plain file nor another copy, is not a group:
-        # "Paper (2001).md" or "Report (1).pdf" alone duplicates nothing.
-        numbered = {plain: members for plain, members in numbered.items() if len(members) > 1}
-
-        # A file listed in two groups (a copy in one, the plain file of the other) nests both.
-        membership: dict[str, int] = defaultdict(int)
-        for members in numbered.values():
-            for name in members.values():
-                membership[name] += 1
-
-        for plain_name, members in numbered.items():
-            copies = {
-                number: _stat_copy(folder / members[number], number) for number in sorted(members)
-            }
-            nested = any(membership[name] > 1 for name in members.values())
-            groups.append(Group(folder, plain_name, copies, nested))
+        groups += _groups_in_folder(folder, names)
 
     groups.sort(key=lambda group: group.relative_to(root))
     numbered_dirs = [d for d in dirs if parse_copy_name(d.name) is not None]
@@ -282,6 +271,65 @@ def read_content(path: Path) -> FileContent:
         except UnicodeDecodeError:
             text = None
     return FileContent(sha256=digest.hexdigest(), text=text, error=None)
+
+
+def _groups_in_folder(folder: Path, names: set[str]) -> list[Group]:
+    """Group the files of one folder by plain name, ignoring case.
+
+    Args:
+        folder: The folder.
+        names: The names of the files in it.
+
+    Returns:
+        list[Group]: The groups, in no particular order.
+    """
+    # File names per copy number for each casefolded plain name, then the plain files. Names
+    # are visited in sorted order, so the first file of a shared slot is always the same one.
+    plain_files: dict[str, list[str]] = defaultdict(list)
+    numbered: dict[str, dict[int, list[str]]] = defaultdict(lambda: defaultdict(list))
+    spelling_of_copy: dict[str, str] = {}
+    for name in sorted(names):
+        plain_files[name.casefold()].append(name)
+        parsed = parse_copy_name(name)
+        if parsed is not None:
+            plain_name, number = parsed
+            numbered[plain_name.casefold()][number].append(name)
+            spelling_of_copy[name] = plain_name
+    for key, members in numbered.items():
+        if key in plain_files:
+            members[0] = plain_files[key]
+    # A lone numbered name, with neither a plain file nor another copy, is not a group:
+    # "Paper (2001).md" or "Report (1).pdf" alone duplicates nothing.
+    numbered = {
+        key: members
+        for key, members in numbered.items()
+        if sum(len(files) for files in members.values()) > 1
+    }
+
+    # A file listed in two groups (a copy in one, the plain file of the other) nests both.
+    membership: dict[str, int] = defaultdict(int)
+    for members in numbered.values():
+        for files in members.values():
+            for name in files:
+                membership[name] += 1
+
+    groups = []
+    for members in numbered.values():
+        copies = {
+            number: _stat_copy(folder / files[0], number)
+            for number, files in sorted(members.items())
+        }
+        # The spelling of the plain file wins; without one, the kept copy's spelling does.
+        plain_name = members[0][0] if 0 in members else spelling_of_copy[members[max(members)][0]]
+        spellings: dict[str, str] = {}
+        for number, files in sorted(members.items()):
+            spellings.setdefault(files[0] if number == 0 else spelling_of_copy[files[0]], files[0])
+        collisions = {number: files for number, files in sorted(members.items()) if len(files) > 1}
+        nested = any(membership[name] > 1 for files in members.values() for name in files)
+        groups.append(
+            Group(folder, plain_name, copies, nested, list(spellings.values()), collisions)
+        )
+    return groups
 
 
 def _stat_copy(path: Path, number: int) -> CopyFile:

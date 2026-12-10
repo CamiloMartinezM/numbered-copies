@@ -1,6 +1,7 @@
 """Tests for the ten rules, group and folder reports, and accept files."""
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,22 @@ def test_rule2_gap_and_missing_plain_red(tmp_path: Path) -> None:
     assert "(1)" in next(r.detail for r in gap.results if r.rule == 2)
     assert _status(noplain, 2) is Status.RED
     assert _status(noplain, 4) is Status.NA  # no plain file to compare with
+
+
+def test_rule2_differing_spellings_red_and_acceptable(tmp_path: Path) -> None:
+    """Names that differ in case make rule 2 red, naming the spellings; a review can accept it."""
+    _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})
+    _ladder(tmp_path, "A.md", {2: ("abc", 20)})
+
+    report = _evaluate(_group(tmp_path))
+    accepted = _evaluate(_group(tmp_path), accepted=True)
+
+    assert _status(report, 2) is Status.RED
+    assert _detail(report, 2) == "spellings differ: a.md, A (2).md"
+    assert report.verdict is Status.RED
+    assert _status(accepted, 2) is Status.YELLOW
+    assert _status(accepted, 9) is Status.GREEN
+    assert accepted.verdict is Status.YELLOW
 
 
 def test_rule3_kept_copy_smaller_red(tmp_path: Path) -> None:
@@ -145,6 +162,21 @@ def test_nested_group_red(tmp_path: Path) -> None:
 
     for group in scan_folder(tmp_path).groups:
         assert _status(_evaluate(group), 9) is Status.RED
+
+
+def test_two_files_in_one_ladder_slot_red_and_never_acceptable(tmp_path: Path) -> None:
+    """A copy number claimed by two files makes rule 9 red, which a review cannot accept."""
+    _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})
+    # On a case-sensitive file system, `A (1).md` would be a second file for slot 1.
+    group = replace(_group(tmp_path), slot_collisions={1: ["A (1).md", "a (1).md"]})
+
+    report = _evaluate(group)
+    accepted = _evaluate(group, accepted=True)
+
+    assert _status(report, 9) is Status.RED
+    assert "(1): A (1).md, a (1).md" in _detail(report, 9)
+    assert accepted.verdict is Status.RED
+    assert _status(accepted, 9) is Status.RED
 
 
 def test_binary_files_mark_text_rules_na(tmp_path: Path) -> None:
@@ -358,6 +390,19 @@ def _status(report: GroupReport | FolderReport, rule: int) -> Status:
     """
     results = report.results if isinstance(report, GroupReport) else report.global_results
     return next(r.status for r in results if r.rule == rule)
+
+
+def _detail(report: GroupReport, rule: int) -> str:
+    """Return the detail text of one rule in a group report.
+
+    Args:
+        report: Report to look in.
+        rule: Rule number.
+
+    Returns:
+        str: That rule's detail.
+    """
+    return next(r.detail for r in report.results if r.rule == rule)
 
 
 def _uncomment(path: Path, relative: str) -> None:

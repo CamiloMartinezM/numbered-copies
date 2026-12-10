@@ -25,26 +25,28 @@ Sync clients sometimes leave several versions of one file side by side as `name.
 |---|---|
 | Plain file | `name.ext` |
 | Copy N | `name (N).ext`: one space, then a positive number without leading zeros in parentheses, before the last extension as `pathlib` defines it |
-| Group | A plain name and its copies in one folder, with at least two files |
+| Group | A plain name and its copies in one folder, with at least two files; names that differ only in case belong to one group |
 | Ladder | The copy numbers present in a group |
 | Kept copy | The highest-numbered copy, `(max)` |
 | Clear, warned, flagged | A group with no yellow or red result; with yellow but no red; with any red |
 
 A group needs two files because a lone numbered name, such as `Holiday (2001).md` or a single `Report (1).pdf`, duplicates nothing. Counting it would also make year-like names nest real copies (`Budget (2019).md` and `Budget (2019) (1).md` would share a file with a phantom `Budget.md` group).
 
+Plain names are compared with `str.casefold()` on every platform. Windows and macOS file systems and most sync-client folders ignore case, so `Notes.md` and `notes (1).md` are one group, and a Linux folder gets the same groups as a Windows one. A group's plain name is spelled like its plain file; without one, like the kept copy without its number. When the files do not all spell the plain name alike (`a.md`, `a (1).md`, `A (2).md`), rule 2 is red and names the spellings; a person can accept that, and the cleanup then gives the kept copy the plain name's spelling. Two files for one ladder slot (`a (1).md` and `A (1).md`) can exist only on a case-sensitive file system; they make rule 9 red.
+
 ## Rules
 
 | # | Rule | Fails as | Why |
 |---|---|---|---|
 | 1 | Every group has the same highest copy number | yellow | Describes the folder as a whole; it says nothing about any one group |
-| 2 | The ladder is complete: plain file and copies 1 to max | red | A gap or a missing plain file means the history is not the simple one the tool assumes; such files may be distinct documents |
+| 2 | The ladder is complete: plain file and copies 1 to max, all spelled alike | red | A gap or a missing plain file means the history is not the simple one the tool assumes; such files may be distinct documents. Names that differ in case (`a.md`, `A (2).md`) form one group, but the cleanup would respell one of them, so a person looks first |
 | 3 | `(max)` is the largest copy in bytes | red | A smaller latest copy may have lost content |
 | 4 | `(max)` has at least as many characters as the plain file | red | The same check in characters, which UTF-8 byte counts can hide |
 | 5 | `(max)` has at least as many characters as every other copy | red | As rule 4, against every copy |
 | 6 | `(max)` is the newest copy | red; yellow on a tie with different content | The kept copy should be the latest version |
 | 7 | The newest copy is the largest | red; yellow on an ambiguous newest | The latest version should not be smaller than an older one |
 | 8 | No line of another copy is missing from `(max)` | yellow | Lines that only older copies have would be gone after the cleanup; edits look the same, so this warns rather than blocks |
-| 9 | Every copy is readable, `(max)` is not empty, and no file belongs to two groups | red, never acceptable | Without these, no decision is safe |
+| 9 | Every copy is readable, `(max)` is not empty, no file belongs to two groups, and no two files share a copy number | red, never acceptable | Without these, no decision is safe |
 | 10 | Every folder was listed and none is named like a copy | yellow | An unlistable folder makes the report incomplete; numbered folders are out of scope |
 
 Rules 4, 5 and 8 compare UTF-8 text (up to 64 MiB) and are n/a otherwise. If other copies are text but `(max)` is not, rules 4 and 5 are red: a readable note replaced by unreadable bytes must not pass. When a copy cannot be read, rules 3 to 8 are n/a for that group and rule 9 explains why, so no comparison rests on missing data.

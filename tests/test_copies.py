@@ -116,6 +116,68 @@ def test_scan_marks_nested_groups(tmp_path: Path) -> None:
     assert not groups["b.md"].nested
 
 
+def test_scan_groups_names_that_differ_in_case(tmp_path: Path) -> None:
+    """Plain names are compared ignoring case, so one group collects every spelling."""
+    _write(tmp_path / "a.md", "a0")
+    _write(tmp_path / "a (1).md", "a1")
+    _write(tmp_path / "A (2).md", "a22")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "a.md"
+    assert sorted(group.copies) == [0, 1, 2]
+    assert group.kept.path == tmp_path / "A (2).md"
+    assert group.spellings == ["a.md", "A (2).md"]
+    assert group.slot_collisions == {}
+
+
+def test_scan_finds_a_plain_file_spelled_differently(tmp_path: Path) -> None:
+    """The group takes the spelling of the plain file that exists."""
+    _write(tmp_path / "Notes.md")
+    _write(tmp_path / "notes (1).md")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "Notes.md"
+    assert sorted(group.copies) == [0, 1]
+
+
+def test_scan_without_plain_file_uses_the_kept_copys_spelling(tmp_path: Path) -> None:
+    """With no plain file, the plain name is the kept copy's name without its number."""
+    _write(tmp_path / "x (1).md")
+    _write(tmp_path / "X (2).md")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "X.md"
+    assert group.spellings == ["x (1).md", "X (2).md"]
+
+
+def test_scan_groups_of_one_spelling_have_one_spelling(tmp_path: Path) -> None:
+    """A group whose files share one spelling lists that spelling once."""
+    _write(tmp_path / "a.md")
+    _write(tmp_path / "a (1).md")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.spellings == ["a.md"]
+
+
+def test_scan_two_files_in_one_ladder_slot_are_recorded(tmp_path: Path) -> None:
+    """Names that differ only in case but are separate files share a slot, which is recorded."""
+    _write(tmp_path / "a.md")
+    if (tmp_path / "A.md").exists():
+        pytest.skip("this file system ignores case, so a.md and A.md cannot both exist")
+    _write(tmp_path / "A.md")
+    _write(tmp_path / "a (1).md")
+    _write(tmp_path / "A (1).md")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.slot_collisions == {0: ["A.md", "a.md"], 1: ["A (1).md", "a (1).md"]}
+    assert sorted(group.copies) == [0, 1]
+
+
 def test_scan_reports_numbered_dirs(tmp_path: Path) -> None:
     """Numbered folders are reported, and files inside them are still scanned."""
     _write(tmp_path / "Folder" / "f.md")

@@ -336,17 +336,18 @@ def _ladder_rule(group: Group) -> RuleResult:
     """Rule 2: the plain file and every copy from 1 to the highest exist.
 
     Missing numbers are counted rather than listed, so a name like ``Scan (20261130).pdf``
-    gives a short message.
+    gives a short message. The files must also spell the plain name alike (``a.md`` and
+    ``A (2).md`` do not), because a cleanup renames the kept copy to the plain name and so
+    changes how it is spelled.
 
     Args:
         group: The group.
 
     Returns:
-        RuleResult: Red when the plain file or a copy number is missing.
+        RuleResult: Red when the plain file or a copy number is missing, or when the files
+            spell the plain name differently.
     """
     missing = group.max_number + 1 - len(group.copies)
-    if missing == 0:
-        return RuleResult(2, Status.GREEN, f"plain file and copies (1) to ({group.max_number})")
     problems = []
     if 0 not in group.copies:
         problems.append("no plain file")
@@ -357,7 +358,11 @@ def _ladder_rule(group: Group) -> RuleResult:
         listed = ", ".join(copy_label(n) for n in gaps)
         more = f" and {missing - shown:,} more" if missing > shown else ""
         problems.append(f"missing {listed}{more}")
-    return RuleResult(2, Status.RED, "; ".join(problems))
+    if len(group.spellings) > 1:
+        problems.append("spellings differ: " + ", ".join(group.spellings))
+    if problems:
+        return RuleResult(2, Status.RED, "; ".join(problems))
+    return RuleResult(2, Status.GREEN, f"plain file and copies (1) to ({group.max_number})")
 
 
 def _size_rule(kept: int, sizes: dict[int, int]) -> RuleResult:
@@ -554,6 +559,12 @@ def _safety_rule(group: Group, unreadable: list[int]) -> RuleResult:
         problems.append(f"({group.max_number}) is empty")
     if group.nested:
         problems.append("a file also belongs to another group (nested copies)")
+    if group.slot_collisions:
+        taken = "; ".join(
+            f"{copy_label(number)}: {', '.join(names)}"
+            for number, names in group.slot_collisions.items()
+        )
+        problems.append(f"two files for one copy number ({taken})")
     if problems:
         return RuleResult(9, Status.RED, "; ".join(problems))
     return RuleResult(9, Status.GREEN, "readable, not empty, not nested")

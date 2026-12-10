@@ -365,6 +365,34 @@ def test_missing_plain_file_group_renames_kept_copy(root: Path, tmp_path: Path) 
     assert (root / "x.md").read_text(encoding="utf-8") == "x22"
 
 
+@pytest.mark.parametrize(
+    ("plain", "first", "kept"),
+    [
+        ("a.md", "a (1).md", "A (2).md"),
+        ("Notes.md", "notes (1).md", "notes (2).md"),
+    ],
+)
+def test_accepted_group_with_differing_spellings_is_cleaned(
+    root: Path, tmp_path: Path, plain: str, first: str, kept: str
+) -> None:
+    """The kept copy ends up under the plain file's spelling, and every copy is backed up."""
+    contents = _growing(3)
+    for name, content, seconds in zip((plain, first, kept), contents, (0, 10, 20), strict=True):
+        path = root / name
+        path.write_text(content, encoding="utf-8", newline="")
+        os.utime(path, ns=(T0 + seconds * 10**9, T0 + seconds * 10**9))
+    report = _check(root, accepted=_accept(root, plain))
+    planned, _ = plan_cleanup(report, skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == [plain]
+    assert (root / plain).read_text(encoding="utf-8") == contents[2]
+    assert sorted(p.name for p in backup.glob("*.md")) == sorted([plain, first, kept])
+
+
 def _growing(count: int, prefix: str = "line") -> list[str]:
     """Return `count` contents where each one adds a line to the previous one.
 
