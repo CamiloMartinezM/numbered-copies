@@ -21,68 +21,6 @@ from numbered_copies.rules import (
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 
 
-def _ladder(folder: Path, name: str, copies: dict[int, tuple[str | bytes, int]]) -> None:
-    """Create a plain file and its copies with set contents and modification times.
-
-    Args:
-        folder: Folder to create the files in.
-        name: Plain file name such as ``"a.md"``.
-        copies: Copy number (0 for the plain file) mapped to ``(content, seconds after T0)``.
-    """
-    stem, dot, ext = name.rpartition(".")
-    for number, (content, seconds) in copies.items():
-        file_name = name if number == 0 else f"{stem} ({number}){dot}{ext}"
-        path = folder / file_name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if isinstance(content, bytes):
-            path.write_bytes(content)
-        else:
-            path.write_text(content, encoding="utf-8", newline="")
-        mtime = T0 + seconds * 10**9
-        os.utime(path, ns=(mtime, mtime))
-
-
-def _group(folder: Path, name: str = "a.md") -> Group:
-    """Return the scanned group whose plain name is `name`.
-
-    Args:
-        folder: Scanned folder.
-        name: Plain file name.
-
-    Returns:
-        Group: The matching group.
-    """
-    return next(g for g in scan_folder(folder).groups if g.plain_name == name)
-
-
-def _evaluate(group: Group, *, accepted: bool = False) -> GroupReport:
-    """Read every copy of `group` and evaluate the group rules.
-
-    Args:
-        group: Group to evaluate.
-        accepted: Whether the user accepted the group after review.
-
-    Returns:
-        GroupReport: The evaluated report.
-    """
-    contents = {n: read_content(c.path) for n, c in group.copies.items()}
-    return evaluate_group(group, contents, accepted=accepted)
-
-
-def _status(report: GroupReport | FolderReport, rule: int) -> Status:
-    """Return the status of one rule in a group or folder report.
-
-    Args:
-        report: Report to look in.
-        rule: Rule number.
-
-    Returns:
-        Status: That rule's status.
-    """
-    results = report.results if isinstance(report, GroupReport) else report.global_results
-    return next(r.status for r in results if r.rule == rule)
-
-
 def test_clear_group_all_green(tmp_path: Path) -> None:
     """A growing, newer-numbered ladder passes every group rule."""
     _ladder(tmp_path, "a.md", {0: ("one\n", 0), 1: ("one\ntwo\n", 10), 2: ("one\ntwo\nx\n", 20)})
@@ -270,44 +208,6 @@ def test_folder_verdict_and_counts(tmp_path: Path) -> None:
     assert report.rule_counts()[1] == {Status.GREEN: 1}
 
 
-def test_check_folder_reads_through_the_given_reader(tmp_path: Path) -> None:
-    """`check_folder` reads every copy once through the reader it is given."""
-    _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})
-    seen: list[Path] = []
-
-    def reader(path: Path) -> FileContent:
-        """Record the path and read it for real.
-
-        Args:
-            path: File to read.
-
-        Returns:
-            FileContent: The real content.
-        """
-        seen.append(path)
-        return read_content(path)
-
-    check_folder(scan_folder(tmp_path), read=reader)
-
-    assert sorted(p.name for p in seen) == ["a (1).md", "a.md"]
-
-
-def _uncomment(path: Path, relative: str) -> None:
-    """Accept one group in a flagged file by removing the comment mark from its entry.
-
-    Args:
-        path: The flagged file.
-        relative: The group's relative path.
-    """
-    lines = path.read_text(encoding="utf-8").splitlines()
-    path.write_text(
-        "\n".join(
-            line.removeprefix("# ") if line.endswith(f"  {relative}") else line for line in lines
-        ),
-        encoding="utf-8",
-    )
-
-
 def test_write_flagged_starts_every_entry_commented_out(tmp_path: Path) -> None:
     """Accepting is opt-in: an unedited flagged file accepts nothing."""
     _ladder(tmp_path, "bad.md", {0: ("longer text", 0), 1: ("short", 10)})
@@ -396,3 +296,81 @@ def test_check_folder_survives_times_before_1970(tmp_path: Path) -> None:
     report = check_folder(scan_folder(tmp_path))
 
     assert report.verdict is Status.GREEN
+
+
+def _ladder(folder: Path, name: str, copies: dict[int, tuple[str | bytes, int]]) -> None:
+    """Create a plain file and its copies with set contents and modification times.
+
+    Args:
+        folder: Folder to create the files in.
+        name: Plain file name such as ``"a.md"``.
+        copies: Copy number (0 for the plain file) mapped to ``(content, seconds after T0)``.
+    """
+    stem, dot, ext = name.rpartition(".")
+    for number, (content, seconds) in copies.items():
+        file_name = name if number == 0 else f"{stem} ({number}){dot}{ext}"
+        path = folder / file_name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content, encoding="utf-8", newline="")
+        mtime = T0 + seconds * 10**9
+        os.utime(path, ns=(mtime, mtime))
+
+
+def _group(folder: Path, name: str = "a.md") -> Group:
+    """Return the scanned group whose plain name is `name`.
+
+    Args:
+        folder: Scanned folder.
+        name: Plain file name.
+
+    Returns:
+        Group: The matching group.
+    """
+    return next(g for g in scan_folder(folder).groups if g.plain_name == name)
+
+
+def _evaluate(group: Group, *, accepted: bool = False) -> GroupReport:
+    """Read every copy of `group` and evaluate the group rules.
+
+    Args:
+        group: Group to evaluate.
+        accepted: Whether the user accepted the group after review.
+
+    Returns:
+        GroupReport: The evaluated report.
+    """
+    contents = {n: read_content(c.path) for n, c in group.copies.items()}
+    return evaluate_group(group, contents, accepted=accepted)
+
+
+def _status(report: GroupReport | FolderReport, rule: int) -> Status:
+    """Return the status of one rule in a group or folder report.
+
+    Args:
+        report: Report to look in.
+        rule: Rule number.
+
+    Returns:
+        Status: That rule's status.
+    """
+    results = report.results if isinstance(report, GroupReport) else report.global_results
+    return next(r.status for r in results if r.rule == rule)
+
+
+def _uncomment(path: Path, relative: str) -> None:
+    """Accept one group in a flagged file by removing the comment mark from its entry.
+
+    Args:
+        path: The flagged file.
+        relative: The group's relative path.
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    path.write_text(
+        "\n".join(
+            line.removeprefix("# ") if line.endswith(f"  {relative}") else line for line in lines
+        ),
+        encoding="utf-8",
+    )

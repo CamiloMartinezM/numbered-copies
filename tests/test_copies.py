@@ -12,24 +12,6 @@ from numbered_copies.copies import parse_copy_name, read_content, scan_folder
 EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
 
 
-def _write(path: Path, content: str | bytes = "x") -> Path:
-    """Create `path` (and its parents) with the given content.
-
-    Args:
-        path: File to create.
-        content: Text (written as UTF-8 with line endings kept as given) or raw bytes.
-
-    Returns:
-        Path: The created file.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(content, bytes):
-        path.write_bytes(content)
-    else:
-        path.write_text(content, encoding="utf-8", newline="")
-    return path
-
-
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
@@ -236,3 +218,21 @@ def test_read_content_large_file_hashes_without_text(
 
     assert content.text is None
     assert content.sha256 == hashlib.sha256(b"0123456789").hexdigest()
+
+
+def _write(path: Path, content: str | bytes = "x") -> Path:
+    """Create `path` (and its parents) with the given content.
+
+    Args:
+        path: File to create.
+        content: Text (written as UTF-8 with line endings kept as given) or raw bytes.
+
+    Returns:
+        Path: The created file.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8", newline="")
+    return path
