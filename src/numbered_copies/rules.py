@@ -395,8 +395,8 @@ def _ladder_rule(group: Group) -> RuleResult:
         listed = ", ".join(copy_label(n) for n in gaps)
         more = f" and {missing - shown:,} more" if missing > shown else ""
         problems.append(f"missing {listed}{more}")
-    if len(group.spellings) > 1:
-        problems.append("spellings differ: " + ", ".join(group.spellings))
+    if len(group.spelling_files) > 1:
+        problems.append("spellings differ: " + ", ".join(group.spelling_files))
     if problems:
         return RuleResult(2, Status.RED, "; ".join(problems))
     return RuleResult(2, Status.GREEN, f"plain file and copies (1) to ({group.max_number})")

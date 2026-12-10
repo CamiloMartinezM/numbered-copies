@@ -11,7 +11,7 @@ import hashlib
 import os
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Literal
 
@@ -93,9 +93,9 @@ class Group:
             name in the same folder, or the other way round, as in ``a.md``, ``a (1).md``,
             ``a (1) (1).md``. The file between them need not exist: ``a.md``, ``a (1).md``,
             ``a (2) (1).md`` and ``a (2) (2).md`` nest the groups of ``a.md`` and ``a (2).md``.
-        spellings: One file name for each spelling of the plain name that the files of `copies`
-            use, in ladder order, such as ``["a.md", "A (2).md"]``; more than one name means the
-            files do not all spell the plain name the same way.
+        spelling_files: The name of the first file for each distinct spelling of the plain name
+            among the files of `copies`, in ladder order, such as ``["a.md", "A (2).md"]``; more
+            than one name means the files do not all spell the plain name the same way.
         slot_collisions: For each copy number that several files claim, such as ``a (1).md`` and
             ``A (1).md`` on a case-sensitive file system, the names of all of those files,
             sorted.
@@ -105,8 +105,8 @@ class Group:
     plain_name: str
     copies: dict[int, CopyFile]
     nested: bool
-    spellings: list[str] = field(default_factory=list)
-    slot_collisions: dict[int, list[str]] = field(default_factory=dict)
+    spelling_files: list[str]
+    slot_collisions: dict[int, list[str]]
 
     @property
     def plain_path(self) -> Path:
@@ -421,9 +421,10 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
             number: _stat_copy(folder / files[0], number)
             for number, files in sorted(members.items())
         }
-        spellings: dict[str, str] = {}
+        file_of_spelling: dict[str, str] = {}
         for number, files in sorted(members.items()):
-            spellings.setdefault(files[0] if number == 0 else spelling_of_copy[files[0]], files[0])
+            spelling = files[0] if number == 0 else spelling_of_copy[files[0]]
+            file_of_spelling.setdefault(spelling, files[0])
         collisions = {number: files for number, files in sorted(members.items()) if len(files) > 1}
         groups.append(
             Group(
@@ -431,7 +432,7 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
                 plain_names[key],
                 copies,
                 key in nested_keys,
-                list(spellings.values()),
+                list(file_of_spelling.values()),
                 collisions,
             )
         )

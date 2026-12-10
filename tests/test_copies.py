@@ -215,7 +215,7 @@ def test_scan_groups_names_that_differ_in_case(tmp_path: Path) -> None:
     assert group.plain_name == "a.md"
     assert sorted(group.copies) == [0, 1, 2]
     assert group.kept.path == tmp_path / "A (2).md"
-    assert group.spellings == ["a.md", "A (2).md"]
+    assert group.spelling_files == ["a.md", "A (2).md"]
     assert group.slot_collisions == {}
 
 
@@ -238,7 +238,7 @@ def test_scan_without_plain_file_uses_the_kept_copys_spelling(tmp_path: Path) ->
     (group,) = scan_folder(tmp_path).groups
 
     assert group.plain_name == "X.md"
-    assert group.spellings == ["x (1).md", "X (2).md"]
+    assert group.spelling_files == ["x (1).md", "X (2).md"]
 
 
 def test_scan_groups_of_one_spelling_have_one_spelling(tmp_path: Path) -> None:
@@ -248,7 +248,7 @@ def test_scan_groups_of_one_spelling_have_one_spelling(tmp_path: Path) -> None:
 
     (group,) = scan_folder(tmp_path).groups
 
-    assert group.spellings == ["a.md"]
+    assert group.spelling_files == ["a.md"]
 
 
 def test_scan_two_files_in_one_ladder_slot_are_recorded(tmp_path: Path) -> None:
