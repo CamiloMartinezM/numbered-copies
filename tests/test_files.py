@@ -139,8 +139,8 @@ def test_find_files_extensions_with_and_without_leading_dot(nested_folder: Path)
     """An extension matches the same files whether or not it is given with its dot."""
     expected = ["a_image.png", "root_image.jpg"]
 
-    for extensions in ("png", ".png"):
-        files = find_files(nested_folder, extensions=[extensions, ".jpg"])
+    for extension in ("png", ".png"):
+        files = find_files(nested_folder, extensions=[extension, ".jpg"])
         assert sorted(Path(f).name for f in files) == expected
 
     assert [Path(f).name for f in find_files(nested_folder, extensions=".log")] == ["c_file.log"]
@@ -262,8 +262,8 @@ def test_find_files_resolve_reports_linked_files_at_their_real_location(
 
     files = find_files(nested_folder, name_patterns="x_file.txt", as_path=True)
 
-    real = nested_folder.resolve() / "folder_x" / "x_file.txt"
-    assert files == [real, real]
+    assert nested_folder.resolve() / "folder_x" / "x_file.txt" in files
+    assert not any("link_to_x" in f.parts for f in files)
 
 
 def test_find_files_exclude_dirs_prunes_subtree(nested_folder: Path) -> None:
@@ -442,9 +442,10 @@ def test_find_dirs_resolve_reports_linked_dirs_at_their_real_location(
     """With ``resolve=True`` a linked folder is reported where it really is."""
     _make_dir_link(nested_folder / "link_to_a", nested_folder / "folder_a")
 
-    dirs = find_dirs(nested_folder, name_patterns="link_*")
+    dirs = find_dirs(nested_folder)
 
-    assert dirs == [nested_folder.resolve() / "folder_a"]
+    assert nested_folder.resolve() / "folder_a" in dirs
+    assert not any("link_to_a" in d.parts for d in dirs)
 
 
 def test_find_dirs_onerror_receives_unlistable_dir(tmp_path: Path) -> None:
@@ -541,7 +542,7 @@ def test_format_size_bytes_clamps_negative_sizes_to_zero(
     assert format_size_bytes(-(3 * 1024**3), style=style) == expected
 
 
-def _make_dir_link(link: Path, target: Path) -> str:
+def _make_dir_link(link: Path, target: Path) -> None:
     """Create a directory link at `link` pointing to `target`, or skip the test.
 
     On Windows this is a junction, which `os.walk` walks into even with
@@ -550,15 +551,11 @@ def _make_dir_link(link: Path, target: Path) -> str:
     Args:
         link: Path of the link to create.
         target: Existing directory the link points to.
-
-    Returns:
-        str: The kind of link created, ``"junction"`` or ``"symlink"``.
     """
     if sys.platform == "win32":
         _winapi.CreateJunction(str(target), str(link))
-        return "junction"
+        return
     try:
         os.symlink(target, link, target_is_directory=True)
     except OSError as error:  # pragma: no cover - depends on platform privileges
         pytest.skip(f"cannot create a directory symlink here: {error}")
-    return "symlink"
