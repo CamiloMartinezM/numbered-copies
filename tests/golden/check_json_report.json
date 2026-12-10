@@ -111,6 +111,7 @@
           "size": 10,
           "mtime_ns": 1700000000000000000,
           "sha256": "a2a3e2329e28d2ab35527808e18931b65effba670fb7b56ef28b7efef5ed4474",
+          "kind": "text",
           "characters": 10,
           "error": null
         },
@@ -120,6 +121,7 @@
           "size": 20,
           "mtime_ns": 1700000010000000000,
           "sha256": "c1453a804975e6ccf9bbd7c824fc5faa3f54aee353bf388dec72a8b1c3d65f5e",
+          "kind": "text",
           "characters": 20,
           "error": null
         },
@@ -129,6 +131,7 @@
           "size": 32,
           "mtime_ns": 1700000020000000000,
           "sha256": "7c392720d115df83a2d863811e1b23409fe864825b9f34e4a225efc8cb63c01f",
+          "kind": "text",
           "characters": 32,
           "error": null
         }
@@ -188,6 +191,7 @@
           "size": 7,
           "mtime_ns": 1700000000000000000,
           "sha256": "c3964bb3b70a957ec9b233c7dd3653f6ba17701ab00facf88ae1393dc6155577",
+          "kind": "text",
           "characters": 7,
           "error": null
         },
@@ -197,6 +201,7 @@
           "size": 32,
           "mtime_ns": 1700000010000000000,
           "sha256": "7c6271c1dbf15597ca36d9a295ce759b0c4f0bb9cf9b473b2eb17259a04f4318",
+          "kind": "text",
           "characters": 32,
           "error": null
         }
@@ -256,6 +261,7 @@
           "size": 16,
           "mtime_ns": 1700000000000000000,
           "sha256": "d9c9bcbbba3f78d5acb0e0223861c44f79e918c161d4ea7b571f5cc6df50797f",
+          "kind": "binary",
           "characters": null,
           "error": null
         },
@@ -265,6 +271,7 @@
           "size": 24,
           "mtime_ns": 1700000010000000000,
           "sha256": "f731c2528f4184b386555de339aeb78f1f0908532be04e6bfe1ec790f5f50da9",
+          "kind": "binary",
           "characters": null,
           "error": null
         },
@@ -274,6 +281,7 @@
           "size": 32,
           "mtime_ns": 1700000020000000000,
           "sha256": "9656be35bd353ebedd79d7d24a14df408ef96b99fb4e4b4542e3bdd56de73134",
+          "kind": "binary",
           "characters": null,
           "error": null
         },
@@ -283,6 +291,7 @@
           "size": 40,
           "mtime_ns": 1700000030000000000,
           "sha256": "629f4275ec7728373546c2565e62bc8bfa5577c1d8aa82a340c0436aa5c4eccf",
+          "kind": "binary",
           "characters": null,
           "error": null
         }
@@ -342,6 +351,7 @@
           "size": 11,
           "mtime_ns": 1700000000000000000,
           "sha256": "e49c81e2d2f84e259d40e2fb8192f3bcd198b355184845d76d8f58807d0d78ee",
+          "kind": "text",
           "characters": 11,
           "error": null
         },
@@ -351,6 +361,7 @@
           "size": 18,
           "mtime_ns": 1700000010000000000,
           "sha256": "0184376fe8ba6198da6270d12f993cde57ff76473303aa1215e0b99a67c838d3",
+          "kind": "text",
           "characters": 18,
           "error": null
         }
@@ -410,6 +421,7 @@
           "size": 36,
           "mtime_ns": 1700000000000000000,
           "sha256": "10dd45022dba8587f2e9e5988669573bc2905ff21b3343b623136be4f83b2642",
+          "kind": "text",
           "characters": 36,
           "error": null
         },
@@ -419,6 +431,7 @@
           "size": 7,
           "mtime_ns": 1700000010000000000,
           "sha256": "05e7af01711bc1fd49c9bb2f92dd1b9550e7e2d3183701d0056dbf1955efee5e",
+          "kind": "text",
           "characters": 7,
           "error": null
         }

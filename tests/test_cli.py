@@ -9,6 +9,7 @@ import pytest
 from cyclopts import CycloptsError
 from rich.prompt import Confirm
 
+from numbered_copies import copies
 from numbered_copies.cli import app
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
@@ -79,6 +80,21 @@ def test_check_json_report_fields(root: Path, tmp_path: Path) -> None:
     assert [c["number"] for c in group["copies"]] == [0, 1]
     assert all(len(c["sha256"]) == 64 for c in group["copies"])
     assert {r["rule"] for r in group["results"]} == set(range(2, 10))
+
+
+def test_check_json_report_names_the_kind_of_each_copy(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--json` gives each copy's kind: text, empty, too large or binary."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
+    _ladder(root, "a.md", ["hello\n", "", "x" * 30])
+    (root / "a (3).md").write_bytes(b"\xff\xfe binary")
+    report_path = tmp_path / "report.json"
+
+    _run("check", root, "--json", report_path)
+
+    (group,) = json.loads(report_path.read_text(encoding="utf-8"))["groups"]
+    assert [c["kind"] for c in group["copies"]] == ["text", "empty", "too large", "binary"]
 
 
 def test_check_write_flagged_then_clean_accept(root: Path, tmp_path: Path) -> None:

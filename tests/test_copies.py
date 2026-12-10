@@ -240,6 +240,23 @@ def test_read_content_large_file_hashes_without_text(
     assert content.sha256 == hashlib.sha256(b"0123456789").hexdigest()
 
 
+def test_read_content_names_the_kind_of_each_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Text, binary, empty and too large files each get their own kind; an unread file has none."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
+    big = read_content(_write(tmp_path / "big.md", "0123456789ab"))
+
+    assert read_content(_write(tmp_path / "t.md", "héllo")).kind == "text"
+    assert read_content(_write(tmp_path / "p.pdf", b"%PDF\xff\xfe")).kind == "binary"
+    assert read_content(_write(tmp_path / "n.bin", bytes(4))).kind == "binary"
+    assert read_content(_write(tmp_path / "e.md", b"")).kind == "empty"
+    assert big.kind == "too large"
+    assert big.text is None
+    assert big.sha256 == hashlib.sha256(b"0123456789ab").hexdigest()
+    assert read_content(tmp_path / "missing.md").kind is None
+
+
 def _write(path: Path, content: str | bytes = "x") -> Path:
     """Create `path` (and its parents) with the given content.
 

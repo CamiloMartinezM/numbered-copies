@@ -13,7 +13,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from numbered_copies.files import find_dirs, find_files
 
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "TEXT_SIZE_LIMIT",
+    "ContentKind",
     "CopyFile",
     "FileContent",
     "Group",
@@ -31,13 +32,17 @@ __all__ = [
     "scan_folder",
 ]
 
-# Files larger than this are hashed but not decoded, so text rules treat them as binary.
+# Files larger than this are hashed but not decoded: their kind is "too large".
 TEXT_SIZE_LIMIT = 64 * 1024 * 1024
 
 # A stem ending in " (N)" with N a positive integer without leading zeros.
 _COPY_STEM = re.compile(r"^(?P<stem>.+) \((?P<number>[1-9][0-9]*)\)$")
 
 _HASH_CHUNK = 1024 * 1024
+
+# What a file's content is, for the rules that compare text: UTF-8 text without a NUL byte,
+# binary (a NUL byte, or bytes that are not UTF-8), nothing at all, or above the size limit.
+ContentKind = Literal["text", "binary", "empty", "too large"]
 
 
 @dataclass(frozen=True)
@@ -126,14 +131,18 @@ class FileContent:
 
     Attributes:
         sha256: Hex digest of the bytes, or None if the file could not be read.
-        text: The content decoded as UTF-8 (a leading BOM removed), or None for binary files,
-            files larger than `TEXT_SIZE_LIMIT`, and unreadable files.
+        text: The content decoded as UTF-8 (a leading BOM removed; ``""`` for an empty file), or
+            None for binary files, files larger than `TEXT_SIZE_LIMIT`, and unreadable files.
         error: Why the file could not be read, or None.
+        kind: ``"text"``, ``"binary"`` (a NUL byte, or bytes that are not UTF-8), ``"empty"``,
+            or ``"too large"`` (above `TEXT_SIZE_LIMIT`: hashed, not decoded); None when the
+            file could not be read.
     """
 
     sha256: str | None
     text: str | None
     error: str | None
+    kind: ContentKind | None = None
 
 
 def parse_copy_name(name: str) -> tuple[str, int] | None:
@@ -259,8 +268,8 @@ def read_content(path: Path) -> FileContent:
         path: File to read.
 
     Returns:
-        FileContent: The SHA-256 digest, the text (None for binary or very large files),
-            or the error that stopped the read.
+        FileContent: The SHA-256 digest, the kind of content, the text (None for binary or
+            very large files), or the error that stopped the read.
     """
     digest = hashlib.sha256()
     data: bytes | None = None  # stays None for files above the text-size limit
@@ -275,14 +284,23 @@ def read_content(path: Path) -> FileContent:
     except OSError as error:
         return FileContent(sha256=None, text=None, error=f"{type(error).__name__}: {error}")
 
+    if data is None:
+        return FileContent(sha256=digest.hexdigest(), text=None, error=None, kind="too large")
     text: str | None = None
     # A NUL byte marks binary data, even when every byte is valid UTF-8.
-    if data is not None and b"\x00" not in data:
+    if b"\x00" not in data:
         try:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError:
             text = None
-    return FileContent(sha256=digest.hexdigest(), text=text, error=None)
+    kind: ContentKind
+    if not data:
+        kind = "empty"
+    elif text is None:
+        kind = "binary"
+    else:
+        kind = "text"
+    return FileContent(sha256=digest.hexdigest(), text=text, error=None, kind=kind)
 
 
 def _stat_copy(path: Path, number: int) -> CopyFile:

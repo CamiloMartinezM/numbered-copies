@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from numbered_copies import copies
 from numbered_copies.copies import FileContent, Group, read_content, scan_folder
 from numbered_copies.rules import (
     FolderReport,
@@ -175,6 +176,72 @@ def test_text_plain_file_and_kept_copy_with_nul_byte_is_red(tmp_path: Path) -> N
 
     assert _status(report, 4) is Status.RED
     assert _status(report, 5) is Status.RED
+
+
+def test_empty_older_copy_is_not_a_kind_for_rules_4_and_5(tmp_path: Path) -> None:
+    """An empty plain file next to a binary kept copy is a difference in size, not in content."""
+    _ladder(tmp_path, "Paper.pdf", {0: (b"", 0), 1: (b"%PDF\xff\x00 real bytes", 10)})
+
+    report = _evaluate(_group(tmp_path, "Paper.pdf"))
+
+    assert _status(report, 4) is Status.NA
+    assert _status(report, 5) is Status.NA
+    assert report.verdict is Status.GREEN
+
+
+def test_empty_kept_copy_is_red_for_rule_9_but_not_a_kind_for_rules_4_and_5(
+    tmp_path: Path,
+) -> None:
+    """An empty kept copy next to a binary plain file only fails rule 9."""
+    _ladder(tmp_path, "Paper.pdf", {0: (b"%PDF\xff\x00 real bytes", 0), 1: (b"", 10)})
+
+    report = _evaluate(_group(tmp_path, "Paper.pdf"))
+
+    assert _status(report, 4) is Status.NA
+    assert _status(report, 5) is Status.NA
+    assert _status(report, 9) is Status.RED
+
+
+def test_empty_kept_copy_next_to_text_is_left_out_of_rules_4_5_and_8(tmp_path: Path) -> None:
+    """An empty kept copy is not compared as text, so only rules 3 and 9 report it."""
+    _ladder(tmp_path, "a.md", {0: ("hello\n", 0), 1: ("", 10)})
+
+    report = _evaluate(_group(tmp_path))
+
+    assert [_status(report, rule) for rule in (4, 5, 8)] == [Status.NA] * 3
+    assert _status(report, 3) is Status.RED
+    assert _status(report, 9) is Status.RED
+
+
+def test_too_large_kept_copy_is_not_binary_for_rules_4_5_and_8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text log whose newest copy grew past the size limit is not compared, and not red."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
+    _ladder(tmp_path, "log.txt", {0: ("short\n", 0), 1: ("a much longer log\n", 10)})
+
+    report = _evaluate(_group(tmp_path, "log.txt"))
+
+    for rule in (4, 5, 8):
+        assert _status(report, rule) is Status.NA
+        assert "(1) too large to compare" in _detail(report, rule)
+    assert report.verdict is Status.GREEN
+
+
+def test_too_large_middle_copy_is_named_while_the_rest_is_compared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rules 5 and 8 still compare the copies they can read and name the one they skipped."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
+    _ladder(tmp_path, "log.txt", {0: ("ab\n", 0), 1: ("x" * 20, 10), 2: ("ab\nc\n", 20)})
+
+    report = _evaluate(_group(tmp_path, "log.txt"))
+
+    assert _status(report, 4) is Status.GREEN
+    assert "too large" not in _detail(report, 4)
+    for rule in (5, 8):
+        assert _status(report, rule) is Status.GREEN
+        assert "(1) too large to compare" in _detail(report, rule)
 
 
 def test_rule1_mixed_max_numbers_yellow(tmp_path: Path) -> None:
@@ -378,6 +445,19 @@ def _status(report: GroupReport | FolderReport, rule: int) -> Status:
     """
     results = report.results if isinstance(report, GroupReport) else report.global_results
     return next(r.status for r in results if r.rule == rule)
+
+
+def _detail(report: GroupReport, rule: int) -> str:
+    """Return the detail of one rule in a group report.
+
+    Args:
+        report: Report to look in.
+        rule: Rule number.
+
+    Returns:
+        str: That rule's detail.
+    """
+    return next(r.detail for r in report.results if r.rule == rule)
 
 
 def _uncomment(path: Path, relative: str) -> None:
