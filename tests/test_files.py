@@ -230,6 +230,17 @@ def test_find_files_required_args(nested_folder: Path) -> None:
         find_files(nested_folder)
 
 
+def test_find_files_empty_filter_lists_match_nothing(nested_folder: Path) -> None:
+    """An empty list of extensions or name patterns matches no file, alone or with the other."""
+    assert find_files(nested_folder, extensions=[]) == []
+    assert find_files(nested_folder, name_patterns=[]) == []
+    assert find_files(nested_folder, extensions=[], name_patterns="*") == []
+    assert find_files(nested_folder, extensions="txt", name_patterns=[]) == []
+
+    # A single "*" pattern is not an empty filter: it still finds every file.
+    assert len(find_files(nested_folder, name_patterns="*")) == 9
+
+
 # --- Resolved and unresolved paths, excluded folders, links, and unlistable folders ---------
 
 
