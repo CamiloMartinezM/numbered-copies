@@ -397,17 +397,19 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
     # "Paper (2001).md" or "Report (1).pdf" alone duplicates nothing.
     lone_names: list[str] = []
     for key, members in list(numbered.items()):
-        files = [name for names_of_number in members.values() for name in names_of_number]
-        if len(files) == 1:
+        member_names = [name for slot_names in members.values() for name in slot_names]
+        if len(member_names) == 1:
             if max(members) < _LONE_NUMBER_LIMIT:  # the only number the group has
-                lone_names.append(files[0])
+                lone_names.append(member_names[0])
             del numbered[key]
 
     # The spelling of the plain file wins; without one, the kept copy's spelling does.
-    plain_names = {
-        key: members[0][0] if 0 in members else spelling_of_copy[members[max(members)][0]]
-        for key, members in numbered.items()
-    }
+    plain_names: dict[str, str] = {}
+    for key, members in numbered.items():
+        if 0 in members:
+            plain_names[key] = members[0][0]
+        else:
+            plain_names[key] = spelling_of_copy[members[max(members)][0]]
     # A group whose plain name is a copy name of another group's plain name nests both, as
     # "a (2).md" does inside "a.md", whether or not a file called "a (2).md" exists.
     nested_keys: set[str] = set()
@@ -419,14 +421,18 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
     groups = []
     for key, members in numbered.items():
         copies = {
-            number: _stat_copy(folder / files[0], number)
-            for number, files in sorted(members.items())
+            number: _stat_copy(folder / slot_names[0], number)
+            for number, slot_names in sorted(members.items())
         }
         file_of_spelling: dict[str, str] = {}
-        for number, files in sorted(members.items()):
-            spelling = files[0] if number == 0 else spelling_of_copy[files[0]]
-            file_of_spelling.setdefault(spelling, files[0])
-        collisions = {number: files for number, files in sorted(members.items()) if len(files) > 1}
+        for number, slot_names in sorted(members.items()):
+            spelling = slot_names[0] if number == 0 else spelling_of_copy[slot_names[0]]
+            file_of_spelling.setdefault(spelling, slot_names[0])
+        collisions = {
+            number: slot_names
+            for number, slot_names in sorted(members.items())
+            if len(slot_names) > 1
+        }
         groups.append(
             Group(
                 folder,
@@ -439,7 +445,10 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
         )
     # A file that is also the plain file of a group is accounted for there.
     grouped = {
-        name for members in numbered.values() for files in members.values() for name in files
+        name
+        for members in numbered.values()
+        for slot_names in members.values()
+        for name in slot_names
     }
     return groups, [folder / name for name in lone_names if name not in grouped]
 
