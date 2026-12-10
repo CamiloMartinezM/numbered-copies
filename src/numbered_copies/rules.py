@@ -744,13 +744,15 @@ def _folders_rule(scan: ScanResult) -> RuleResult:
         scan: The scan.
 
     Returns:
-        RuleResult: Yellow when numbered folders exist (they are never cleaned) or folders
-            could not be listed (their files are missing from the report).
+        RuleResult: Yellow when numbered folders exist (the folders are never renamed or
+            merged, and the groups inside them are warned) or folders could not be listed
+            (their files are missing from the report).
     """
     problems = []
     if scan.numbered_dirs:
         count = len(scan.numbered_dirs)
-        problems.append(f"{count} numbered folder{'s' if count != 1 else ''}, not cleaned")
+        folders = f"{count} numbered folder{'s' if count != 1 else ''}"
+        problems.append(f"{folders}, never renamed or merged")
     if scan.unreadable_dirs:
         count = len(scan.unreadable_dirs)
         problems.append(f"{count} folder{'s' if count != 1 else ''} could not be listed")

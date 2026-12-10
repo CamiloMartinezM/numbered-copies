@@ -134,6 +134,25 @@ def test_plan_leaves_groups_inside_numbered_folders_out_unless_included(root: Pa
     ]
 
 
+def test_plan_leaves_accepted_groups_inside_numbered_folders_out_unless_included(
+    root: Path,
+) -> None:
+    """Accepting covers red results, not the warning about where the group is."""
+    _ladder(root / "Projects (1)", "f.md", ["longer text", "short"])
+    _ladder(root, "reviewed.md", ["longer text", "short"])
+    accepted = {**_accept(root, "Projects (1)/f.md"), **_accept(root, "reviewed.md")}
+    report = _check(root, accepted=accepted)
+
+    default, _ = plan_cleanup(report, skip_flagged=False)
+    included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
+
+    assert [p.report.group.relative_to(root) for p in default] == ["reviewed.md"]
+    assert sorted(p.report.group.relative_to(root) for p in included) == [
+        "Projects (1)/f.md",
+        "reviewed.md",
+    ]
+
+
 def test_plan_cleans_the_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> None:
     """When the numbered folder is the scanned folder, its groups are not warned for that."""
     scanned = tmp_path / "Projects (1)"

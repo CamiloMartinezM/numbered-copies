@@ -32,6 +32,7 @@ from numbered_copies.cleanup import (
     apply_cleanup,
     check_backup_dir,
     default_backup_dir,
+    needs_include_warned,
     plan_cleanup,
 )
 from numbered_copies.copies import CopyFile, Group, ScanResult, scan_folder
@@ -193,8 +194,9 @@ def clean(
 ) -> int:
     """Keep each group's highest-numbered copy under the plain name; a dry run unless --apply.
 
-    Clear and accepted groups are cleaned; warned groups only with --include-warned. Any
-    flagged (red) group stops the cleanup unless --skip-flagged leaves flagged groups out.
+    Clear and accepted groups are cleaned; warned groups, and accepted groups inside numbered
+    folders, only with --include-warned. Any flagged (red) group stops the cleanup unless
+    --skip-flagged leaves flagged groups out.
     Every copy is first copied into the backup folder, which also receives a manifest of all
     actions with their SHA-256 hashes.
 
@@ -205,7 +207,8 @@ def clean(
         accept: Accept file from --write-flagged with the entries of reviewed groups
             uncommented; those groups are cleaned despite red results for rules 2 to 7.
         skip_flagged: Clean the groups that are not flagged and leave flagged ones untouched.
-        include_warned: Also clean warned (yellow) groups that were not accepted.
+        include_warned: Also clean warned (yellow) groups that were not accepted, and accepted
+            groups inside numbered folders.
         apply: Actually back up, delete, and rename files.
         yes: Do not ask for confirmation before applying.
         backup_dir: Empty folder outside FOLDER for backups and the manifest; defaults to
@@ -405,12 +408,19 @@ def _print_scan_summary(result: ScanResult) -> None:
 
 
 def _print_numbered_dirs(result: ScanResult) -> None:
-    """Print the numbered folders of a scan, which are reported but never cleaned.
+    """Print the numbered folders of a scan, which are never renamed or merged.
+
+    The groups inside them are warned, so `clean` takes them only with ``--include-warned``.
 
     Args:
         result: The scan.
     """
-    _print_path_list("Numbered folders", "never cleaned", result.numbered_dirs, result.root)
+    _print_path_list(
+        "Numbered folders",
+        "never renamed or merged; groups inside them are cleaned only with --include-warned",
+        result.numbered_dirs,
+        result.root,
+    )
 
 
 def _print_unreadable_dirs(result: ScanResult) -> None:
@@ -539,7 +549,7 @@ def _yellow_message(report: FolderReport, counted: str, *, include_warned: bool)
     """Explain a yellow verdict: where the warnings are and what `clean` does about them.
 
     `--include-warned` is mentioned only for warned groups that a cleanup would otherwise leave
-    out, so not for accepted groups, which are always cleaned.
+    out (`needs_include_warned`), so not for accepted groups outside numbered folders.
 
     Args:
         report: The folder report.
@@ -558,7 +568,7 @@ def _yellow_message(report: FolderReport, counted: str, *, include_warned: bool)
     warnings = f"warnings only ({counted})" + (
         f" and about the folder ({rules})" if folder_rules else ""
     )
-    if all(g.accepted for g in warned):
+    if not any(needs_include_warned(g) for g in warned):
         return f"{warnings}; {acts_on}"
     if include_warned:
         return f"{warnings}; {acts_on} and, as asked, on warned ones"

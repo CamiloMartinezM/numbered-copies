@@ -37,6 +37,7 @@ __all__ = [
     "apply_cleanup",
     "check_backup_dir",
     "default_backup_dir",
+    "needs_include_warned",
     "plan_cleanup",
 ]
 
@@ -98,12 +99,14 @@ def plan_cleanup(
 ) -> tuple[list[PlannedGroup], list[GroupReport]]:
     """Decide which groups to clean and in which order to delete their copies.
 
-    Clear groups and accepted groups are always planned; warned groups only on request.
+    Clear groups and accepted groups are always planned, except an accepted group inside a
+    numbered folder; warned groups are planned only on request (`needs_include_warned`).
 
     Args:
         report: The folder report from `check_folder`.
         skip_flagged: Leave flagged (red) groups out instead of refusing the whole cleanup.
-        include_warned: Also clean warned (yellow) groups that were not accepted.
+        include_warned: Also clean the groups that need it: warned (yellow) groups that were not
+            accepted, and accepted groups inside numbered folders.
 
     Returns:
         tuple[list[PlannedGroup], list[GroupReport]]: The groups to clean and the flagged
@@ -119,11 +122,7 @@ def plan_cleanup(
     for group_report in report.groups:
         if group_report.verdict is Status.RED:
             continue
-        if (
-            group_report.verdict is Status.YELLOW
-            and not group_report.accepted
-            and not include_warned
-        ):
+        if needs_include_warned(group_report) and not include_warned:
             continue
         group = group_report.group
         delete = [
@@ -131,6 +130,30 @@ def plan_cleanup(
         ]
         planned.append(PlannedGroup(group_report, delete, group.kept, group.plain_path))
     return planned, flagged
+
+
+def needs_include_warned(group_report: GroupReport) -> bool:
+    """Say whether `clean` leaves a group out unless ``--include-warned`` is given.
+
+    A warned group needs the option. Accepting a group after a review covers its red results,
+    so an accepted group is cleaned without the option, unless it lies inside a numbered
+    folder: that warning (rule 10) is about where the group is, which the review of its files
+    does not cover. Flagged groups are left out whatever the option says, so they do not need
+    it.
+
+    Args:
+        group_report: The group's check report.
+
+    Returns:
+        bool: True for a warned group that was not accepted, and for any warned group with a
+            rule 10 result; False for clear and flagged groups and for other accepted groups.
+    """
+    if group_report.verdict is not Status.YELLOW:
+        return False
+    in_numbered_folder = any(
+        result.rule == 10 and result.status is Status.YELLOW for result in group_report.results
+    )
+    return in_numbered_folder or not group_report.accepted
 
 
 def default_backup_dir(root: Path, now: datetime) -> Path:

@@ -578,6 +578,56 @@ def test_yellow_verdict_does_not_suggest_include_warned_for_accepted_groups(
     assert "--include-warned" not in verdict
 
 
+def test_yellow_verdict_suggests_include_warned_for_an_accepted_group_in_a_numbered_folder(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Acceptance does not cover the numbered folder, so the option still changes the plan."""
+    _ladder(root / "Projects (1)", "a.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    capsys.readouterr()
+
+    assert _run("check", root, "--accept", flagged) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "plus --include-warned" in verdict
+
+
+def test_clean_leaves_an_accepted_group_in_a_numbered_folder_unless_included(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An accepted group inside a numbered folder is cleaned only with `--include-warned`."""
+    _ladder(root / "Projects (1)", "a.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    capsys.readouterr()
+
+    first = _run(
+        "clean", root, "--accept", flagged, "--apply", "--yes", "--backup-dir", tmp_path / "bk1"
+    )
+    left_alone = sorted(p.name for p in (root / "Projects (1)").iterdir())
+    out = " ".join(capsys.readouterr().out.split())
+    second = _run(
+        "clean",
+        root,
+        "--accept",
+        flagged,
+        "--include-warned",
+        "--apply",
+        "--yes",
+        "--backup-dir",
+        tmp_path / "bk2",
+    )
+
+    assert first == 0
+    assert "Nothing to clean." in out
+    assert left_alone == ["a (1).md", "a.md"]
+    assert second == 0
+    assert [p.name for p in (root / "Projects (1)").iterdir()] == ["a.md"]
+
+
 def test_red_verdict_suggests_accept_for_a_group_that_can_be_accepted(
     root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
 ) -> None:
