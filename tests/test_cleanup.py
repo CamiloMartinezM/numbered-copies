@@ -178,6 +178,20 @@ def test_manifest_exists_while_the_first_group_is_being_handled(
     assert seen == [True]
 
 
+def test_backup_dir_that_is_a_file_is_refused(root: Path, tmp_path: Path) -> None:
+    """A backup path that names an existing file is refused with a message, not a traceback."""
+    paths = _ladder(root, "a.md", _growing(2))
+    not_a_folder = tmp_path / "some-file.txt"
+    not_a_folder.write_text("x", encoding="utf-8")
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+
+    with pytest.raises(CleanupRefusedError, match=r"some-file\.txt"):
+        apply_cleanup(planned, root=root, backup_dir=not_a_folder)
+
+    assert all(p.exists() for p in paths)
+    assert not_a_folder.read_text(encoding="utf-8") == "x"
+
+
 def test_apply_skips_group_changed_since_check(root: Path, tmp_path: Path) -> None:
     """A group edited after the check is skipped untouched; other groups still run."""
     changed = _ladder(root, "a.md", _growing(2))

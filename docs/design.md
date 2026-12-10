@@ -71,7 +71,7 @@ For each group:
 4. The kept copy takes the plain name. It is first located by hash under its own name, the plain name, or any other copy name of the group in its folder, even a number the group never had, because a sync client may already have renamed or renumbered it. Only a file with the kept copy's hash is ever renamed.
 5. The plain name must then hold the kept copy's hash. Every action and the group's outcome go into `manifest.json` in the backup folder, which is written as soon as the folder exists, rewritten after each group, and also written when a run is interrupted.
 
-The backup folder must lie outside the scanned folder and be empty, so backups never mix between runs. A run stops at the first group where something no longer matches; a group that changed before anything was touched is skipped and the run continues.
+The backup folder must lie outside the scanned folder and be missing or an empty folder, so backups never mix between runs. One function checks this; the command runs it before it asks for confirmation, so a bad folder is refused without a question, and `apply_cleanup` runs it again before it creates anything. A run stops at the first group where something no longer matches; a group that changed before anything was touched is skipped and the run continues.
 
 Deleting from the highest number down matters in synced folders. Desktop sync clients may renumber the remaining siblings after a deletion. Removing the higher copies first keeps the plain file's name stable, and the hash checks before every deletion mean a renumbered file is never deleted by mistake.
 

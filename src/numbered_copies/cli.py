@@ -30,6 +30,7 @@ from numbered_copies.cleanup import (
     GroupOutcome,
     PlannedGroup,
     apply_cleanup,
+    check_backup_dir,
     default_backup_dir,
     plan_cleanup,
 )
@@ -234,6 +235,11 @@ def clean(
         if backup_dir is not None
         else default_backup_dir(root, datetime.now(tz=UTC).astimezone())
     )
+    try:
+        check_backup_dir(root, backup)
+    except CleanupRefusedError as error:
+        _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
+        return 2
     deletions = sum(len(p.delete) for p in planned)
     question = (
         f"Back up every copy, delete {deletions} files in {len(planned)} groups, and rename "

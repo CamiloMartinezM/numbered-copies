@@ -107,7 +107,7 @@ The kept copy is always `(max)`; to keep a different copy, handle that group by 
 4. gives the kept copy the plain name, finding it by hash, under any copy number of the group, if the sync client already renamed or renumbered it;
 5. verifies that the plain name now holds the kept copy, and rewrites `manifest.json` in the backup folder with every action and hash.
 
-The backup folder defaults to `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`, must lie outside the scanned folder, and must be empty. A run stops at the first group where a file no longer matches what it expects; an interrupted run (Ctrl+C) still records the current group's actions in the manifest.
+The backup folder defaults to `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`, must lie outside the scanned folder, and must be missing or an empty folder (an existing file is refused). `clean --apply` checks this before it asks for confirmation and exits 2 without changing anything when the folder does not qualify. A run stops at the first group where a file no longer matches what it expects; an interrupted run (Ctrl+C) still records the current group's actions in the manifest.
 
 Exit codes of `clean`: 0 done or dry run, 1 cancelled or a group skipped, 2 refused, 3 stopped part-way.
 

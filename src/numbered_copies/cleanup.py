@@ -33,6 +33,7 @@ __all__ = [
     "GroupOutcome",
     "PlannedGroup",
     "apply_cleanup",
+    "check_backup_dir",
     "default_backup_dir",
     "plan_cleanup",
 ]
@@ -139,6 +140,29 @@ def default_backup_dir(root: Path, now: datetime) -> Path:
     return Path.home() / "numbered-copies-backups" / f"{name}-{now:%Y%m%d-%H%M%S}"
 
 
+def check_backup_dir(root: Path, backup_dir: Path) -> None:
+    """Refuse a backup folder that cannot take a cleanup of `root`.
+
+    The command runs this before it asks for confirmation, and `apply_cleanup` runs it again
+    before it creates anything, so both refuse the same folders.
+
+    Args:
+        root: The scanned folder.
+        backup_dir: The backup folder; it must be missing or an empty folder outside `root`.
+
+    Raises:
+        CleanupRefusedError: If `backup_dir` overlaps `root`, is an existing file, or holds
+            files already.
+    """
+    root_abs, backup_abs = root.resolve(), backup_dir.resolve()
+    if backup_abs.is_relative_to(root_abs) or root_abs.is_relative_to(backup_abs):
+        raise CleanupRefusedError(f"The backup folder must lie outside {root}: {backup_dir}")
+    if backup_dir.exists() and not backup_dir.is_dir():
+        raise CleanupRefusedError(f"The backup folder must be a folder, not a file: {backup_dir}")
+    if backup_dir.exists() and any(backup_dir.iterdir()):
+        raise CleanupRefusedError(f"The backup folder must be empty: {backup_dir}")
+
+
 def apply_cleanup(
     plan: list[PlannedGroup],
     *,
@@ -166,17 +190,13 @@ def apply_cleanup(
         list[GroupOutcome]: One outcome per group handled, in plan order.
 
     Raises:
-        CleanupRefusedError: If `backup_dir` overlaps `root` or holds files already.
+        CleanupRefusedError: If `check_backup_dir` refuses `backup_dir`.
         KeyboardInterrupt: If the run is interrupted, for example with Ctrl+C. The group in
             progress is first recorded in the manifest as ``"stopped"`` with the detail
             ``"interrupted"``. Any other exception that is not an ``OSError`` is recorded and
             re-raised the same way.
     """
-    root_abs, backup_abs = root.resolve(), backup_dir.resolve()
-    if backup_abs.is_relative_to(root_abs) or root_abs.is_relative_to(backup_abs):
-        raise CleanupRefusedError(f"The backup folder must lie outside {root}: {backup_dir}")
-    if backup_dir.exists() and any(backup_dir.iterdir()):
-        raise CleanupRefusedError(f"The backup folder must be empty: {backup_dir}")
+    check_backup_dir(root, backup_dir)
     backup_dir.mkdir(parents=True, exist_ok=True)
 
     recorded: list[dict[str, object]] = []
