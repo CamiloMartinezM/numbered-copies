@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 
 import pytest
-from rich.console import Console
+from rich.console import Console, ConsoleDimensions
 
 from numbered_copies.cli import app
 
@@ -19,8 +19,9 @@ T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 GOLDEN_DIR = Path(__file__).parent / "golden"
 # With this environment variable set to 1, the test rewrites the expected files.
 REWRITE_SWITCH = "UPDATE_GOLDEN"
-# Wide enough that no table cell wraps and the folder line stays on one line.
-RENDER_WIDTH = "200"
+# Wide enough that no table cell wraps and the folder line stays on one line. The height is
+# Rich's default and does not change the output.
+RENDER_SIZE = ConsoleDimensions(width=200, height=25)
 FOLDER_PLACEHOLDER = "<folder>"
 # A local-time stamp as `format_time` writes it, with or without seconds, and what replaces it.
 TIME_STAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?")
@@ -33,21 +34,22 @@ COLOR_CODE = re.compile(r"\x1b\[[0-9;]*m")
 def fixed_rendering(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make Rich draw the same output on every machine.
 
-    The console reads ``COLUMNS`` whenever it needs the width, so the environment fixes it. It
-    reads ``FORCE_COLOR`` and ``TTY_COMPATIBLE`` whenever it asks whether it writes to a
-    terminal, and a terminal gets the progress bar's cursor codes, so those are cleared.
+    The console reads ``FORCE_COLOR`` and ``TTY_COMPATIBLE`` whenever it asks whether it writes
+    to a terminal, and a terminal gets the progress bar's cursor codes, so those are cleared.
 
-    The console also decides two things once, when the CLI is imported. A Windows stdout that
+    The console decides three things once, when the CLI is imported. An exported ``COLUMNS``
+    becomes its fixed width, so setting the variable later has no effect. A Windows stdout that
     is not a console (as under pytest's capture) makes it a legacy Windows console, which draws
     other box characters and one column less. A terminal stdout makes it interactive, which
-    changes how the progress bar leaves the output. Both are switched off on the class.
+    changes how the progress bar leaves the output. The size and both flags are replaced on the
+    class, so the output is the same whatever the shell exports.
 
     Args:
         monkeypatch: Pytest's monkeypatch fixture.
     """
-    monkeypatch.setenv("COLUMNS", RENDER_WIDTH)
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     monkeypatch.delenv("TTY_COMPATIBLE", raising=False)
+    monkeypatch.setattr(Console, "size", property(lambda _self: RENDER_SIZE))
     for flag in ("legacy_windows", "is_interactive"):
         # The class has no such attribute (only instances do), so `raising` must be off.
         monkeypatch.setattr(
@@ -190,6 +192,8 @@ def _transcript(capsys: pytest.CaptureFixture[str], code: int, folder: Path) -> 
 def _report_text(path: Path, folder: Path) -> str:
     """Read a ``--json`` report and drop or mask what differs between runs and machines.
 
+    The ``folder`` field is masked like the rest, so this first asserts that it names `folder`.
+
     Args:
         path: The report file.
         folder: The scanned folder.
@@ -200,6 +204,7 @@ def _report_text(path: Path, folder: Path) -> str:
     """
     report = json.loads(path.read_text(encoding="utf-8"))
     del report["tool"], report["checked_at"]
+    assert report["folder"] == str(folder)  # checked here, because the golden file holds the mask
     report["folder"] = FOLDER_PLACEHOLDER
     report["numbered_dirs"] = [
         f"{FOLDER_PLACEHOLDER}/{Path(numbered).relative_to(folder).as_posix()}"

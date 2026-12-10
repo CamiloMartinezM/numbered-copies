@@ -50,7 +50,7 @@ from numbered_copies.rules import (
 if TYPE_CHECKING:
     from rich.console import JustifyMethod
 
-__all__ = ["app", "main"]
+__all__ = ["app", "check", "clean", "main", "scan"]
 
 _console = Console(highlight=False)
 
