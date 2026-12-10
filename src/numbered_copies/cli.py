@@ -153,7 +153,7 @@ def check(
 
     Returns:
         int: 0 for green, 1 for yellow, 2 for red (also when the accept file is malformed or
-            an output path cannot be written).
+            an output path is a folder or has no parent folder).
     """
     root = Path(os.path.abspath(folder))
     accepted = _read_accept(accept)
@@ -319,7 +319,11 @@ def _read_accept(accept: Path | None) -> dict[str, str] | None:
 
 
 def _output_paths_ok(paths: dict[str, Path | None]) -> bool:
-    """Check that each output file can be written, printing why not, before any scan.
+    """Check that no output path is a folder and each one's parent folder exists, before any scan.
+
+    Only those two mistakes are caught, so that a typo costs no check; whether the file can
+    be written, for example with the permissions of its folder, shows when it is written.
+    The reason is printed for every path that fails.
 
     Args:
         paths: Option name mapped to the path given for it, or None when not given.

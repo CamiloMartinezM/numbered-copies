@@ -1,8 +1,9 @@
 """Parse numbered copy names, group copies per folder, and read their content.
 
-A *copy* is a file named like its *plain file* plus ``" (N)"`` before the last extension:
-``AGENTS (2).md`` is copy 2 of ``AGENTS.md``. A *group* is a plain name with its copies in
-one folder; number 0 stands for the plain file itself.
+A *copy* is a file named like its *plain file* plus ``" (N)"`` before the last extension, or
+before ``.tar.gz``, ``.tar.bz2``, ``.tar.xz`` or ``.tar.zst``: ``AGENTS (2).md`` is copy 2 of
+``AGENTS.md``, and ``archive (1).tar.gz`` is copy 1 of ``archive.tar.gz``. A *group* is a plain
+name with its copies in one folder; number 0 stands for the plain file itself.
 """
 
 from __future__ import annotations
