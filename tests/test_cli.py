@@ -98,6 +98,22 @@ def test_check_write_flagged_then_clean_accept(root: Path, tmp_path: Path) -> No
     assert (root / "a.md").read_text(encoding="utf-8") == "short"
 
 
+def test_accept_file_round_trip_for_names_with_a_leading_space(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A path that starts with a space is written and read back as it is, so it is accepted."""
+    _ladder(root, " lead.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    capsys.readouterr()
+
+    code = _run("check", root, "--accept", flagged)
+
+    assert code == 1  # accepted: the red rule 3 counts as yellow
+    assert "match no group" not in capsys.readouterr().out
+
+
 def test_check_reports_stale_acceptance(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

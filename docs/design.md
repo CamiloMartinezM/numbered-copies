@@ -57,6 +57,7 @@ A red group needs a person to look at it. `check --write-flagged FILE` writes ev
 
 - Entries start commented out, so an unedited file accepts nothing.
 - The fingerprint is a hash over every copy number and its content hash. If the group changes after the review, for example when a new copy appears, the acceptance lapses and the tool reports it.
+- An entry is the fingerprint, exactly two spaces (as the tool writes it), and the path to the end of the line, kept exactly as written, so a path that starts or ends with a space still matches its group. Whitespace before the fingerprint is ignored, so removing only the `#` works, and backslashes in the path count as forward slashes.
 - A line that is neither a comment nor a fingerprint and a path is an error, so a typo cannot silently accept or skip a group.
 
 ## Cleanup

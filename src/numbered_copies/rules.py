@@ -55,8 +55,10 @@ RULES: dict[int, str] = {
 # Rules whose red result turns yellow once the user has reviewed and accepted the group.
 ACCEPTABLE_RULES = frozenset({2, 3, 4, 5, 6, 7})
 
-# An accept-file entry: the reviewed group's fingerprint, two spaces, its relative path.
-_ACCEPT_ENTRY = re.compile(r"^(?P<fingerprint>[0-9a-f]{16})\s+(?P<path>\S.*)$")
+# An accept-file entry: the reviewed group's fingerprint, exactly two spaces, and its relative
+# path to the end of the line, with any spaces it starts or ends with. Whitespace before the
+# fingerprint is ignored, and the path needs at least one character that is not whitespace.
+_ACCEPT_ENTRY = re.compile(r"^\s*(?P<fingerprint>[0-9a-f]{16}) {2}(?P<path>.*\S.*)$")
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -243,9 +245,11 @@ def fingerprint(contents: Mapping[int, FileContent]) -> str:
 def read_accept_file(path: Path) -> dict[str, str]:
     """Read the groups a user accepted after review.
 
-    Each entry is the group's fingerprint, two spaces, and its path relative to the scanned
-    folder, as `write_flagged` writes it (backslashes count as forward slashes). Blank lines
-    and lines starting with ``#`` are ignored.
+    Each entry is the group's fingerprint, exactly two spaces, and its path relative to the
+    scanned folder, as `write_flagged` writes it (backslashes count as forward slashes). The
+    path is kept exactly as written up to the end of the line, including spaces at either end.
+    Whitespace before the fingerprint, blank lines, and lines starting with ``#`` (after
+    optional whitespace) are ignored.
 
     Args:
         path: The accept file.
@@ -262,11 +266,11 @@ def read_accept_file(path: Path) -> dict[str, str]:
         text = line.strip()
         if not text or text.startswith("#"):
             continue
-        match = _ACCEPT_ENTRY.match(text)
+        match = _ACCEPT_ENTRY.match(line)
         if match is None:
             raise ValueError(
                 f"{path}, line {number}: expected '<fingerprint>  <path>' as written by "
-                f"check --write-flagged, got {text!r}"
+                f"check --write-flagged, got {line!r}"
             )
         entries[match["path"].replace("\\", "/")] = match["fingerprint"]
     return entries

@@ -310,6 +310,44 @@ def test_accept_file_rejects_entries_without_fingerprint(tmp_path: Path) -> None
         read_accept_file(accept_file)
 
 
+def test_accept_file_keeps_paths_exactly_as_written(tmp_path: Path) -> None:
+    """Spaces at either end of a path belong to the path; spaces before the fingerprint do not."""
+    fp = "0123456789abcdef"
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_text(
+        f"# comment\n\n   # indented comment\n{fp}  docs/ends with space.md \n"
+        f"{fp}   lead.md\n {fp}  docs/a.md\n\t{fp}  sub\\b.md\r\n",
+        encoding="utf-8",
+    )
+
+    assert read_accept_file(accept_file) == {
+        "docs/ends with space.md ": fp,
+        " lead.md": fp,
+        "docs/a.md": fp,
+        "sub/b.md": fp,
+    }
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "0123456789abcdef docs/a.md",  # one space, not the two write_flagged writes
+        "0123456789abcdef\tdocs/a.md",
+        "0123456789abcdef  ",  # no path
+        "0123456789abcdef      ",  # only spaces
+        "0123456789abcde  docs/a.md",  # 15 digits
+        "0123456789ABCDEF  docs/a.md",  # not lower-case hex
+    ],
+)
+def test_accept_file_rejects_malformed_lines_with_their_number(tmp_path: Path, line: str) -> None:
+    """A line that is not a comment or `<fingerprint>  <path>` is an error naming its line."""
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_text(f"# comment\n{line}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="line 2"):
+        read_accept_file(accept_file)
+
+
 def test_kept_copy_not_text_while_others_are_is_red(tmp_path: Path) -> None:
     """A readable note replaced by bytes that are not UTF-8 text must not pass as clear."""
     _ladder(tmp_path, "a.md", {0: ("hello\n", 0), 1: (b"\xff\xfe\x00\x01 garbled bytes", 10)})
