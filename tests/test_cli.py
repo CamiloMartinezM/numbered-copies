@@ -102,6 +102,27 @@ def test_scan_shows_times_before_1970_and_out_of_range_times_in_full(
     assert f"(1) 2 B, {beyond.stat().st_mtime_ns} ns since 1970" in out
 
 
+def test_scan_newest_column_lists_every_copy_with_the_newest_time(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """A tie for the newest time shows every tied copy, in ascending order."""
+    newest = T0 + 100 * 10**9
+    tied = _ladder(root, "tied.md", ["a", "b", "c"])
+    _set_mtime(tied[1], newest)
+    _set_mtime(tied[2], newest)
+    with_plain = _ladder(root, "with_plain.md", ["a", "b", "c"])
+    _set_mtime(with_plain[0], newest)
+    _set_mtime(with_plain[2], newest)
+    _ladder(root, "single.md", ["a", "b", "c"])
+
+    assert _run("scan", root) == 0
+
+    labels = _table_column(capsys.readouterr().out, 2)
+    assert labels["single.md"] == "(2)"
+    assert labels["tied.md"] == "(1), (2)"
+    assert labels["with_plain.md"] == "plain, (2)"
+
+
 def test_check_exit_codes_green_yellow_red(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -317,6 +338,28 @@ def _set_mtime(path: Path, mtime_ns: int) -> None:
         os.utime(path, ns=(mtime_ns, mtime_ns))
     except (OSError, OverflowError):
         pytest.skip(f"this file system cannot store the time {mtime_ns}")
+
+
+def _table_column(out: str, index: int) -> dict[str, str]:
+    """Read one column of a table of three columns, keyed by the first column.
+
+    Only the first line of a row has a first cell, so for a multi-line cell this reads its
+    first line. The header row is read like the others, since a legacy Windows console draws
+    it with the same bar.
+
+    Args:
+        out: What a command printed.
+        index: Position of the column to read: 1 or 2.
+
+    Returns:
+        dict[str, str]: The cell text for each row's first-column text.
+    """
+    cells = {}
+    for line in out.splitlines():
+        parts = [part.strip() for part in line.strip("\u2502").split("\u2502")]
+        if line.startswith("\u2502") and len(parts) == 3 and parts[0]:
+            cells[parts[0]] = parts[index]
+    return cells
 
 
 def _uncomment_all(path: Path) -> None:

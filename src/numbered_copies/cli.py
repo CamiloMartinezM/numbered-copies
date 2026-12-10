@@ -33,7 +33,7 @@ from numbered_copies.cleanup import (
     default_backup_dir,
     plan_cleanup,
 )
-from numbered_copies.copies import CopyFile, ScanResult, scan_folder
+from numbered_copies.copies import CopyFile, Group, ScanResult, scan_folder
 from numbered_copies.files import format_size_bytes
 from numbered_copies.rules import (
     RULES,
@@ -112,9 +112,7 @@ def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int
             _copy_line(copy, kept=copy.number == group.max_number)
             for copy in group.copies.values()
         ]
-        times = {n: c.mtime_ns for n, c in group.copies.items() if c.mtime_ns is not None}
-        newest = copy_label(max(times, key=lambda n: (times[n], n))) if times else "?"
-        table.add_row(escape(group.relative_to(root)), "\n".join(lines), newest)
+        table.add_row(escape(group.relative_to(root)), "\n".join(lines), _newest_label(group))
     _console.print(table)
     return 0
 
@@ -581,6 +579,23 @@ def _report_json(report: FolderReport) -> dict[str, object]:
             for g in report.groups
         ],
     }
+
+
+def _newest_label(group: Group) -> str:
+    """Name every copy of a group that has the newest modification time.
+
+    Args:
+        group: The group.
+
+    Returns:
+        str: The labels in ascending order, such as ``"(2)"`` or ``"plain, (2)"``, or ``"?"``
+            when no copy could be stat'ed.
+    """
+    times = {n: c.mtime_ns for n, c in group.copies.items() if c.mtime_ns is not None}
+    if not times:
+        return "?"
+    newest = max(times.values())
+    return ", ".join(copy_label(n) for n, time in sorted(times.items()) if time == newest)
 
 
 def _copy_line(copy: CopyFile, *, kept: bool, extra: str = "") -> str:
