@@ -425,9 +425,9 @@ def _size_rule(kept: int, sizes: dict[int, int]) -> RuleResult:
 def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     """Rule 4: the kept copy has at least as many characters as the plain file.
 
-    Only copies of kind text are compared. A change of kind, text to binary or binary to text, is
-    red; an empty copy or one too large to compare has no kind to differ in, so it never makes
-    this rule red.
+    Only copies of kind text are compared, and a change between the kinds text and binary, in
+    either direction, is red. An empty copy or one too large to compare is neither, so the rule
+    leaves it out and it never makes this rule red.
 
     Args:
         kept: The kept copy's number.
@@ -436,7 +436,7 @@ def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult
     Returns:
         RuleResult: Red when the plain file has more characters, or when the plain file and
             the kept copy differ in kind; n/a without a plain file or when there is no text to
-            compare, and then naming the copies that were too large.
+            compare, and then naming the copies that were empty or too large.
     """
     if 0 not in contents:
         return RuleResult(4, Status.NA, "no plain file")
@@ -447,8 +447,7 @@ def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult
     if contents[0].kind == "binary" and kept_text is not None:
         return RuleResult(4, Status.RED, f"plain is not UTF-8 text but ({kept}) is")
     if kept_text is None or plain_text is None:
-        skipped = _too_large({0: contents[0], kept: contents[kept]})
-        return RuleResult(4, Status.NA, skipped or "not UTF-8 text")
+        return RuleResult(4, Status.NA, _no_text({0: contents[0], kept: contents[kept]}))
     if len(kept_text) < len(plain_text):
         return RuleResult(
             4,
@@ -465,9 +464,9 @@ def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult
 def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     """Rule 5: the kept copy has at least as many characters as every other copy.
 
-    Only copies of kind text are compared. A change of kind, text to binary or binary to text, is
-    red; empty copies and copies too large to compare have no kind to differ in, so they never
-    make this rule red.
+    Only copies of kind text are compared, and a change between the kinds text and binary, in
+    either direction, is red. Empty copies and copies too large to compare are neither, so the
+    rule leaves them out and they never make this rule red.
 
     Args:
         kept: The kept copy's number.
@@ -476,7 +475,8 @@ def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     Returns:
         RuleResult: Red when another text copy has more characters, or when another copy
             differs in kind from the kept copy (naming those copies); n/a when no text copies
-            can be compared. Names the copies that were too large to compare.
+            can be compared, and then naming the copies that were empty or too large. Names
+            the copies that were too large to compare.
     """
     texts = _texts(contents)
     kept_text = texts.get(kept)
@@ -490,7 +490,7 @@ def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
         labels = ", ".join(copy_label(n) for n in binary_copies)
         return RuleResult(5, Status.RED, f"{labels} not UTF-8 text but ({kept}) is")
     if kept_text is None or not others:
-        return RuleResult(5, Status.NA, skipped or "not UTF-8 text")
+        return RuleResult(5, Status.NA, _no_text(contents))
     most = max(others, key=lambda n: (others[n], n))
     if others[most] > len(kept_text):
         return RuleResult(
@@ -593,15 +593,16 @@ def _lost_lines_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
 
     Returns:
         RuleResult: Yellow when lines of other copies are missing from the kept copy; n/a when
-            no text copies can be compared (empty and too-large copies are left out). Names the
-            copies that were too large to compare.
+            no text copies can be compared (empty and too-large copies are left out), and then
+            naming the copies that were empty or too large. Names the copies that were too
+            large to compare.
     """
     texts = _texts(contents)
     kept_text = texts.get(kept)
     others = {n: t for n, t in texts.items() if n != kept}
     skipped = _too_large(contents)
     if kept_text is None or not others:
-        return RuleResult(8, Status.NA, skipped or "not UTF-8 text")
+        return RuleResult(8, Status.NA, _no_text(contents))
     kept_lines = set(kept_text.splitlines())
     lost = {
         n: {line for line in text.splitlines() if line.strip() and line not in kept_lines}
@@ -630,6 +631,25 @@ def _texts(contents: Mapping[int, FileContent]) -> dict[int, str]:
             too-large copies are left out.
     """
     return {n: c.text for n, c in contents.items() if c.kind == "text" and c.text is not None}
+
+
+def _no_text(contents: Mapping[int, FileContent]) -> str:
+    """Say why a text rule had no text to compare among `contents`.
+
+    Args:
+        contents: What reading each copy gave, keyed by copy number; only the copies the rule
+            looks at.
+
+    Returns:
+        str: The empty copies and the copies too large to compare, such as
+            ``"(1) empty; (2) too large to compare"``; ``"not UTF-8 text"`` when there are
+            none, because the copies are binary.
+    """
+    empty = ", ".join(copy_label(n) for n, c in contents.items() if c.kind == "empty")
+    reasons = [f"{empty} empty"] if empty else []
+    if too_large := _too_large(contents):
+        reasons.append(too_large)
+    return "; ".join(reasons) or "not UTF-8 text"
 
 
 def _too_large(contents: Mapping[int, FileContent]) -> str:
