@@ -69,7 +69,7 @@ _WORD = {
     Status.RED: "[bold red]● RED[/]",
 }
 _DIFF_LINES = 40
-# Most folder paths one section of the output lists before it ends with "and N more".
+# Most paths one list under the summary shows before it ends with "and N more".
 _PATH_LIST_LIMIT = 20
 
 _ExistingFolder = Annotated[
@@ -110,9 +110,7 @@ def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int
     root = Path(os.path.abspath(folder))
     result = scan_folder(root, exclude_dirs=exclude_dir or ())
     _print_scan_summary(result)
-    _print_numbered_dirs(result)
-    _print_unreadable_dirs(result)
-    _print_lone_files(result)
+    _print_scan_lists(result)
     table = Table(title=f"{len(result.groups)} groups", title_justify="left")
     table.add_column("Group")
     table.add_column("Copies (size, modified)")
@@ -407,10 +405,14 @@ def _print_scan_summary(result: ScanResult) -> None:
     )
 
 
-def _print_numbered_dirs(result: ScanResult) -> None:
-    """Print the numbered folders of a scan, which are never renamed or merged.
+def _print_scan_lists(result: ScanResult) -> None:
+    """Print what a scan found besides its groups, each list only when it has paths.
 
-    The groups inside them are warned, so `clean` takes them only with ``--include-warned``.
+    The numbered folders are never renamed or merged, and the groups inside them are warned, so
+    `clean` takes them only with ``--include-warned``. The folders that could not be listed
+    have files missing from the groups. A lone numbered file has no plain file and no other
+    copy, so it is in no group; that list is for information, it never changes the verdict,
+    and `clean` never touches those files.
 
     Args:
         result: The scan.
@@ -421,31 +423,12 @@ def _print_numbered_dirs(result: ScanResult) -> None:
         result.numbered_dirs,
         result.root,
     )
-
-
-def _print_unreadable_dirs(result: ScanResult) -> None:
-    """Print the folders a scan could not list, whose files are missing from its groups.
-
-    Args:
-        result: The scan.
-    """
     _print_path_list(
         "Folders that could not be listed",
         "so their files are missing",
         result.unreadable_dirs,
         result.root,
     )
-
-
-def _print_lone_files(result: ScanResult) -> None:
-    """Print the lone numbered files, when there are any.
-
-    A lone numbered file has no plain file and no other copy, so it is in no group. The list
-    is for information: it never changes the verdict, and `clean` never touches these files.
-
-    Args:
-        result: The scan.
-    """
     _print_path_list(
         "Lone numbered files",
         "no plain file and no other copy; listed for information, never cleaned",
@@ -485,9 +468,7 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
     """
     root = report.scan.root
     _print_scan_summary(report.scan)
-    _print_numbered_dirs(report.scan)
-    _print_unreadable_dirs(report.scan)
-    _print_lone_files(report.scan)
+    _print_scan_lists(report.scan)
 
     counts = report.rule_counts()
     folder_details = {r.rule: r.detail for r in report.global_results}
