@@ -314,6 +314,74 @@ def test_check_json_report_names_the_kind_of_each_copy(
     assert [c["kind"] for c in group["copies"]] == ["text", "empty", "too large", "binary"]
 
 
+def test_scan_and_check_list_lone_numbered_files_after_the_summary(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both commands print the section after the summary, and the exit codes do not change."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    (root / "sub").mkdir()
+    (root / "sub" / "notes (1).md").write_text("x", encoding="utf-8")
+    (root / "Holiday (2001).md").write_text("x", encoding="utf-8")
+
+    scan_code = _run("scan", root)
+    scan_out = capsys.readouterr().out
+    check_code = _run("check", root)
+    check_out = capsys.readouterr().out
+
+    assert (scan_code, check_code) == (0, 0)
+    assert "Lone numbered files (1)" in scan_out
+    assert "sub/notes (1).md" in scan_out
+    assert "Holiday" not in scan_out
+    assert scan_out.index("files scanned") < scan_out.index("Lone numbered files")
+    assert scan_out.index("Lone numbered files") < scan_out.index("Copies (size, modified)")
+    assert "Lone numbered files (1)" in check_out
+    assert "sub/notes (1).md" in check_out
+    assert check_out.index("files scanned") < check_out.index("Lone numbered files")
+    assert check_out.index("Lone numbered files") < check_out.index("Rules")
+
+
+def test_scan_and_check_print_no_lone_section_without_lone_files(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A folder without lone numbered files gets no heading for them."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+
+    _run("scan", root)
+    _run("check", root)
+
+    assert "Lone numbered files" not in capsys.readouterr().out
+
+
+def test_check_json_lists_lone_files_with_relative_paths(root: Path, tmp_path: Path) -> None:
+    """`--json` has a top-level `lone_files` list; it is empty when there are none."""
+    (root / "sub").mkdir()
+    (root / "sub" / "notes (1).md").write_text("x", encoding="utf-8")
+    with_lone = tmp_path / "with.json"
+    without_lone = tmp_path / "without.json"
+    other = tmp_path / "other"
+    _ladder(other, "a.md", ["a\n", "a\nb\n"])
+
+    code = _run("check", root, "--json", with_lone)
+    _run("check", other, "--json", without_lone)
+
+    assert code == 0
+    assert json.loads(with_lone.read_text(encoding="utf-8"))["lone_files"] == ["sub/notes (1).md"]
+    assert json.loads(without_lone.read_text(encoding="utf-8"))["lone_files"] == []
+
+
+def test_clean_leaves_lone_numbered_files_alone(root: Path, tmp_path: Path) -> None:
+    """`clean --apply` cleans groups and never renames or deletes a lone numbered file."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    lone = root / "notes (1).md"
+    lone.write_text("x", encoding="utf-8")
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", tmp_path / "bk")
+
+    assert code == 0
+    assert sorted(p.name for p in root.iterdir()) == ["a.md", "notes (1).md"]
+    assert lone.read_text(encoding="utf-8") == "x"
+
+
 def test_check_write_flagged_then_clean_accept(root: Path, tmp_path: Path) -> None:
     """Flagged groups written by `check` are accepted by `clean` once uncommented."""
     _ladder(root, "a.md", ["longer text", "short"])

@@ -24,27 +24,36 @@ Sync clients sometimes leave several versions of one file side by side as `name.
 | Term | Meaning |
 |---|---|
 | Plain file | `name.ext` |
-| Copy N | `name (N).ext`: one space, then a positive number without leading zeros in parentheses, before the last extension as `pathlib` defines it |
-| Group | A plain name and its copies in one folder, with at least two files |
+| Copy N | `name (N).ext`: one space, then a positive number without leading zeros in parentheses, before the last extension as `pathlib` defines it, or before `.tar.gz`, `.tar.bz2`, `.tar.xz` and `.tar.zst` |
+| Group | A plain name and its copies in one folder, with at least two files; names that differ only in case belong to one group |
 | Ladder | The copy numbers present in a group |
 | Kept copy | The highest-numbered copy, `(max)` |
+| Lone numbered file | `name (N).ext` with N below 1000 that is in no group: its folder holds no plain file and no other copy of its plain name |
 | Clear, warned, flagged | A group with no yellow or red result; with yellow but no red; with any red |
 
-A group needs two files because a lone numbered name, such as `Holiday (2001).md` or a single `Report (1).pdf`, duplicates nothing. Counting it would also make year-like names nest real copies (`Budget (2019).md` and `Budget (2019) (1).md` would share a file with a phantom `Budget.md` group).
+A group needs two files because a lone numbered name, such as `Holiday (2001).md` or a single `Report (1).pdf`, duplicates nothing. Counting it would also make year-like names nest real copies (`Budget (2019).md` and `Budget (2019) (1).md` would be nested in a phantom `Budget.md` group).
+
+A lone numbered file is still worth a mention, though: when a sync client deletes only some of several same-name files, the survivor can be a lone `name (1).ext`. So `scan` and `check` list lone numbered files under their own heading after the summary, and the `--json` report has them as `lone_files`. Only numbers below 1000 count, because a larger number such as `(2001)` looks like a year. The list is for information: it never changes the verdict or the exit code, and `clean` never touches these files.
+
+Plain names are compared with `str.casefold()` on every platform. Windows and macOS file systems and most sync-client folders ignore case, so `Notes.md` and `notes (1).md` are one group, and a Linux folder gets the same groups as a Windows one. A group's plain name is spelled like its plain file; without one, like the kept copy without its number. When the files do not all spell the plain name alike (`a.md`, `a (1).md`, `A (2).md`), rule 2 is red and names the spellings; a person can accept that, and the cleanup then gives the kept copy the plain name's spelling. Two files for one ladder slot (`a (1).md` and `A (1).md`) can exist only on a case-sensitive file system; they make rule 9 red.
+
+Nesting is decided by names, not by files. A group is nested when its plain name is itself a copy name of another group's plain name in the same folder (`a.md`, `a (1).md`, `a (2) (1).md` and `a (2) (2).md` nest the groups of `a.md` and `a (2).md`), even when the file between them, `a (2).md`, is missing, because cleaning both groups would leave `a.md` and a new `a (2).md` for another pass. A plain name that is a copy name of nothing with a group stays an ordinary group: `Budget (2019).md` and `Budget (2019) (1).md` are not nested.
+
+Browsers write the number before a compound extension (`archive (1).tar.gz`) and some sync clients before the last one (`archive.tar (1).gz`). Both are copy 1 of `archive.tar.gz`, and one folder can hold both, so they join one group under that plain name and the kept copy is renamed to it. If both spellings carry the same number, two files share a slot and rule 9 is red. Only the four extensions above count, so `v1.2 (1).txt` and `report (1).final.pdf` are read as they always were.
 
 ## Rules
 
 | # | Rule | Fails as | Why |
 |---|---|---|---|
 | 1 | Every group has the same highest copy number | yellow | Describes the folder as a whole; it says nothing about any one group |
-| 2 | The ladder is complete: plain file and copies 1 to max | red | A gap or a missing plain file means the history is not the simple one the tool assumes; such files may be distinct documents |
+| 2 | The ladder is complete: plain file and copies 1 to max, all spelled alike | red | A gap or a missing plain file means the history is not the simple one the tool assumes; such files may be distinct documents. Names that differ in case (`a.md`, `A (2).md`) form one group, but the cleanup would respell one of them, so a person looks first |
 | 3 | `(max)` is the largest copy in bytes | red | A smaller latest copy may have lost content |
 | 4 | `(max)` has at least as many characters as the plain file | red | The same check in characters, which UTF-8 byte counts can hide |
 | 5 | `(max)` has at least as many characters as every other copy | red | As rule 4, against every copy |
 | 6 | `(max)` is the newest copy | red; yellow on a tie with different content | The kept copy should be the latest version |
 | 7 | The newest copy is the largest | red; on a tie for the newest time between copies with different content, red when every tied copy is smaller than the largest copy, yellow otherwise | The latest version should not be smaller than an older one. A tie leaves it open which copy is the newest, so it only warns when the choice decides the outcome: when every tied copy is smaller than the largest copy, any choice gives a smaller newest version |
 | 8 | No line of another copy is missing from `(max)` | yellow | Lines that only older copies have would be gone after the cleanup; edits look the same, so this warns rather than blocks |
-| 9 | Every copy is readable and unchanged during the check, `(max)` is not empty, and no file belongs to two groups | red, never acceptable | Without these, no decision is safe |
+| 9 | Every copy is readable and unchanged during the check, `(max)` is not empty, no group is nested in another, and no two files share a copy number | red, never acceptable | Without these, no decision is safe |
 | 10 | Every folder was listed and none is named like a copy | yellow, for the folder and for each group inside a numbered folder | An unlistable folder makes the report incomplete. A numbered folder is often a duplicate of its plain-named sibling, so it is never changed and the groups inside it are warned: they are cleaned only when asked |
 
 Rules 4, 5 and 8 compare UTF-8 text (up to 64 MiB) and are n/a otherwise. A file with a NUL byte is binary, even when every byte is valid UTF-8, so blocks padded with NULs are never compared as text; other control characters (tabs, form feeds) leave a file text. An empty copy is neither text nor binary, and a copy above 64 MiB is *too large to compare* (it is hashed but not read as text). Neither counts as a kind: they never make rules 4, 5 or 8 red or yellow, those rules name the copies that were too large, and a rule is n/a when no comparison is left. An empty `(max)` still fails rule 9. A change of kind between `(max)` and the plain file (rule 4) or any other copy (rule 5) is red in both directions, text to binary and binary to text: a readable note replaced by unreadable bytes must not pass, and neither must a binary document replaced by a text page, such as an HTML error page saved under its name. When a copy cannot be read, rules 3 to 8 are n/a for that group and rule 9 explains why, so no comparison rests on missing data. The scan records every copy's size and modification time, and `check` reads the files later, so the check takes both values again from each open file, before and after reading it. A copy whose size or time differs from the scan's, or that changes during the read, *changed during the check*: it is treated like an unreadable copy, and rule 9 names it. The report therefore never mixes the scan's size and time with a later hash and text. The check does not wait or retry; a new `check` judges the new state.

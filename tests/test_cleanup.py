@@ -732,6 +732,63 @@ def test_missing_plain_file_group_renames_kept_copy(root: Path, tmp_path: Path) 
     assert (root / "x.md").read_text(encoding="utf-8") == "x22"
 
 
+@pytest.mark.parametrize(
+    ("plain", "first", "kept"),
+    [
+        ("a.md", "a (1).md", "A (2).md"),
+        ("Notes.md", "notes (1).md", "notes (2).md"),
+    ],
+)
+def test_accepted_group_with_differing_spellings_is_cleaned(
+    root: Path, tmp_path: Path, plain: str, first: str, kept: str
+) -> None:
+    """The kept copy ends up under the plain file's spelling, and every copy is backed up."""
+    contents = _growing(3)
+    for name, content, seconds in zip((plain, first, kept), contents, (0, 10, 20), strict=True):
+        path = root / name
+        path.write_text(content, encoding="utf-8", newline="")
+        os.utime(path, ns=(T0 + seconds * 10**9, T0 + seconds * 10**9))
+    report = _check(root, accepted=_accept(root, plain))
+    planned, _ = plan_cleanup(report, skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == [plain]
+    assert (root / plain).read_text(encoding="utf-8") == contents[2]
+    assert sorted(p.name for p in backup.glob("*.md")) == sorted([plain, first, kept])
+
+
+def test_compound_extension_group_keeps_the_highest_copy_under_the_plain_name(
+    root: Path, tmp_path: Path
+) -> None:
+    """Copies in either spelling of a compound extension are cleaned into `archive.tar.gz`."""
+    names = ["archive.tar.gz", "archive (1).tar.gz", "archive.tar (2).gz"]
+    for number, name in enumerate(names):
+        path = root / name
+        path.write_bytes(b"line\n" * (number + 1))
+        os.utime(path, ns=(T0 + number * 10**10, T0 + number * 10**10))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == ["archive.tar.gz"]
+    assert (root / "archive.tar.gz").read_bytes() == b"line\n" * 3
+
+
+def test_files_sharing_a_copy_number_are_never_cleaned(root: Path) -> None:
+    """A group with two files for one copy number is flagged, so no plan includes it."""
+    for name in ["archive.tar.gz", "archive (1).tar.gz", "archive.tar (1).gz"]:
+        (root / name).write_bytes(b"same")
+
+    planned, flagged = plan_cleanup(_check(root), skip_flagged=True)
+
+    assert planned == []
+    assert [g.group.plain_name for g in flagged] == ["archive.tar.gz"]
+
+
 def _after_deleting(
     monkeypatch: pytest.MonkeyPatch, path: Path, action: Callable[[], object]
 ) -> list[bool]:

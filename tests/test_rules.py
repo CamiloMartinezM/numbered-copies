@@ -2,6 +2,7 @@
 
 import os
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,22 @@ def test_rule2_gap_and_missing_plain_red(tmp_path: Path) -> None:
     assert "(1)" in next(r.detail for r in gap.results if r.rule == 2)
     assert _status(noplain, 2) is Status.RED
     assert _status(noplain, 4) is Status.NA  # no plain file to compare with
+
+
+def test_rule2_differing_spellings_red_and_acceptable(tmp_path: Path) -> None:
+    """Names that differ in case make rule 2 red, naming the spellings; a review can accept it."""
+    _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})
+    _ladder(tmp_path, "A.md", {2: ("abc", 20)})
+
+    report = _evaluate(_group(tmp_path))
+    accepted = _evaluate(_group(tmp_path), accepted=True)
+
+    assert _status(report, 2) is Status.RED
+    assert _detail(report, 2) == "spellings differ: a.md, A (2).md"
+    assert report.verdict is Status.RED
+    assert _status(accepted, 2) is Status.YELLOW
+    assert _status(accepted, 9) is Status.GREEN
+    assert accepted.verdict is Status.YELLOW
 
 
 def test_rule3_kept_copy_smaller_red(tmp_path: Path) -> None:
@@ -196,6 +213,34 @@ def test_nested_group_red(tmp_path: Path) -> None:
 
     for group in scan_folder(tmp_path).groups:
         assert _status(_evaluate(group), 9) is Status.RED
+
+
+def test_two_files_in_one_ladder_slot_red_and_never_acceptable(tmp_path: Path) -> None:
+    """A copy number claimed by two files makes rule 9 red, which a review cannot accept."""
+    _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})
+    # On a case-sensitive file system, `A (1).md` would be a second file for slot 1.
+    group = replace(_group(tmp_path), slot_collisions={1: ["A (1).md", "a (1).md"]})
+
+    report = _evaluate(group)
+    accepted = _evaluate(group, accepted=True)
+
+    assert _status(report, 9) is Status.RED
+    assert "(1): A (1).md, a (1).md" in _detail(report, 9)
+    assert accepted.verdict is Status.RED
+    assert _status(accepted, 9) is Status.RED
+
+
+def test_same_number_in_both_compound_spellings_is_red(tmp_path: Path) -> None:
+    """`archive (1).tar.gz` and `archive.tar (1).gz` compete for slot 1, which makes rule 9 red."""
+    (tmp_path / "archive.tar.gz").write_bytes(b"a")
+    (tmp_path / "archive (1).tar.gz").write_bytes(b"ab")
+    (tmp_path / "archive.tar (1).gz").write_bytes(b"abc")
+
+    report = _evaluate(_group(tmp_path, "archive.tar.gz"), accepted=True)
+
+    assert _status(report, 9) is Status.RED
+    assert "(1): archive (1).tar.gz, archive.tar (1).gz" in _detail(report, 9)
+    assert report.verdict is Status.RED
 
 
 def test_binary_files_mark_text_rules_na(tmp_path: Path) -> None:
@@ -375,6 +420,19 @@ def test_rule1_mixed_max_numbers_yellow(tmp_path: Path) -> None:
     assert "(2)" in detail
 
 
+def test_lone_numbered_files_never_change_the_verdict(tmp_path: Path) -> None:
+    """Lone numbered files are listed by the scan, but no rule judges them."""
+    (tmp_path / "notes (1).md").write_text("x", encoding="utf-8")
+    alone = check_folder(scan_folder(tmp_path))
+    _ladder(tmp_path, "a.md", {0: ("a\n", 0), 1: ("a\nb\n", 10)})
+    with_group = check_folder(scan_folder(tmp_path))
+
+    assert alone.scan.lone_files == [tmp_path / "notes (1).md"]
+    assert alone.verdict is Status.GREEN
+    assert with_group.verdict is Status.GREEN
+    assert [g.group.plain_name for g in with_group.groups] == ["a.md"]
+
+
 def test_rule10_numbered_dir_yellow(tmp_path: Path) -> None:
     """A numbered folder is reported as a folder-level warning."""
     (tmp_path / "Folder (1)").mkdir()
@@ -428,6 +486,17 @@ def test_rule10_counts_the_folder_result_and_each_warned_group(tmp_path: Path) -
 
     assert report.rule_counts()[10] == {Status.YELLOW: 3}
     assert report.rule_counts()[2] == {Status.GREEN: 3}
+
+
+def test_nested_groups_without_the_middle_file_are_red(tmp_path: Path) -> None:
+    """Both groups are red under rule 9, though the file `a (2).md` between them is missing."""
+    for number, name in enumerate(["a.md", "a (1).md", "a (2) (1).md", "a (2) (2).md"]):
+        (tmp_path / name).write_text("x" * (number + 1), encoding="utf-8")
+
+    reports = check_folder(scan_folder(tmp_path)).groups
+
+    assert [r.group.plain_name for r in reports] == ["a (2).md", "a.md"]
+    assert all(_status(r, 9) is Status.RED for r in reports)
 
 
 def test_accepted_group_downgrades_rules_2_to_7_not_9(tmp_path: Path) -> None:

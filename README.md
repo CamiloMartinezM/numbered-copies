@@ -65,26 +65,29 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 | Term | Meaning |
 |---|---|
 | Plain file | `name.ext` |
-| Copy N | `name (N).ext`: one space, then a positive number without leading zeros in parentheses, before the last extension (`archive.tar (1).gz`, `README (1)`, `.gitignore (1)`) |
-| Group | A plain name and its copies in one folder; at least two files, so a lone `Paper (2001).md` or `Report (1).pdf` is not a group |
+| Copy N | `name (N).ext`: one space, then a positive number without leading zeros in parentheses, before the last extension (`archive.tar (1).gz`, `README (1)`, `.gitignore (1)`), or before `.tar.gz`, `.tar.bz2`, `.tar.xz` and `.tar.zst` (`archive (1).tar.gz`); both archive forms are copies of `archive.tar.gz` and share one group |
+| Group | A plain name and its copies in one folder, compared ignoring case (`Notes.md` and `notes (1).md` are one group); at least two files, so a lone `Paper (2001).md` or `Report (1).pdf` is not a group |
 | Ladder | The copy numbers present in a group |
 | Kept copy | The highest-numbered copy, `(max)` |
+| Lone numbered file | `name (N).ext` with N below 1000 that is in no group: no plain file and no other copy of its plain name in its folder, such as a single `notes (1).md` |
 
 A group is **clear** with no yellow or red result, **warned** with yellow but no red, and **flagged** with any red.
+
+`scan` and `check` list lone numbered files under "Lone numbered files" after the summary, and `check --json` has them as `lone_files`, because one can be what is left after a sync client deleted its siblings. The list is for information: it never changes the verdict or the exit code, and `clean` never touches these files.
 
 ## Rules
 
 | # | Rule | Fails as |
 |---|---|---|
 | 1 | Every group has the same highest copy number | yellow (describes the folder, not a group) |
-| 2 | The ladder is complete: plain file and copies 1 to max, no gaps | red |
+| 2 | The ladder is complete: plain file and copies 1 to max, no gaps, all spelled alike (`a.md` and `A (2).md` are not) | red |
 | 3 | `(max)` is the largest copy in bytes (ties allowed) | red |
 | 4 | `(max)` has at least as many characters as the plain file | red |
 | 5 | `(max)` has at least as many characters as every other copy | red |
 | 6 | `(max)` is the newest copy | red; yellow when it shares its time with a copy of different content |
 | 7 | The newest copy is the largest | red; when copies with different content share the newest time, red if every one of them is smaller than the largest copy, yellow otherwise |
 | 8 | No line of another copy is missing from `(max)` | yellow |
-| 9 | Safe to act on: every copy readable and unchanged during the check, `(max)` not empty, no nested copies (`a (1) (1).md`) | red, never acceptable |
+| 9 | Safe to act on: every copy readable and unchanged during the check, `(max)` not empty, no nested copies (`a (1) (1).md`, or `a (2) (1).md` next to `a.md` even without `a (2).md`), no two files for one copy number (`a (1).md` and `A (1).md` on a case-sensitive file system) | red, never acceptable |
 | 10 | Every folder was listed and none is named like a numbered copy | yellow (numbered folders are reported, never changed, and each group inside one is warned) |
 
 Rules 4, 5 and 8 apply only to files that decode as UTF-8 text (up to 64 MiB, and without a NUL byte, which marks a file as binary) and show n/a otherwise, for example for PDFs; when `(max)` is text and the plain file (rule 4) or another copy (rule 5) is binary, or the other way round, those rules are red. An empty copy counts as neither text nor binary, and a copy above 64 MiB is too large to compare: neither makes these rules red or yellow, and their detail names the copies that were too large. Characters are Unicode code points; lines are compared exactly, ignoring blank lines, so an edited line counts as missing.

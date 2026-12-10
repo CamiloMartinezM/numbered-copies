@@ -69,7 +69,7 @@ _WORD = {
 }
 _DIFF_LINES = 40
 # Most folder paths one section of the output lists before it ends with "and N more".
-_FOLDER_LIST_LIMIT = 20
+_PATH_LIST_LIMIT = 20
 
 _ExistingFolder = Annotated[
     Path, Parameter(validator=validators.Path(exists=True, file_okay=False, dir_okay=True))
@@ -111,6 +111,7 @@ def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int
     _print_scan_summary(result)
     _print_numbered_dirs(result)
     _print_unreadable_dirs(result)
+    _print_lone_files(result)
     table = Table(title=f"{len(result.groups)} groups", title_justify="left")
     table.add_column("Group")
     table.add_column("Copies (size, modified)")
@@ -409,7 +410,7 @@ def _print_numbered_dirs(result: ScanResult) -> None:
     Args:
         result: The scan.
     """
-    _print_folder_list("Numbered folders", "never cleaned", result.numbered_dirs, result.root)
+    _print_path_list("Numbered folders", "never cleaned", result.numbered_dirs, result.root)
 
 
 def _print_unreadable_dirs(result: ScanResult) -> None:
@@ -418,7 +419,7 @@ def _print_unreadable_dirs(result: ScanResult) -> None:
     Args:
         result: The scan.
     """
-    _print_folder_list(
+    _print_path_list(
         "Folders that could not be listed",
         "so their files are missing",
         result.unreadable_dirs,
@@ -426,25 +427,42 @@ def _print_unreadable_dirs(result: ScanResult) -> None:
     )
 
 
-def _print_folder_list(title: str, note: str, folders: list[Path], root: Path) -> None:
-    """Print a heading and the folders below it, relative to the scanned folder.
+def _print_lone_files(result: ScanResult) -> None:
+    """Print the lone numbered files, when there are any.
 
-    Nothing is printed without folders. A long list ends with the number of folders left out.
+    A lone numbered file has no plain file and no other copy, so it is in no group. The list
+    is for information: it never changes the verdict, and `clean` never touches these files.
 
     Args:
-        title: What the folders are, such as ``"Numbered folders"``.
+        result: The scan.
+    """
+    _print_path_list(
+        "Lone numbered files",
+        "no plain file and no other copy; listed for information, never cleaned",
+        result.lone_files,
+        result.root,
+    )
+
+
+def _print_path_list(title: str, note: str, paths: list[Path], root: Path) -> None:
+    """Print a heading and the paths below it, relative to the scanned folder.
+
+    Nothing is printed without paths. A long list ends with the number of paths left out.
+
+    Args:
+        title: What the paths are, such as ``"Numbered folders"``.
         note: Why they are listed, shown after the count.
-        folders: The folders.
+        paths: The folders or files.
         root: The scanned folder.
     """
-    if not folders:
+    if not paths:
         return
-    names = sorted(folder.relative_to(root).as_posix() for folder in folders)
+    names = sorted(path.relative_to(root).as_posix() for path in paths)
     _console.print(f"[bold]{title} ({len(names)}),[/] {note}:")
-    for name in names[:_FOLDER_LIST_LIMIT]:
+    for name in names[:_PATH_LIST_LIMIT]:
         _console.print(f"  {escape(name)}")
-    if len(names) > _FOLDER_LIST_LIMIT:
-        _console.print(f"  ... and {len(names) - _FOLDER_LIST_LIMIT} more")
+    if len(names) > _PATH_LIST_LIMIT:
+        _console.print(f"  ... and {len(names) - _PATH_LIST_LIMIT} more")
 
 
 def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> None:
@@ -459,6 +477,7 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
     _print_scan_summary(report.scan)
     _print_numbered_dirs(report.scan)
     _print_unreadable_dirs(report.scan)
+    _print_lone_files(report.scan)
 
     counts = report.rule_counts()
     folder_details = {r.rule: r.detail for r in report.global_results}
@@ -701,6 +720,7 @@ def _report_json(report: FolderReport) -> dict[str, object]:
         ],
         "numbered_dirs": [str(p) for p in report.scan.numbered_dirs],
         "unreadable_dirs": [str(p) for p in report.scan.unreadable_dirs],
+        "lone_files": [p.relative_to(root).as_posix() for p in report.scan.lone_files],
         "groups": [
             {
                 "group": g.group.relative_to(root),
