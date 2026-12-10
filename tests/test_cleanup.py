@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 from collections.abc import Callable, Mapping
@@ -283,6 +284,159 @@ def test_apply_skips_group_changed_since_check(root: Path, tmp_path: Path) -> No
     assert [o.status for o in outcomes] == ["skipped", "done"]
     assert all(p.exists() for p in changed)
     assert not (root / "b (1).md").exists()
+
+
+def test_backup_that_cannot_be_copied_skips_its_group_and_the_run_continues(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An error while copying a backup, with nothing deleted yet, skips the group, not the run."""
+    paths = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_copy = shutil.copy2
+
+    def copy_unless_it_is_copy_1(src: Path, dst: Path) -> object:
+        """Copy for real, except that the backup of copy 1 fails.
+
+        Args:
+            src: File to copy.
+            dst: Where the copy goes.
+
+        Returns:
+            object: What `shutil.copy2` returns.
+
+        Raises:
+            PermissionError: For `a (1).md`.
+        """
+        if src.name == "a (1).md":
+            raise PermissionError(13, "Permission denied", str(src))
+        return real_copy(src, dst)
+
+    monkeypatch.setattr(shutil, "copy2", copy_unless_it_is_copy_1)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert "Permission denied" in outcomes[0].detail
+    assert all(p.exists() for p in paths)
+    # The kept copy was backed up before the failure, and the manifest says so.
+    assert [a["action"] for a in outcomes[0].actions] == ["backup"]
+    manifest = json.loads((tmp_path / "backup" / "manifest.json").read_text(encoding="utf-8"))
+    assert [g["status"] for g in manifest["groups"]] == ["skipped", "done"]
+    assert [a["action"] for a in manifest["groups"][0]["actions"]] == ["backup"]
+
+
+def test_backup_that_differs_skips_its_group_before_any_deletion(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backup whose hash differs skips the group, and the run goes on with the next one."""
+    paths = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_copy = shutil.copy2
+
+    def copy_garbling_copy_1(src: Path, dst: Path) -> object:
+        """Copy for real, then damage the backup of copy 1.
+
+        Args:
+            src: File to copy.
+            dst: Where the copy goes.
+
+        Returns:
+            object: What `shutil.copy2` returns.
+        """
+        result = real_copy(src, dst)
+        if src.name == "a (1).md":
+            Path(dst).write_bytes(b"garbled")
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", copy_garbling_copy_1)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert outcomes[0].detail == "backup of a (1).md differs; nothing deleted"
+    assert all(p.exists() for p in paths)
+    assert [a["action"] for a in outcomes[0].actions] == ["backup"]
+
+
+def test_copy_changed_before_the_first_deletion_skips_its_group(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The re-check right before the first deletion skips the group when nothing is deleted yet."""
+    paths = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_copy = shutil.copy2
+
+    def copy_then_edit_the_first_file_to_delete(src: Path, dst: Path) -> object:
+        """Copy for real; once the last backup is made, edit copy 1, which is deleted first.
+
+        Args:
+            src: File to copy.
+            dst: Where the copy goes.
+
+        Returns:
+            object: What `shutil.copy2` returns.
+        """
+        result = real_copy(src, dst)
+        if src == paths[0]:
+            paths[1].write_text("edited while the backups were made", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", copy_then_edit_the_first_file_to_delete)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert outcomes[0].detail == "a (1).md changed before its deletion; nothing deleted"
+    assert all(p.exists() for p in paths)
+    assert [a["action"] for a in outcomes[0].actions] == ["backup"] * 3
+
+
+@pytest.mark.parametrize(
+    ("failing", "statuses", "remaining"),
+    [
+        ("a (1).md", ["skipped", "done"], ["a (1).md", "a (2).md", "a.md"]),
+        ("a.md", ["stopped"], ["a (2).md", "a.md"]),
+    ],
+    ids=["first deletion fails, so nothing is deleted", "second deletion fails, so one is"],
+)
+def test_a_failing_deletion_stops_the_run_only_once_something_is_deleted(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+    statuses: list[str],
+    remaining: list[str],
+) -> None:
+    """Before its first deletion a group is only skipped; after it, the run stops."""
+    _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_remove = os.remove
+
+    def remove_unless_locked(path: str | os.PathLike[str]) -> None:
+        """Delete for real, except one file that cannot be deleted.
+
+        Args:
+            path: File to delete.
+
+        Raises:
+            PermissionError: For the file named by `failing`.
+        """
+        if Path(path).name == failing:
+            raise PermissionError(13, "Permission denied", str(path))
+        real_remove(path)
+
+    monkeypatch.setattr(os, "remove", remove_unless_locked)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == statuses
+    assert "Permission denied" in outcomes[0].detail
+    assert sorted(p.name for p in root.glob("a*.md")) == remaining
+    assert [a["action"] for a in outcomes[0].actions].count("backup") == 3
 
 
 @windows_only
