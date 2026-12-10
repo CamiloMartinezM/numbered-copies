@@ -1,6 +1,8 @@
 
 Folder: <folder>
 14 files scanned, 5 groups, 13 files in groups (285.0 B)
+Numbered folders (1), never cleaned:
+  archive (1)
 Rules
 ┏━━━┳━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━━━┳━━━━━┳━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃   ┃  # ┃ Rule                                                                   ┃ green ┃ yellow ┃ red ┃ n/a ┃ Folder                                                       ┃

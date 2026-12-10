@@ -7,3 +7,5 @@
 - The group tables of `scan`, `check`, and `clean` show each copy's full modification time, seconds included, instead of cutting it to the first 16 characters. A time before 1970 keeps its ` UTC` marker, and a time that cannot be represented shows its whole `... ns since 1970` text.
 - `scan`'s Newest column lists every copy that has the newest modification time, for example `(1), (2)` or `plain, (2)`, instead of showing only the highest-numbered one of a tie.
 - `check` rejects a `--json` or `--write-flagged` path that is a folder or whose parent folder does not exist before it reads any copy: it names the option and the path and exits 2, instead of ending in a traceback after the whole check.
+- `scan` and `check` name the numbered folders (never cleaned) and the folders that could not be listed, relative to the scanned folder under the summary, instead of only counting them in rule 10 or, for `scan`, not mentioning them. A long list ends with "and N more"; `check --json` keeps the full lists.
+- `scan` exits 1 when a folder could not be listed, because groups may be missing from its list, and 0 otherwise. Numbered folders alone do not change its exit code.

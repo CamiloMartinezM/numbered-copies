@@ -67,6 +67,8 @@ _WORD = {
     Status.RED: "[bold red]● RED[/]",
 }
 _DIFF_LINES = 40
+# Most folder paths one section of the output lists before it ends with "and N more".
+_FOLDER_LIST_LIMIT = 20
 
 _ExistingFolder = Annotated[
     Path, Parameter(validator=validators.Path(exists=True, file_okay=False, dir_okay=True))
@@ -92,17 +94,22 @@ app = App(
 def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int:
     """List the groups of numbered copies from file metadata, without reading any file.
 
+    Exits with 1 when a folder could not be listed, so groups may be missing from the list,
+    and with 0 otherwise.
+
     Args:
         folder: Folder to scan.
         exclude_dir: Folder name or glob pattern to skip with everything below it; repeat it
             for more.
 
     Returns:
-        int: Always 0.
+        int: 0, or 1 when a folder could not be listed, so groups may be missing from the list.
     """
     root = Path(os.path.abspath(folder))
     result = scan_folder(root, exclude_dirs=exclude_dir or ())
     _print_scan_summary(result)
+    _print_numbered_dirs(result)
+    _print_unreadable_dirs(result)
     table = Table(title=f"{len(result.groups)} groups", title_justify="left")
     table.add_column("Group")
     table.add_column("Copies (size, modified)")
@@ -114,7 +121,7 @@ def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int
         ]
         table.add_row(escape(group.relative_to(root)), "\n".join(lines), _newest_label(group))
     _console.print(table)
-    return 0
+    return 1 if result.unreadable_dirs else 0
 
 
 @app.command
@@ -358,6 +365,50 @@ def _print_scan_summary(result: ScanResult) -> None:
     )
 
 
+def _print_numbered_dirs(result: ScanResult) -> None:
+    """Print the numbered folders of a scan, which are reported but never cleaned.
+
+    Args:
+        result: The scan.
+    """
+    _print_folder_list("Numbered folders", "never cleaned", result.numbered_dirs, result.root)
+
+
+def _print_unreadable_dirs(result: ScanResult) -> None:
+    """Print the folders a scan could not list, whose files are missing from its groups.
+
+    Args:
+        result: The scan.
+    """
+    _print_folder_list(
+        "Folders that could not be listed",
+        "so their files are missing",
+        result.unreadable_dirs,
+        result.root,
+    )
+
+
+def _print_folder_list(title: str, note: str, folders: list[Path], root: Path) -> None:
+    """Print a heading and the folders below it, relative to the scanned folder.
+
+    Nothing is printed without folders. A long list ends with the number of folders left out.
+
+    Args:
+        title: What the folders are, such as ``"Numbered folders"``.
+        note: Why they are listed, shown after the count.
+        folders: The folders.
+        root: The scanned folder.
+    """
+    if not folders:
+        return
+    names = sorted(folder.relative_to(root).as_posix() for folder in folders)
+    _console.print(f"[bold]{title} ({len(names)}),[/] {note}:")
+    for name in names[:_FOLDER_LIST_LIMIT]:
+        _console.print(f"  {escape(name)}")
+    if len(names) > _FOLDER_LIST_LIMIT:
+        _console.print(f"  ... and {len(names) - _FOLDER_LIST_LIMIT} more")
+
+
 def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> None:
     """Print the rules table, the flagged and warned groups, optional diffs, and the verdict.
 
@@ -368,6 +419,8 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
     """
     root = report.scan.root
     _print_scan_summary(report.scan)
+    _print_numbered_dirs(report.scan)
+    _print_unreadable_dirs(report.scan)
 
     counts = report.rule_counts()
     folder_details = {r.rule: r.detail for r in report.global_results}

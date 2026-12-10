@@ -124,6 +124,72 @@ def test_scan_newest_column_lists_every_copy_with_the_newest_time(
     assert labels["with_plain.md"] == "plain, (2)"
 
 
+@pytest.mark.parametrize(("command", "code"), [("scan", 0), ("check", 1)])
+def test_numbered_folders_are_named(
+    command: str,
+    code: int,
+    root: Path,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+) -> None:
+    """`scan` and `check` list numbered folders, relative to the scanned folder; `scan` exits 0."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    (root / "Projects (1)").mkdir()
+    (root / "sub" / "Notes (2)").mkdir(parents=True)
+
+    assert _run(command, root) == code
+
+    lines = _section(capsys.readouterr().out, "Numbered folders (2)")
+    assert lines == ["Projects (1)", "sub/Notes (2)"]
+
+
+@pytest.mark.parametrize("command", ["scan", "check"])
+def test_unlistable_folders_are_named_and_make_scan_exit_1(
+    command: str,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+) -> None:
+    """A folder that cannot be listed is named; `scan` exits 1 and `check` keeps its yellow 1."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    _ladder(root / "locked", "b.md", ["a\n", "a\nb\n"])
+    _make_unlistable(monkeypatch, root / "locked")
+
+    assert _run(command, root) == 1
+
+    assert _section(capsys.readouterr().out, "Folders that could not be listed (1)") == ["locked"]
+
+
+@pytest.mark.parametrize("command", ["scan", "check"])
+def test_folders_that_are_fine_print_no_folder_sections(
+    command: str, root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Without numbered or unlistable folders, neither section is printed and the code is 0."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+
+    assert _run(command, root) == 0
+
+    out = capsys.readouterr().out
+    assert "Numbered folders" not in out
+    assert "could not be listed" not in out
+
+
+def test_a_long_list_of_numbered_folders_ends_with_a_count(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Only the first folders are listed; the line after them says how many more there are."""
+    for number in range(1, 26):
+        (root / f"Dir ({number})").mkdir()
+
+    assert _run("scan", root) == 0
+
+    lines = _section(capsys.readouterr().out, "Numbered folders (25)")
+    assert len(lines) == 21
+    assert lines[0] == "Dir (1)"
+    assert lines[-1] == "... and 5 more"
+
+
 def test_check_exit_codes_green_yellow_red(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -432,6 +498,54 @@ def _table_column(out: str, index: int) -> dict[str, str]:
         if line.startswith("\u2502") and len(parts) == 3 and parts[0]:
             cells[parts[0]] = parts[index]
     return cells
+
+
+def _make_unlistable(monkeypatch: pytest.MonkeyPatch, folder: Path) -> None:
+    """Make `os.scandir` refuse to list `folder`, as for a folder without permission.
+
+    Args:
+        monkeypatch: Pytest's monkeypatch fixture.
+        folder: The folder to hide.
+    """
+    real_scandir = os.scandir
+
+    def fake_scandir(path: str) -> object:
+        """Refuse to list `folder`, list everything else for real.
+
+        Args:
+            path: Folder `os.walk` wants to list.
+
+        Returns:
+            object: The real `os.scandir` iterator for other folders.
+
+        Raises:
+            PermissionError: For `folder`.
+        """
+        if Path(path) == folder:
+            raise PermissionError(13, "Access is denied", path)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+
+def _section(out: str, heading: str) -> list[str]:
+    """Read the indented lines under a heading of a command's output.
+
+    Args:
+        out: What a command printed.
+        heading: The start of the heading line, such as ``"Numbered folders (2)"``.
+
+    Returns:
+        list[str]: The lines after the heading that start with a space, without the indent.
+    """
+    lines = out.splitlines()
+    (start,) = (i for i, line in enumerate(lines) if line.startswith(heading))
+    section = []
+    for line in lines[start + 1 :]:
+        if not line.startswith(" "):
+            break
+        section.append(line.strip())
+    return section
 
 
 def _uncomment_all(path: Path) -> None:

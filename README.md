@@ -56,6 +56,8 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 
 `--exclude-dir NAME` (repeatable, glob patterns such as `.git` or `.*`) skips folders with everything below them. Symlinked folders and Windows junctions are never followed.
 
+`scan` and `check` name two kinds of folder under the summary, relative to the scanned folder, up to 20 of each followed by "and N more" (`check --json` keeps the full lists): numbered folders such as `Projects (1)`, which are never cleaned, and folders that could not be listed, whose files are missing from the result. Exit codes of `scan`: 0, or 1 when a folder could not be listed, because groups may then be missing from its list; numbered folders alone leave it at 0.
+
 `check` looks at the `--json` and `--write-flagged` paths before it reads anything: a path that is a folder, or whose parent folder does not exist, is named in a message and ends the command with exit code 2, so a typo costs no check. An existing file is overwritten.
 
 ## Groups and copies
