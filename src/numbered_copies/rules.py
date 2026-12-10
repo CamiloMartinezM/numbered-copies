@@ -448,17 +448,9 @@ def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult
         return RuleResult(4, Status.RED, f"plain is not UTF-8 text but ({kept}) is")
     if kept_text is None or plain_text is None:
         return RuleResult(4, Status.NA, _no_text({0: contents[0], kept: contents[kept]}))
-    if len(kept_text) < len(plain_text):
-        return RuleResult(
-            4,
-            Status.RED,
-            f"({kept}) has {len(kept_text):,} characters; plain has {len(plain_text):,}",
-        )
-    return RuleResult(
-        4,
-        Status.GREEN,
-        f"({kept}) has {len(kept_text):,} characters; plain has {len(plain_text):,}",
-    )
+    status = Status.RED if len(kept_text) < len(plain_text) else Status.GREEN
+    detail = f"({kept}) has {len(kept_text):,} characters; plain has {len(plain_text):,}"
+    return RuleResult(4, status, detail)
 
 
 def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:

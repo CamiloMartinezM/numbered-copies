@@ -56,6 +56,16 @@ __all__ = ["app", "check", "clean", "main", "scan"]
 
 _console = Console(highlight=False)
 
+app = App(
+    name="numbered-copies",
+    help=(
+        "Find numbered copies such as 'name (1).ext' left by sync clients, check whether the "
+        "highest-numbered copy is clearly the one to keep, and clean up safely."
+    ),
+    version=__version__,
+    default_parameter=Parameter(negative=()),
+)
+
 # How a status shows in tables and in the verdict line.
 _MARK = {
     Status.GREEN: "[green]●[/]",
@@ -80,16 +90,6 @@ _ExcludeDirs = Annotated[list[str] | None, Parameter(name="--exclude-dir", consu
 _AcceptFile = Annotated[
     Path | None, Parameter(validator=validators.Path(exists=True, dir_okay=False))
 ]
-
-app = App(
-    name="numbered-copies",
-    help=(
-        "Find numbered copies such as 'name (1).ext' left by sync clients, check whether the "
-        "highest-numbered copy is clearly the one to keep, and clean up safely."
-    ),
-    version=__version__,
-    default_parameter=Parameter(negative=()),
-)
 
 
 @app.command

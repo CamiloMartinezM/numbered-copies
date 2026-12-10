@@ -438,7 +438,8 @@ def _deletion_blocker(planned: PlannedGroup) -> str | None:
     matter, but every file the group will delete or rename, the kept copy included, must not
     be read-only and must be openable with delete access, which a file that another program
     holds open without sharing delete access is not. The check is made once, so a file that is
-    locked after it still stops the group at its deletion.
+    locked after it still fails at its deletion: the group is skipped if nothing was deleted
+    yet, and the run stops otherwise.
 
     Args:
         planned: The group's plan.
@@ -557,7 +558,11 @@ def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
         if parsed is not None and group_key(parsed[0]) == key:
             numbered.append((parsed[1], name))
     others = [group.folder / name for _number, name in sorted(numbered)]
-    return list(dict.fromkeys([planned.keep.path, planned.target, *others]))
+    candidates: list[Path] = []
+    for path in [planned.keep.path, planned.target, *others]:
+        if path not in candidates:  # the kept copy's own name is also among the copy names
+            candidates.append(path)
+    return candidates
 
 
 def _sha256(path: Path) -> str:
