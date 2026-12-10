@@ -27,6 +27,7 @@ __all__ = [
     "FileContent",
     "Group",
     "ScanResult",
+    "group_key",
     "parse_copy_name",
     "read_content",
     "scan_folder",
@@ -214,6 +215,22 @@ def parse_copy_name(name: str) -> tuple[str, int] | None:
     return match["stem"] + suffix, int(match["number"])
 
 
+def group_key(plain_name: str) -> str:
+    """Return the key that names a group: its plain name, casefolded.
+
+    Files whose plain names have the same key are one group on every file system, so
+    ``Notes.md`` and ``notes (1).md`` belong together. Code that matches a file name against a
+    group's plain name compares these keys, never the names themselves.
+
+    Args:
+        plain_name: A plain name such as ``"Notes.md"``.
+
+    Returns:
+        str: The key, such as ``"notes.md"``.
+    """
+    return plain_name.casefold()
+
+
 def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
     """Find every group of numbered copies below `root`, reading metadata only.
 
@@ -366,11 +383,11 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
     numbered: dict[str, dict[int, list[str]]] = defaultdict(lambda: defaultdict(list))
     spelling_of_copy: dict[str, str] = {}
     for name in sorted(names):
-        plain_files[name.casefold()].append(name)
+        plain_files[group_key(name)].append(name)
         parsed = parse_copy_name(name)
         if parsed is not None:
             plain_name, number = parsed
-            numbered[plain_name.casefold()][number].append(name)
+            numbered[group_key(plain_name)][number].append(name)
             spelling_of_copy[name] = plain_name
     for key, members in numbered.items():
         if key in plain_files:
@@ -395,8 +412,8 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
     nested_keys: set[str] = set()
     for key, plain_name in plain_names.items():
         parsed = parse_copy_name(plain_name)
-        if parsed is not None and parsed[0].casefold() in numbered:
-            nested_keys |= {key, parsed[0].casefold()}
+        if parsed is not None and group_key(parsed[0]) in numbered:
+            nested_keys |= {key, group_key(parsed[0])}
 
     groups = []
     for key, members in numbered.items():

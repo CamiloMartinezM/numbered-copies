@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from numbered_copies import __version__
-from numbered_copies.copies import parse_copy_name
+from numbered_copies.copies import group_key, parse_copy_name
 from numbered_copies.rules import Status
 
 if TYPE_CHECKING:
@@ -543,10 +543,10 @@ def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
     Returns:
         list[Path]: The kept copy's own path, the plain name, then every file in the group's
             folder whose name parses as a copy of the group's plain name, under any number, in
-            number order. Plain names are compared with `str.casefold`.
+            number order. Plain names are compared by `group_key`.
     """
     group = planned.report.group
-    plain_key = group.plain_name.casefold()
+    key = group_key(group.plain_name)
     try:
         names = os.listdir(group.folder)
     except OSError:
@@ -554,7 +554,7 @@ def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
     numbered = []
     for name in names:
         parsed = parse_copy_name(name)
-        if parsed is not None and parsed[0].casefold() == plain_key:
+        if parsed is not None and group_key(parsed[0]) == key:
             numbered.append((parsed[1], name))
     others = [group.folder / name for _number, name in sorted(numbered)]
     return list(dict.fromkeys([planned.keep.path, planned.target, *others]))

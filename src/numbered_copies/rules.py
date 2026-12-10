@@ -189,7 +189,7 @@ def evaluate_group(
         if unreadable:
             reasons.append(", ".join(copy_label(n) for n in unreadable) + " could not be read")
         if changed:
-            reasons.append(", ".join(copy_label(n) for n in changed) + " changed during the check")
+            reasons.append(_changed_during_check(changed))
         reason = "not evaluated: " + "; ".join(reasons)
         results += [RuleResult(rule, Status.NA, reason) for rule in (3, 4, 5, 6, 7, 8)]
     else:
@@ -670,6 +670,18 @@ def _with_note(detail: str, note: str) -> str:
     return f"{detail}; {note}" if note else detail
 
 
+def _changed_during_check(changed: list[int]) -> str:
+    """Name the copies whose size or time differed from the scan, or changed while read.
+
+    Args:
+        changed: Their copy numbers.
+
+    Returns:
+        str: For example ``"plain, (2) changed during the check"``.
+    """
+    return ", ".join(copy_label(n) for n in changed) + " changed during the check"
+
+
 def _safety_rule(group: Group, unreadable: list[int], changed: list[int]) -> RuleResult:
     """Rule 9: copies readable and unchanged, (max) not empty, no nesting, no shared number.
 
@@ -685,7 +697,7 @@ def _safety_rule(group: Group, unreadable: list[int], changed: list[int]) -> Rul
     if unreadable:
         problems.append("could not read " + ", ".join(copy_label(n) for n in unreadable))
     if changed:
-        problems.append(", ".join(copy_label(n) for n in changed) + " changed during the check")
+        problems.append(_changed_during_check(changed))
     if group.kept.size == 0:
         problems.append(f"({group.max_number}) is empty")
     if group.nested:
