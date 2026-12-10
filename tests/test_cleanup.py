@@ -4,9 +4,10 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import IO, Any
 
 import pytest
 
@@ -294,6 +295,89 @@ def test_apply_finds_renumbered_kept_copy_by_hash(
     assert outcome.status == "done"
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
     assert _sha(plain) == kept_sha
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_search_skips_a_candidate_that_fails_while_it_is_read(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    """An `OSError` on one candidate means "not here"; the next candidate still holds the copy."""
+    plain, _first, kept = _ladder(root, "a.md", _growing(3))
+    kept_sha = _sha(kept)
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_remove = os.remove
+    real_open: Callable[..., IO[Any]] = Path.open
+    deletions_done = False
+
+    def remove_and_note_the_last(path: str | os.PathLike[str]) -> None:
+        """Delete for real; the plain file is the last copy to go.
+
+        Args:
+            path: File to delete.
+        """
+        nonlocal deletions_done
+        real_remove(path)
+        deletions_done = Path(path) == plain
+
+    def open_after_the_client_moved_the_file(self: Path, *args: Any, **kwargs: Any) -> IO[Any]:
+        """Once the deletions are done, let the sync client move the kept copy under the search.
+
+        The kept copy is renamed to the plain name after the search saw it, and reading its old
+        path then fails.
+
+        Args:
+            self: The path being opened.
+            *args: Passed on to `Path.open`.
+            **kwargs: Passed on to `Path.open`.
+
+        Returns:
+            IO[Any]: The opened file.
+
+        Raises:
+            OSError: The first time the kept copy's old path is opened after the deletions.
+        """
+        nonlocal deletions_done
+        if deletions_done and self == kept:
+            deletions_done = False
+            os.rename(kept, plain)
+            raise error(f"{self} is gone")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", remove_and_note_the_last)
+    monkeypatch.setattr(Path, "open", open_after_the_client_moved_the_file)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert sorted(p.name for p in root.iterdir()) == ["a.md"]
+    assert _sha(plain) == kept_sha
+    assert outcome.actions[-1]["action"] == "renamed by sync client"
+
+
+def test_group_stops_when_no_candidate_holds_the_kept_copy(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The group stops with "no longer found" only when no candidate holds the kept copy."""
+    plain, _first, kept = _ladder(root, "a.md", _growing(3))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_remove = os.remove
+
+    def remove_and_lose_the_kept_copy(path: str | os.PathLike[str]) -> None:
+        """Delete for real; with the last deletion, the kept copy disappears as well.
+
+        Args:
+            path: File to delete.
+        """
+        real_remove(path)
+        if Path(path) == plain:
+            real_remove(kept)
+
+    monkeypatch.setattr(os, "remove", remove_and_lose_the_kept_copy)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "stopped"
+    assert outcome.detail == "the kept copy is no longer found"
 
 
 def test_apply_stops_when_a_path_now_holds_another_file(

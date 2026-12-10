@@ -333,7 +333,8 @@ def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
 
     A sync client may renumber the remaining copy, or give it the plain name, once its
     siblings are gone. The kept copy's own path is checked first, then the plain name, then
-    the other copy names.
+    the other copy names. A candidate that cannot be checked or read, because the sync client
+    moved it meanwhile or for any other file-system reason, is not here, and the search goes on.
 
     Args:
         planned: The group's plan.
@@ -347,8 +348,11 @@ def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
         copy.path for copy in group.copies.values() if copy.number not in {0, group.max_number}
     ]
     for path in candidates:
-        if path.is_file() and _sha256(path) == sha256:
-            return path
+        try:
+            if path.is_file() and _sha256(path) == sha256:
+                return path
+        except OSError:
+            continue
     return None
 
 
