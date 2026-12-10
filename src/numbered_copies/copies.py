@@ -45,6 +45,10 @@ _COMPOUND_COPY = re.compile(
     re.IGNORECASE,
 )
 
+# A lone numbered file is listed only with a number below this one; from here up, "Holiday
+# (2001).md" looks like a year or a serial number rather than a copy.
+_LONE_NUMBER_LIMIT = 1000
+
 _HASH_CHUNK = 1024 * 1024
 
 
@@ -135,6 +139,9 @@ class ScanResult:
         groups: Groups sorted by their relative path.
         numbered_dirs: Folders whose names look like numbered copies (reported, not grouped).
         unreadable_dirs: Folders that could not be listed, so their files are missing.
+        lone_files: Numbered files with a number below 1000 that belong to no group: no plain
+            file and no other copy of their plain name in their folder, such as a lone
+            ``notes (1).md``. Sorted by relative path; reported for information, never cleaned.
     """
 
     root: Path
@@ -142,6 +149,7 @@ class ScanResult:
     groups: list[Group]
     numbered_dirs: list[Path]
     unreadable_dirs: list[Path]
+    lone_files: list[Path]
 
 
 @dataclass(frozen=True)
@@ -196,7 +204,8 @@ def parse_copy_name(name: str) -> tuple[str, int] | None:
 def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
     """Find every group of numbered copies below `root`, reading metadata only.
 
-    A group needs at least two files: the plain file and a copy, or two copies. Symlinked
+    A group needs at least two files: the plain file and a copy, or two copies. A numbered
+    file that is in no group, with a number below 1000, is reported as a lone file. Symlinked
     folders and Windows junctions are not followed, and paths stay as walked from `root`.
 
     Args:
@@ -204,7 +213,8 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
         exclude_dirs: Glob patterns for folder names to skip with everything below them.
 
     Returns:
-        ScanResult: The groups, numbered folders, and folders that could not be listed.
+        ScanResult: The groups, numbered folders, folders that could not be listed, and lone
+            numbered files.
 
     Raises:
         NotADirectoryError: If `root` is not an existing folder.
@@ -244,10 +254,14 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
         names_by_folder[file.parent].add(file.name)
 
     groups: list[Group] = []
+    lone_files: list[Path] = []
     for folder, names in names_by_folder.items():
-        groups += _groups_in_folder(folder, names)
+        folder_groups, folder_lone_files = _groups_in_folder(folder, names)
+        groups += folder_groups
+        lone_files += folder_lone_files
 
     groups.sort(key=lambda group: group.relative_to(root))
+    lone_files.sort(key=lambda path: path.relative_to(root).as_posix())
     numbered_dirs = [d for d in dirs if parse_copy_name(d.name) is not None]
     return ScanResult(
         root=root,
@@ -255,6 +269,7 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
         groups=groups,
         numbered_dirs=numbered_dirs,
         unreadable_dirs=sorted(unreadable),
+        lone_files=lone_files,
     )
 
 
@@ -290,15 +305,16 @@ def read_content(path: Path) -> FileContent:
     return FileContent(sha256=digest.hexdigest(), text=text, error=None)
 
 
-def _groups_in_folder(folder: Path, names: set[str]) -> list[Group]:
-    """Group the files of one folder by plain name, ignoring case.
+def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[Path]]:
+    """Group the files of one folder by plain name, ignoring case, and find its lone files.
 
     Args:
         folder: The folder.
         names: The names of the files in it.
 
     Returns:
-        list[Group]: The groups, in no particular order.
+        tuple[list[Group], list[Path]]: The groups and the lone numbered files, each in no
+            particular order.
     """
     # File names per copy number for each casefolded plain name, then the plain files. Names
     # are visited in sorted order, so the first file of a shared slot is always the same one.
@@ -317,11 +333,13 @@ def _groups_in_folder(folder: Path, names: set[str]) -> list[Group]:
             members[0] = plain_files[key]
     # A lone numbered name, with neither a plain file nor another copy, is not a group:
     # "Paper (2001).md" or "Report (1).pdf" alone duplicates nothing.
-    numbered = {
-        key: members
-        for key, members in numbered.items()
-        if sum(len(files) for files in members.values()) > 1
-    }
+    lone: dict[str, int] = {}
+    for key, members in list(numbered.items()):
+        if sum(len(files) for files in members.values()) == 1:
+            ((number, (name,)),) = members.items()
+            if number < _LONE_NUMBER_LIMIT:
+                lone[name] = number
+            del numbered[key]
 
     # The spelling of the plain file wins; without one, the kept copy's spelling does.
     plain_names = {
@@ -356,7 +374,11 @@ def _groups_in_folder(folder: Path, names: set[str]) -> list[Group]:
                 collisions,
             )
         )
-    return groups
+    # A file that is also the plain file of a group is accounted for there.
+    grouped = {
+        name for members in numbered.values() for files in members.values() for name in files
+    }
+    return groups, [folder / name for name in lone if name not in grouped]
 
 
 def _stat_copy(path: Path, number: int) -> CopyFile:

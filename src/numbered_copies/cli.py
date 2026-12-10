@@ -103,6 +103,7 @@ def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int
     root = Path(os.path.abspath(folder))
     result = scan_folder(root, exclude_dirs=exclude_dir or ())
     _print_scan_summary(result)
+    _print_lone_files(result)
     table = Table(title=f"{len(result.groups)} groups", title_justify="left")
     table.add_column("Group")
     table.add_column("Copies (size, modified)")
@@ -333,6 +334,25 @@ def _print_scan_summary(result: ScanResult) -> None:
     )
 
 
+def _print_lone_files(result: ScanResult) -> None:
+    """Print the lone numbered files, when there are any.
+
+    A lone numbered file has no plain file and no other copy, so it is in no group. The list
+    is for information: it never changes the verdict, and `clean` never touches these files.
+
+    Args:
+        result: The scan.
+    """
+    if not result.lone_files:
+        return
+    _console.print(
+        f"[bold]Lone numbered files ({len(result.lone_files):,}):[/] no plain file and no other "
+        "copy; listed for information, never cleaned"
+    )
+    for path in result.lone_files:
+        _console.print(f"  {escape(path.relative_to(result.root).as_posix())}")
+
+
 def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> None:
     """Print the rules table, the flagged and warned groups, optional diffs, and the verdict.
 
@@ -343,6 +363,7 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
     """
     root = report.scan.root
     _print_scan_summary(report.scan)
+    _print_lone_files(report.scan)
 
     counts = report.rule_counts()
     folder_details = {r.rule: r.detail for r in report.global_results}
@@ -553,6 +574,7 @@ def _report_json(report: FolderReport) -> dict[str, object]:
         ],
         "numbered_dirs": [str(p) for p in report.scan.numbered_dirs],
         "unreadable_dirs": [str(p) for p in report.scan.unreadable_dirs],
+        "lone_files": [p.relative_to(root).as_posix() for p in report.scan.lone_files],
         "groups": [
             {
                 "group": g.group.relative_to(root),

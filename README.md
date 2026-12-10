@@ -65,8 +65,11 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 | Group | A plain name and its copies in one folder, compared ignoring case (`Notes.md` and `notes (1).md` are one group); at least two files, so a lone `Paper (2001).md` or `Report (1).pdf` is not a group |
 | Ladder | The copy numbers present in a group |
 | Kept copy | The highest-numbered copy, `(max)` |
+| Lone numbered file | `name (N).ext` with N below 1000 that is in no group: no plain file and no other copy of its plain name in its folder, such as a single `notes (1).md` |
 
 A group is **clear** with no yellow or red result, **warned** with yellow but no red, and **flagged** with any red.
+
+`scan` and `check` list lone numbered files under "Lone numbered files" after the summary, and `check --json` has them as `lone_files`, because one can be what is left after a sync client deleted its siblings. The list is for information: it never changes the verdict or the exit code, and `clean` never touches these files.
 
 ## Rules
 

@@ -215,6 +215,19 @@ def test_rule1_mixed_max_numbers_yellow(tmp_path: Path) -> None:
     assert "(2)" in detail
 
 
+def test_lone_numbered_files_never_change_the_verdict(tmp_path: Path) -> None:
+    """Lone numbered files are listed by the scan, but no rule judges them."""
+    (tmp_path / "notes (1).md").write_text("x", encoding="utf-8")
+    alone = check_folder(scan_folder(tmp_path))
+    _ladder(tmp_path, "a.md", {0: ("a\n", 0), 1: ("a\nb\n", 10)})
+    with_group = check_folder(scan_folder(tmp_path))
+
+    assert alone.scan.lone_files == [tmp_path / "notes (1).md"]
+    assert alone.verdict is Status.GREEN
+    assert with_group.verdict is Status.GREEN
+    assert [g.group.plain_name for g in with_group.groups] == ["a.md"]
+
+
 def test_rule10_numbered_dir_yellow(tmp_path: Path) -> None:
     """A numbered folder is reported as a folder-level warning."""
     (tmp_path / "Folder (1)").mkdir()

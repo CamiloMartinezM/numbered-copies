@@ -103,6 +103,47 @@ def test_scan_ignores_lone_numbered_file_without_siblings(tmp_path: Path) -> Non
     assert scan_folder(tmp_path).groups == []
 
 
+def test_scan_lists_lone_numbered_files(tmp_path: Path) -> None:
+    """A numbered file with no plain file and no sibling copy is reported, not grouped."""
+    _write(tmp_path / "notes (1).md")
+    _write(tmp_path / "sub" / "archive (2).tar.gz")
+    _write(tmp_path / "Budget (2019) (1).md")
+    _write(tmp_path / "todo.txt")
+
+    scan = scan_folder(tmp_path)
+
+    assert scan.groups == []
+    assert scan.lone_files == [
+        tmp_path / "Budget (2019) (1).md",
+        tmp_path / "notes (1).md",
+        tmp_path / "sub" / "archive (2).tar.gz",
+    ]
+
+
+def test_scan_lone_files_below_1000_only(tmp_path: Path) -> None:
+    """Numbers from 1000 up look like years, so such a name alone is not reported."""
+    _write(tmp_path / "Report (999).md")
+    _write(tmp_path / "Summary (1000).md")
+    _write(tmp_path / "Holiday (2001).md")
+
+    assert scan_folder(tmp_path).lone_files == [tmp_path / "Report (999).md"]
+
+
+def test_scan_numbered_files_of_a_group_are_not_lone(tmp_path: Path) -> None:
+    """A file with a plain file or a sibling copy, in any spelling, belongs to a group."""
+    _write(tmp_path / "a.md")
+    _write(tmp_path / "a (1).md")
+    _write(tmp_path / "Notes (1).md")
+    _write(tmp_path / "notes (2).md")
+    _write(tmp_path / "Report (5).md")
+    _write(tmp_path / "Report (5) (1).md")
+
+    scan = scan_folder(tmp_path)
+
+    assert len(scan.groups) == 3
+    assert scan.lone_files == []
+
+
 def test_year_like_names_do_not_nest_real_copies(tmp_path: Path) -> None:
     """A duplicate of a year-titled note is a normal group, not nested with a phantom group."""
     _write(tmp_path / "Budget (2019).md", "v1")
