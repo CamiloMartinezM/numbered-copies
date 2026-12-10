@@ -380,6 +380,75 @@ def test_group_stops_when_no_candidate_holds_the_kept_copy(
     assert outcome.detail == "the kept copy is no longer found"
 
 
+@pytest.mark.parametrize("new_name", ["x (1).md", "X (1).md"])
+def test_kept_copy_renumbered_into_a_missing_slot_is_found(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_name: str
+) -> None:
+    """A ladder with a gap: the sync client moves (2) into the free slot (1) and is still found."""
+    _plain, _first, kept = _ladder(root, "x.md", _growing(3))
+    (root / "x (1).md").unlink()
+    kept_sha = _sha(kept)
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    after_plain_deleted = _after_deleting(
+        monkeypatch, root / "x.md", lambda: os.rename(kept, root / new_name)
+    )
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert after_plain_deleted
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == ["x.md"]
+    assert _sha(root / "x.md") == kept_sha
+    assert outcome.actions[-1]["action"] == "rename"
+    assert outcome.actions[-1]["from"] == str(root / new_name)
+
+
+def test_search_never_renames_another_file(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Other copy numbers with other content, and other groups' files, are never renamed."""
+    _ladder(root, "x.md", _growing(3, "x"))
+    (root / "x (1).md").unlink()
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    kept_content = (root / "x (2).md").read_text(encoding="utf-8")
+
+    def lose_the_kept_copy_and_add_strangers() -> None:
+        """Remove the kept copy; leave a copy with other content and another group's file."""
+        os.remove(root / "x (2).md")
+        (root / "x (7).md").write_text("some other file", encoding="utf-8")
+        (root / "y (1).md").write_text(kept_content, encoding="utf-8")
+
+    _after_deleting(monkeypatch, root / "x.md", lose_the_kept_copy_and_add_strangers)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "stopped"
+    assert outcome.detail == "the kept copy is no longer found"
+    assert sorted(p.name for p in root.iterdir()) == ["x (7).md", "y (1).md"]
+    assert (root / "x (7).md").read_text(encoding="utf-8") == "some other file"
+
+
+def test_search_checks_the_kept_copys_own_name_before_other_numbers(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the same content under two names, the kept copy's own name is the one renamed."""
+    _plain, _first, kept = _ladder(root, "x.md", _growing(3))
+    (root / "x (1).md").unlink()
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    kept_content = kept.read_text(encoding="utf-8")
+
+    def add_another_file_with_the_same_content() -> None:
+        """Let a sync client leave a copy of the kept content in the free slot."""
+        (root / "x (1).md").write_text(kept_content, encoding="utf-8", newline="")
+
+    _after_deleting(monkeypatch, root / "x.md", add_another_file_with_the_same_content)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert sorted(p.name for p in root.iterdir()) == ["x (1).md", "x.md"]
+
+
 def test_apply_stops_when_a_path_now_holds_another_file(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -489,6 +558,37 @@ def test_missing_plain_file_group_renames_kept_copy(root: Path, tmp_path: Path) 
     assert outcome.status == "done"
     assert sorted(p.name for p in root.iterdir()) == ["x.md"]
     assert (root / "x.md").read_text(encoding="utf-8") == "x22"
+
+
+def _after_deleting(
+    monkeypatch: pytest.MonkeyPatch, path: Path, action: Callable[[], object]
+) -> list[bool]:
+    """Run `action` right after the cleanup deletes `path`, as a sync client reacting to it.
+
+    Args:
+        monkeypatch: Fixture that replaces `os.remove` for the test.
+        path: The deletion to react to.
+        action: What the "sync client" does once the file is gone.
+
+    Returns:
+        list[bool]: Gets one ``True`` when the reaction ran, so a test can check it did.
+    """
+    real_remove = os.remove
+    ran: list[bool] = []
+
+    def remove_then_react(target: str | os.PathLike[str]) -> None:
+        """Delete for real, then react to the deletion of `path`.
+
+        Args:
+            target: File to delete.
+        """
+        real_remove(target)
+        if Path(target) == path:
+            action()
+            ran.append(True)
+
+    monkeypatch.setattr(os, "remove", remove_then_react)
+    return ran
 
 
 def _growing(count: int, prefix: str = "line") -> list[str]:

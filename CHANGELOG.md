@@ -6,3 +6,4 @@
 - `scan`, `check`, and `clean` no longer crash when the copies in groups add up to 1 PiB or more (sparse files, for example): the total size is shown in TB, for example `1024.0 TB`.
 - `clean --apply` writes `manifest.json` as soon as the backup folder exists, so a backup folder never lacks a manifest, even when the plan is empty or the run ends during the first group.
 - `clean --apply` no longer stops a group when a file disappears or cannot be read while it looks for the kept copy after the deletions, for example because a sync client renamed it at that moment: that name counts as "not here" and the search goes on to the next one.
+- `clean --apply` finds the kept copy after the deletions under any copy number of its group, not only under the numbers the group had, so a sync client that renumbers `x (2).md` into the free slot `x (1).md` no longer stops the run. Only a file with the kept copy's hash is renamed.

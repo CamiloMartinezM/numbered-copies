@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from numbered_copies import __version__
+from numbered_copies.copies import parse_copy_name
 from numbered_copies.rules import Status
 
 if TYPE_CHECKING:
@@ -331,10 +332,11 @@ def _matches(copy: CopyFile, sha256: str | None) -> bool:
 def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
     """Find the kept copy after the deletions, by hash, under any of the group's names.
 
-    A sync client may renumber the remaining copy, or give it the plain name, once its
-    siblings are gone. The kept copy's own path is checked first, then the plain name, then
-    the other copy names. A candidate that cannot be checked or read, because the sync client
-    moved it meanwhile or for any other file-system reason, is not here, and the search goes on.
+    A sync client may renumber the remaining copy, even into a number the group never had, or
+    give it the plain name, once its siblings are gone. The kept copy's own path is checked
+    first, then the plain name, then every other copy name of the group in its folder. A
+    candidate that cannot be checked or read, because the sync client moved it meanwhile or for
+    any other file-system reason, is not here, and the search goes on.
 
     Args:
         planned: The group's plan.
@@ -343,17 +345,39 @@ def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
     Returns:
         Path | None: Where the kept copy is now, or None if no name holds it.
     """
-    group = planned.report.group
-    candidates = [planned.keep.path, planned.target] + [
-        copy.path for copy in group.copies.values() if copy.number not in {0, group.max_number}
-    ]
-    for path in candidates:
+    for path in _kept_copy_candidates(planned):
         try:
             if path.is_file() and _sha256(path) == sha256:
                 return path
         except OSError:
             continue
     return None
+
+
+def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
+    """List where the kept copy may be after the deletions, most likely place first.
+
+    Args:
+        planned: The group's plan.
+
+    Returns:
+        list[Path]: The kept copy's own path, the plain name, then every file in the group's
+            folder whose name parses as a copy of the group's plain name, under any number, in
+            number order. Plain names are compared with `str.casefold`, as grouping does.
+    """
+    group = planned.report.group
+    plain_key = group.plain_name.casefold()
+    try:
+        names = os.listdir(group.folder)
+    except OSError:
+        names = []
+    numbered = []
+    for name in names:
+        parsed = parse_copy_name(name)
+        if parsed is not None and parsed[0].casefold() == plain_key:
+            numbered.append((parsed[1], name))
+    others = [group.folder / name for _number, name in sorted(numbered)]
+    return list(dict.fromkeys([planned.keep.path, planned.target, *others]))
 
 
 def _sha256(path: Path) -> str:

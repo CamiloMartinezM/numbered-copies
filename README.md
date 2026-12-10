@@ -104,7 +104,7 @@ The kept copy is always `(max)`; to keep a different copy, handle that group by 
 1. checks that every copy still has the size, modification time and SHA-256 the check recorded, and that none of the copies to delete is read-only, and skips the group untouched otherwise;
 2. copies every copy, the kept one too, into the backup folder, keeping relative paths, and verifies each backup's hash;
 3. deletes the other copies from the highest number down to the plain file, verifying each one right before deleting it;
-4. gives the kept copy the plain name, finding it by hash if the sync client already renamed or renumbered it;
+4. gives the kept copy the plain name, finding it by hash, under any copy number of the group, if the sync client already renamed or renumbered it;
 5. verifies that the plain name now holds the kept copy, and rewrites `manifest.json` in the backup folder with every action and hash.
 
 The backup folder defaults to `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`, must lie outside the scanned folder, and must be empty. A run stops at the first group where a file no longer matches what it expects; an interrupted run (Ctrl+C) still records the current group's actions in the manifest.
