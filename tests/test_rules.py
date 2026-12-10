@@ -179,6 +179,19 @@ def test_two_files_in_one_ladder_slot_red_and_never_acceptable(tmp_path: Path) -
     assert _status(accepted, 9) is Status.RED
 
 
+def test_same_number_in_both_compound_spellings_is_red(tmp_path: Path) -> None:
+    """`archive (1).tar.gz` and `archive.tar (1).gz` compete for slot 1, which makes rule 9 red."""
+    (tmp_path / "archive.tar.gz").write_bytes(b"a")
+    (tmp_path / "archive (1).tar.gz").write_bytes(b"ab")
+    (tmp_path / "archive.tar (1).gz").write_bytes(b"abc")
+
+    report = _evaluate(_group(tmp_path, "archive.tar.gz"), accepted=True)
+
+    assert _status(report, 9) is Status.RED
+    assert "(1): archive (1).tar.gz, archive.tar (1).gz" in _detail(report, 9)
+    assert report.verdict is Status.RED
+
+
 def test_binary_files_mark_text_rules_na(tmp_path: Path) -> None:
     """Rules 4, 5 and 8 do not apply to files that are not UTF-8 text."""
     _ladder(tmp_path, "p.pdf", {0: (b"%PDF\xff\x00", 0), 1: (b"%PDF\xff\x00\x01", 10)})

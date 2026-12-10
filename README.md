@@ -61,7 +61,7 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 | Term | Meaning |
 |---|---|
 | Plain file | `name.ext` |
-| Copy N | `name (N).ext`: one space, then a positive number without leading zeros in parentheses, before the last extension (`archive.tar (1).gz`, `README (1)`, `.gitignore (1)`) |
+| Copy N | `name (N).ext`: one space, then a positive number without leading zeros in parentheses, before the last extension (`archive.tar (1).gz`, `README (1)`, `.gitignore (1)`), or before `.tar.gz`, `.tar.bz2`, `.tar.xz` and `.tar.zst` (`archive (1).tar.gz`); both archive forms are copies of `archive.tar.gz` and share one group |
 | Group | A plain name and its copies in one folder, compared ignoring case (`Notes.md` and `notes (1).md` are one group); at least two files, so a lone `Paper (2001).md` or `Report (1).pdf` is not a group |
 | Ladder | The copy numbers present in a group |
 | Kept copy | The highest-numbered copy, `(max)` |

@@ -23,6 +23,13 @@ EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
         (".gitignore (1)", (".gitignore", 1)),
         ("f(x) (1).md", ("f(x).md", 1)),
         ("a (1) (1).md", ("a (1).md", 1)),
+        ("archive (1).tar.gz", ("archive.tar.gz", 1)),
+        ("archive (2).tar.bz2", ("archive.tar.bz2", 2)),
+        ("archive (3).tar.xz", ("archive.tar.xz", 3)),
+        ("archive (10).tar.zst", ("archive.tar.zst", 10)),
+        ("Archive (1).TAR.GZ", ("Archive.TAR.GZ", 1)),
+        ("archive (1) (2).tar.gz", ("archive (1).tar.gz", 2)),
+        ("v1.2 (1).txt", ("v1.2.txt", 1)),
         ("Report (12).pdf", ("Report.pdf", 12)),
         ("AGENTS.md", None),
         ("Report (final).md", None),
@@ -32,6 +39,13 @@ EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
         ("(1).md", None),
         (" (1).md", None),
         ("x (1) .md", None),
+        ("archive.tar.gz", None),
+        ("report (1).final.pdf", None),
+        ("archive (1).tar.7z", None),
+        ("archive (1).tar", ("archive.tar", 1)),
+        ("archive (0).tar.gz", None),
+        ("archive (01).tar.gz", None),
+        ("(1).tar.gz", None),
     ],
 )
 def test_parse_copy_name_cases(name: str, expected: tuple[str, int] | None) -> None:
@@ -175,6 +189,43 @@ def test_scan_two_files_in_one_ladder_slot_are_recorded(tmp_path: Path) -> None:
     (group,) = scan_folder(tmp_path).groups
 
     assert group.slot_collisions == {0: ["A.md", "a.md"], 1: ["A (1).md", "a (1).md"]}
+    assert sorted(group.copies) == [0, 1]
+
+
+def test_scan_joins_both_spellings_of_a_compound_extension(tmp_path: Path) -> None:
+    """`archive (1).tar.gz` and `archive.tar (2).gz` are copies of one archive."""
+    _write(tmp_path / "archive.tar.gz")
+    _write(tmp_path / "archive (1).tar.gz")
+    _write(tmp_path / "archive.tar (2).gz")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "archive.tar.gz"
+    assert sorted(group.copies) == [0, 1, 2]
+    assert group.kept.path == tmp_path / "archive.tar (2).gz"
+    assert group.slot_collisions == {}
+
+
+def test_scan_compound_extension_copies_without_plain_file(tmp_path: Path) -> None:
+    """Copies before a compound extension form a group named like the plain archive."""
+    _write(tmp_path / "archive (1).tar.gz")
+    _write(tmp_path / "archive (2).tar.gz")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "archive.tar.gz"
+    assert sorted(group.copies) == [1, 2]
+
+
+def test_scan_same_number_in_both_compound_spellings_shares_a_slot(tmp_path: Path) -> None:
+    """Both spellings of copy 1 are recorded as two files for one slot."""
+    _write(tmp_path / "archive.tar.gz")
+    _write(tmp_path / "archive (1).tar.gz")
+    _write(tmp_path / "archive.tar (1).gz")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.slot_collisions == {1: ["archive (1).tar.gz", "archive.tar (1).gz"]}
     assert sorted(group.copies) == [0, 1]
 
 

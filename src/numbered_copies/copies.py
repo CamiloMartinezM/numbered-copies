@@ -37,6 +37,14 @@ TEXT_SIZE_LIMIT = 64 * 1024 * 1024
 # A stem ending in " (N)" with N a positive integer without leading zeros.
 _COPY_STEM = re.compile(r"^(?P<stem>.+) \((?P<number>[1-9][0-9]*)\)$")
 
+# A name with " (N)" before one of the compound extensions browsers write it before, as in
+# "archive (1).tar.gz". Only these extensions count, so "v1.2 (1).txt" and "report (1).final.pdf"
+# are read as before.
+_COMPOUND_COPY = re.compile(
+    r"^(?P<stem>.+) \((?P<number>[1-9][0-9]*)\)(?P<extension>\.tar\.(?:gz|bz2|xz|zst))$",
+    re.IGNORECASE,
+)
+
 _HASH_CHUNK = 1024 * 1024
 
 
@@ -154,7 +162,9 @@ def parse_copy_name(name: str) -> tuple[str, int] | None:
     """Split a copy name into its plain name and copy number.
 
     The number sits before the last extension, as `pathlib` defines it, so a leading-dot
-    name such as ``.gitignore (1)`` has no extension.
+    name such as ``.gitignore (1)`` has no extension. It may also sit before ``.tar.gz``,
+    ``.tar.bz2``, ``.tar.xz`` or ``.tar.zst``, so ``archive (1).tar.gz`` and
+    ``archive.tar (1).gz`` are both copy 1 of ``archive.tar.gz``.
 
     Args:
         name: A file or folder name.
@@ -165,9 +175,14 @@ def parse_copy_name(name: str) -> tuple[str, int] | None:
     Examples:
         >>> parse_copy_name("archive.tar (1).gz")
         ('archive.tar.gz', 1)
+        >>> parse_copy_name("archive (1).tar.gz")
+        ('archive.tar.gz', 1)
         >>> parse_copy_name("Report (final).md") is None
         True
     """
+    compound = _COMPOUND_COPY.match(name)
+    if compound is not None:
+        return compound["stem"] + compound["extension"], int(compound["number"])
     suffix = PurePath(name).suffix
     stem = name[: len(name) - len(suffix)]
     match = _COPY_STEM.match(stem)
