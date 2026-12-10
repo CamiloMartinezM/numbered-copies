@@ -505,9 +505,13 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
     elif report.verdict is Status.YELLOW:
         message = _yellow_message(report, counted, include_warned=include_warned)
     else:
+        # Groups that fail rule 9 cannot be accepted, so `--accept` is offered only for others.
+        accept = (
+            "accept reviewed groups with --accept, " if any(g.acceptable for g in flagged) else ""
+        )
         message = (
-            f"{counted}. Review the flagged ones (--diff), accept reviewed groups with "
-            "--accept, or leave them out with --skip-flagged"
+            f"{counted}. Review the flagged ones (--diff), {accept}or leave them out with "
+            "--skip-flagged"
         )
     _console.print(f"Verdict: {_WORD[report.verdict]}: {message}")
 

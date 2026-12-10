@@ -494,6 +494,32 @@ def test_yellow_verdict_does_not_suggest_include_warned_for_accepted_groups(
     assert "--include-warned" not in verdict
 
 
+def test_red_verdict_suggests_accept_for_a_group_that_can_be_accepted(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """A group flagged by rule 3 alone can be reviewed and accepted, so the line says how."""
+    _ladder(root, "a.md", ["longer text", "short"])
+
+    assert _run("check", root) == 2
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "accept reviewed groups with --accept" in verdict
+    assert "--skip-flagged" in verdict
+
+
+def test_red_verdict_does_not_suggest_accept_when_every_flagged_group_fails_rule_9(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """An empty kept copy fails rule 9, which no review can accept, so `--accept` is left out."""
+    _ladder(root, "e.md", ["", ""])
+
+    assert _run("check", root) == 2
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "--accept" not in verdict
+    assert "leave them out with --skip-flagged" in verdict
+
+
 def test_clean_leaves_groups_inside_numbered_folders_unless_included(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
