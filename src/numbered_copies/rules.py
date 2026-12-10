@@ -42,7 +42,7 @@ __all__ = [
 
 RULES: dict[int, str] = {
     1: "Every group has the same highest copy number",
-    2: "Complete ladder: plain file and copies (1) to (max), no gaps",
+    2: "Complete ladder: plain file and copies (1) to (max), no gaps, all spelled alike",
     3: "(max) is the largest copy in bytes",
     4: "(max) has at least as many characters as the plain file",
     5: "(max) has at least as many characters as every other copy",
@@ -678,7 +678,9 @@ def _safety_rule(group: Group, unreadable: list[int], changed: list[int]) -> Rul
         problems.append(f"two files for one copy number ({taken})")
     if problems:
         return RuleResult(9, Status.RED, "; ".join(problems))
-    return RuleResult(9, Status.GREEN, "readable, not empty, not nested")
+    return RuleResult(
+        9, Status.GREEN, "readable, unchanged, not empty, not nested, one file per copy number"
+    )
 
 
 def _fails_rule_9(results: list[RuleResult]) -> bool:
