@@ -359,6 +359,43 @@ def test_kept_copy_not_text_while_others_are_is_red(tmp_path: Path) -> None:
     assert _status(report, 5) is Status.RED
 
 
+def test_binary_plain_file_replaced_by_text_kept_copy_is_red(tmp_path: Path) -> None:
+    """An HTML error page saved under a PDF's name must not pass as the newer, larger version."""
+    page = b"<html><body>404 Not Found, the document moved</body></html>"
+    _ladder(tmp_path, "doc.pdf", {0: (b"%PDF\xff\xfe\x01", 0), 1: (page, 10)})
+
+    report = _evaluate(_group(tmp_path, "doc.pdf"))
+
+    assert _status(report, 4) is Status.RED
+    assert _status(report, 5) is Status.RED
+    assert "plain" in _detail(report, 5)
+    assert report.verdict is Status.RED
+
+
+def test_kind_change_in_rule_5_names_only_copies_of_the_other_kind(tmp_path: Path) -> None:
+    """Empty copies are no kind: only the binary copy is named when the kept copy is text."""
+    _ladder(
+        tmp_path, "d.pdf", {0: (b"%PDF\xff\x00", 0), 1: (b"", 5), 2: (b"text of the new page", 10)}
+    )
+
+    report = _evaluate(_group(tmp_path, "d.pdf"))
+
+    assert _status(report, 5) is Status.RED
+    assert "plain" in _detail(report, 5)
+    assert "(1)" not in _detail(report, 5)
+
+
+def test_accepting_a_kind_change_turns_rules_4_and_5_yellow(tmp_path: Path) -> None:
+    """A reviewed binary-to-text change can be accepted, like any other red result of 4 and 5."""
+    _ladder(tmp_path, "doc.pdf", {0: (b"%PDF\xff\xfe\x01", 0), 1: (b"<html>moved</html>", 10)})
+
+    report = _evaluate(_group(tmp_path, "doc.pdf"), accepted=True)
+
+    assert _status(report, 4) is Status.YELLOW
+    assert _status(report, 5) is Status.YELLOW
+    assert report.verdict is Status.YELLOW
+
+
 def test_rule2_huge_copy_number_stays_short(tmp_path: Path) -> None:
     """A huge copy number gives a short rule 2 message instead of listing every gap."""
     _ladder(tmp_path, "Scan.pdf", {0: (b"%PDF a", 0), 3_000_000: (b"%PDF ab", 10)})

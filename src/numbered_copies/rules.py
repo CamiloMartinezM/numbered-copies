@@ -382,17 +382,18 @@ def _size_rule(kept: int, sizes: dict[int, int]) -> RuleResult:
 def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     """Rule 4: the kept copy has at least as many characters as the plain file.
 
-    Only copies of kind text are compared. An empty copy or one too large to compare has no kind
-    to differ in, so it never makes this rule red.
+    Only copies of kind text are compared. A change of kind, text to binary or binary to text, is
+    red; an empty copy or one too large to compare has no kind to differ in, so it never makes
+    this rule red.
 
     Args:
         kept: The kept copy's number.
         contents: What reading each copy gave, keyed by copy number.
 
     Returns:
-        RuleResult: Red when the plain file has more characters, or is text while the kept
-            copy is binary; n/a without a plain file or when there is no text to compare, and
-            then naming the copies that were too large.
+        RuleResult: Red when the plain file has more characters, or when the plain file and
+            the kept copy differ in kind; n/a without a plain file or when there is no text to
+            compare, and then naming the copies that were too large.
     """
     if 0 not in contents:
         return RuleResult(4, Status.NA, "no plain file")
@@ -400,6 +401,8 @@ def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult
     kept_text, plain_text = texts.get(kept), texts.get(0)
     if contents[kept].kind == "binary" and plain_text is not None:
         return RuleResult(4, Status.RED, f"plain is UTF-8 text but ({kept}) is not")
+    if contents[0].kind == "binary" and kept_text is not None:
+        return RuleResult(4, Status.RED, f"plain is not UTF-8 text but ({kept}) is")
     if kept_text is None or plain_text is None:
         skipped = _too_large({0: contents[0], kept: contents[kept]})
         return RuleResult(4, Status.NA, skipped or "not UTF-8 text")
@@ -419,17 +422,18 @@ def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult
 def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     """Rule 5: the kept copy has at least as many characters as every other copy.
 
-    Only copies of kind text are compared. Empty copies and copies too large to compare have no
-    kind to differ in, so they never make this rule red.
+    Only copies of kind text are compared. A change of kind, text to binary or binary to text, is
+    red; empty copies and copies too large to compare have no kind to differ in, so they never
+    make this rule red.
 
     Args:
         kept: The kept copy's number.
         contents: What reading each copy gave, keyed by copy number.
 
     Returns:
-        RuleResult: Red when another text copy has more characters, or when other copies are
-            text but the kept copy is binary; n/a when no text copies can be compared. Names
-            the copies that were too large to compare.
+        RuleResult: Red when another text copy has more characters, or when another copy
+            differs in kind from the kept copy (naming those copies); n/a when no text copies
+            can be compared. Names the copies that were too large to compare.
     """
     texts = _texts(contents)
     kept_text = texts.get(kept)
@@ -438,6 +442,10 @@ def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     if contents[kept].kind == "binary" and others:
         labels = ", ".join(copy_label(n) for n in others)
         return RuleResult(5, Status.RED, f"{labels} UTF-8 text but ({kept}) is not")
+    binary_copies = [n for n, c in contents.items() if c.kind == "binary"]
+    if kept_text is not None and binary_copies:
+        labels = ", ".join(copy_label(n) for n in binary_copies)
+        return RuleResult(5, Status.RED, f"{labels} not UTF-8 text but ({kept}) is")
     if kept_text is None or not others:
         return RuleResult(5, Status.NA, skipped or "not UTF-8 text")
     most = max(others, key=lambda n: (others[n], n))
