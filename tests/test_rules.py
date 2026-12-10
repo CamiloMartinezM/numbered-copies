@@ -208,28 +208,6 @@ def test_folder_verdict_and_counts(tmp_path: Path) -> None:
     assert report.rule_counts()[1] == {Status.GREEN: 1}
 
 
-def test_check_folder_reads_through_the_given_reader(tmp_path: Path) -> None:
-    """`check_folder` reads every copy once through the reader it is given."""
-    _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})
-    seen: list[Path] = []
-
-    def reader(path: Path) -> FileContent:
-        """Record the path and read it for real.
-
-        Args:
-            path: File to read.
-
-        Returns:
-            FileContent: The real content.
-        """
-        seen.append(path)
-        return read_content(path)
-
-    check_folder(scan_folder(tmp_path), read=reader)
-
-    assert sorted(p.name for p in seen) == ["a (1).md", "a.md"]
-
-
 def test_write_flagged_starts_every_entry_commented_out(tmp_path: Path) -> None:
     """Accepting is opt-in: an unedited flagged file accepts nothing."""
     _ladder(tmp_path, "bad.md", {0: ("longer text", 0), 1: ("short", 10)})

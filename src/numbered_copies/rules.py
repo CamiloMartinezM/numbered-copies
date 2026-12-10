@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ACCEPTABLE_RULES",
-    "GLOBAL_RULES",
     "RULES",
     "FolderReport",
     "GroupReport",
@@ -52,9 +51,6 @@ RULES: dict[int, str] = {
     9: "Safe to act on: every copy readable, (max) not empty, no nested copies",
     10: "Every folder was listed and none is a numbered copy",
 }
-
-# Rules about the whole folder rather than one group.
-GLOBAL_RULES = (1, 10)
 
 # Rules whose red result turns yellow once the user has reviewed and accepted the group.
 ACCEPTABLE_RULES = frozenset({2, 3, 4, 5, 6, 7})
@@ -205,7 +201,6 @@ def check_folder(
     scan: ScanResult,
     *,
     accepted: Mapping[str, str] | None = None,
-    read: Callable[[Path], FileContent] = read_content,
     on_group: Callable[[GroupReport], None] | None = None,
 ) -> FolderReport:
     """Read every copy of every group and evaluate all ten rules.
@@ -215,7 +210,6 @@ def check_folder(
         accepted: Groups the user reviewed and accepted: relative path (as in
             `Group.relative_to`) mapped to the `fingerprint` of the copies they reviewed. An
             acceptance applies only while the group's copies still have that fingerprint.
-        read: Reads one file; `read_content` unless a caller needs to observe the reads.
         on_group: Called with each group's report as soon as it is ready, for progress output.
 
     Returns:
@@ -224,7 +218,7 @@ def check_folder(
     accepted = accepted or {}
     reports = []
     for group in scan.groups:
-        contents = {number: read(copy.path) for number, copy in group.copies.items()}
+        contents = {number: read_content(copy.path) for number, copy in group.copies.items()}
         reviewed = accepted.get(group.relative_to(scan.root))
         report = evaluate_group(group, contents, accepted=reviewed == fingerprint(contents))
         reports.append(report)
