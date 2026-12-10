@@ -8,6 +8,8 @@ It works on any folder: a synced drive, a notes folder, a downloads folder.
 
 Some cloud storage services, Google Drive among them, allow several files with the same name in one folder. A sync client that uploads a new file on every change, instead of updating the existing one, therefore piles up same-name files, and a desktop sync client shows them on your computer as `name.ext`, `name (1).ext`, `name (2).ext`: the cloud names stay identical, the numbers are added locally. Browsers and file managers produce the same pattern for repeated downloads or copies.
 
+The [Obsidian](https://obsidian.md) sync plugin [Remotely Save](https://github.com/remotely-save/remotely-save) is one known source: with Google Drive as the remote, editing a note that already exists uploads a new file with the same name instead of updating it, and a later sync can pick an older copy and revert the note. [Pull request #1198](https://github.com/remotely-save/remotely-save/pull/1198) proposes a fix that updates existing files in place.
+
 Usually the highest number is the latest version, but not always: a copy can be newer and smaller because text was deleted, and two numbered files can be unrelated documents that merely share a name. The tool therefore checks before it changes anything.
 
 ## Install
