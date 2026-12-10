@@ -33,7 +33,7 @@ from numbered_copies.cleanup import (
     default_backup_dir,
     plan_cleanup,
 )
-from numbered_copies.copies import CopyFile, ScanResult, scan_folder
+from numbered_copies.copies import CopyFile, Group, ScanResult, scan_folder
 from numbered_copies.files import format_size_bytes
 from numbered_copies.rules import (
     RULES,
@@ -67,6 +67,8 @@ _WORD = {
     Status.RED: "[bold red]● RED[/]",
 }
 _DIFF_LINES = 40
+# Most folder paths one section of the output lists before it ends with "and N more".
+_FOLDER_LIST_LIMIT = 20
 
 _ExistingFolder = Annotated[
     Path, Parameter(validator=validators.Path(exists=True, file_okay=False, dir_okay=True))
@@ -92,17 +94,22 @@ app = App(
 def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int:
     """List the groups of numbered copies from file metadata, without reading any file.
 
+    Exits with 1 when a folder could not be listed, so groups may be missing from the list,
+    and with 0 otherwise.
+
     Args:
         folder: Folder to scan.
         exclude_dir: Folder name or glob pattern to skip with everything below it; repeat it
             for more.
 
     Returns:
-        int: Always 0.
+        int: 0, or 1 when a folder could not be listed, so groups may be missing from the list.
     """
     root = Path(os.path.abspath(folder))
     result = scan_folder(root, exclude_dirs=exclude_dir or ())
     _print_scan_summary(result)
+    _print_numbered_dirs(result)
+    _print_unreadable_dirs(result)
     table = Table(title=f"{len(result.groups)} groups", title_justify="left")
     table.add_column("Group")
     table.add_column("Copies (size, modified)")
@@ -112,11 +119,9 @@ def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int
             _copy_line(copy, kept=copy.number == group.max_number)
             for copy in group.copies.values()
         ]
-        times = {n: c.mtime_ns for n, c in group.copies.items() if c.mtime_ns is not None}
-        newest = copy_label(max(times, key=lambda n: (times[n], n))) if times else "?"
-        table.add_row(escape(group.relative_to(root)), "\n".join(lines), newest)
+        table.add_row(escape(group.relative_to(root)), "\n".join(lines), _newest_label(group))
     _console.print(table)
-    return 0
+    return 1 if result.unreadable_dirs else 0
 
 
 @app.command
@@ -146,11 +151,14 @@ def check(
             flagged text groups.
 
     Returns:
-        int: 0 for green, 1 for yellow, 2 for red (also when the accept file is malformed).
+        int: 0 for green, 1 for yellow, 2 for red (also when the accept file is malformed or
+            an output path cannot be written).
     """
     root = Path(os.path.abspath(folder))
     accepted = _read_accept(accept)
     if accepted is None:
+        return 2
+    if not _output_paths_ok({"--json": json_path, "--write-flagged": write_flagged_to}):
         return 2
     report = _check(root, exclude_dir, accepted)
     _print_report(report, diff=diff, include_warned=False)
@@ -282,6 +290,30 @@ def _read_accept(accept: Path | None) -> dict[str, str] | None:
         return None
 
 
+def _output_paths_ok(paths: dict[str, Path | None]) -> bool:
+    """Check that each output file can be written, printing why not, before any scan.
+
+    Args:
+        paths: Option name mapped to the path given for it, or None when not given.
+
+    Returns:
+        bool: False when a path is an existing folder or its parent folder does not exist.
+    """
+    ok = True
+    for option, path in paths.items():
+        if path is None:
+            continue
+        if path.is_dir():
+            problem = "is a folder, not a file"
+        elif not path.parent.is_dir():
+            problem = "cannot be written: its parent folder does not exist"
+        else:
+            continue
+        _console.print(f"[bold red]Cannot use {option}:[/] {escape(str(path))} {problem}")
+        ok = False
+    return ok
+
+
 def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) -> FolderReport:
     """Scan `root`, read every copy with a progress bar, and evaluate the rules.
 
@@ -333,6 +365,50 @@ def _print_scan_summary(result: ScanResult) -> None:
     )
 
 
+def _print_numbered_dirs(result: ScanResult) -> None:
+    """Print the numbered folders of a scan, which are reported but never cleaned.
+
+    Args:
+        result: The scan.
+    """
+    _print_folder_list("Numbered folders", "never cleaned", result.numbered_dirs, result.root)
+
+
+def _print_unreadable_dirs(result: ScanResult) -> None:
+    """Print the folders a scan could not list, whose files are missing from its groups.
+
+    Args:
+        result: The scan.
+    """
+    _print_folder_list(
+        "Folders that could not be listed",
+        "so their files are missing",
+        result.unreadable_dirs,
+        result.root,
+    )
+
+
+def _print_folder_list(title: str, note: str, folders: list[Path], root: Path) -> None:
+    """Print a heading and the folders below it, relative to the scanned folder.
+
+    Nothing is printed without folders. A long list ends with the number of folders left out.
+
+    Args:
+        title: What the folders are, such as ``"Numbered folders"``.
+        note: Why they are listed, shown after the count.
+        folders: The folders.
+        root: The scanned folder.
+    """
+    if not folders:
+        return
+    names = sorted(folder.relative_to(root).as_posix() for folder in folders)
+    _console.print(f"[bold]{title} ({len(names)}),[/] {note}:")
+    for name in names[:_FOLDER_LIST_LIMIT]:
+        _console.print(f"  {escape(name)}")
+    if len(names) > _FOLDER_LIST_LIMIT:
+        _console.print(f"  ... and {len(names) - _FOLDER_LIST_LIMIT} more")
+
+
 def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> None:
     """Print the rules table, the flagged and warned groups, optional diffs, and the verdict.
 
@@ -343,6 +419,8 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
     """
     root = report.scan.root
     _print_scan_summary(report.scan)
+    _print_numbered_dirs(report.scan)
+    _print_unreadable_dirs(report.scan)
 
     counts = report.rule_counts()
     folder_details = {r.rule: r.detail for r in report.global_results}
@@ -387,15 +465,43 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
     if report.verdict is Status.GREEN:
         message = f"every rule passed; clean would keep (max) in all {clear} groups"
     elif report.verdict is Status.YELLOW:
-        message = f"warnings only ({counted}); clean acts on clear and accepted groups" + (
-            " and, as asked, on warned ones" if include_warned else ", plus --include-warned"
-        )
+        message = _yellow_message(report, counted, include_warned=include_warned)
     else:
         message = (
             f"{counted}. Review the flagged ones (--diff), accept reviewed groups with "
             "--accept, or leave them out with --skip-flagged"
         )
     _console.print(f"Verdict: {_WORD[report.verdict]}: {message}")
+
+
+def _yellow_message(report: FolderReport, counted: str, *, include_warned: bool) -> str:
+    """Explain a yellow verdict: where the warnings are and what `clean` does about them.
+
+    `--include-warned` is mentioned only for warned groups that a cleanup would otherwise leave
+    out, so not for accepted groups, which are always cleaned.
+
+    Args:
+        report: The folder report.
+        counted: The counts of flagged, warned and clear groups, as the verdict line shows them.
+        include_warned: Whether a cleanup would include warned groups.
+
+    Returns:
+        str: The text after the verdict word.
+    """
+    warned = [g for g in report.groups if g.verdict is Status.YELLOW]
+    folder_rules = [r.rule for r in report.global_results if r.status is Status.YELLOW]
+    rules = f"rule{'s' if len(folder_rules) > 1 else ''} " + " and ".join(map(str, folder_rules))
+    acts_on = "clean acts on clear and accepted groups"
+    if not warned:
+        return f"warnings about the folder only ({rules}); {acts_on}"
+    warnings = f"warnings only ({counted})" + (
+        f" and about the folder ({rules})" if folder_rules else ""
+    )
+    if all(g.accepted for g in warned):
+        return f"{warnings}; {acts_on}"
+    if include_warned:
+        return f"{warnings}; {acts_on} and, as asked, on warned ones"
+    return f"{warnings}; {acts_on}, plus --include-warned"
 
 
 def _group_table(title: str, reports: list[GroupReport], root: Path) -> Table:
@@ -583,6 +689,23 @@ def _report_json(report: FolderReport) -> dict[str, object]:
     }
 
 
+def _newest_label(group: Group) -> str:
+    """Name every copy of a group that has the newest modification time.
+
+    Args:
+        group: The group.
+
+    Returns:
+        str: The labels in ascending order, such as ``"(2)"`` or ``"plain, (2)"``, or ``"?"``
+            when no copy could be stat'ed.
+    """
+    times = {n: c.mtime_ns for n, c in group.copies.items() if c.mtime_ns is not None}
+    if not times:
+        return "?"
+    newest = max(times.values())
+    return ", ".join(copy_label(n) for n, time in sorted(times.items()) if time == newest)
+
+
 def _copy_line(copy: CopyFile, *, kept: bool, extra: str = "") -> str:
     """Describe one copy on one line: label, size, modification time, and extras.
 
@@ -596,7 +719,7 @@ def _copy_line(copy: CopyFile, *, kept: bool, extra: str = "") -> str:
     """
     # Exact bytes: copies often differ by a few bytes, which rounded units would hide.
     size = f"{copy.size:,} B" if copy.size is not None else "?"
-    when = format_time(copy.mtime_ns)[:16] if copy.mtime_ns is not None else "?"
+    when = format_time(copy.mtime_ns) if copy.mtime_ns is not None else "?"
     line = f"{copy_label(copy.number)} {size}, {when}{extra}"
     return f"[bold]{line}  <- kept[/]" if kept else line
 

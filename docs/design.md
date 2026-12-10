@@ -49,7 +49,7 @@ A group needs two files because a lone numbered name, such as `Holiday (2001).md
 
 Rules 4, 5 and 8 compare UTF-8 text (up to 64 MiB) and are n/a otherwise. If other copies are text but `(max)` is not, rules 4 and 5 are red: a readable note replaced by unreadable bytes must not pass. When a copy cannot be read, rules 3 to 8 are n/a for that group and rule 9 explains why, so no comparison rests on missing data.
 
-The folder verdict is the worst result. `check` exits with 0, 1, or 2 for green, yellow, or red, so scripts can stop on red.
+The folder verdict is the worst result. `check` exits with 0, 1, or 2 for green, yellow, or red, so scripts can stop on red. Rule 10 only counts numbered and unlistable folders in the rules table, so `scan` and `check` also name them, under the summary. `scan` has no rules, and a folder it cannot list leaves groups out of its list without a sign in the table, so it exits 1 then; numbered folders alone do not change its exit code. Reading every copy can take minutes on a streaming drive, so `check` also exits 2 before reading anything when an output path (`--json`, `--write-flagged`) is a folder or has no parent folder: a typo should not cost a whole check.
 
 ## Review and acceptance
 
@@ -61,7 +61,7 @@ A red group needs a person to look at it. `check --write-flagged FILE` writes ev
 
 ## Cleanup
 
-`clean` runs the same check, prints the plan, and changes nothing without `--apply`. It cleans clear and accepted groups by default; warned groups need `--include-warned`, because a warning should be acknowledged. A flagged group stops the whole cleanup unless `--skip-flagged` leaves flagged groups out.
+`clean` runs the same check, prints the plan, and changes nothing without `--apply`. It cleans clear and accepted groups by default; warned groups need `--include-warned`, because a warning should be acknowledged. A folder warning (rule 1 or 10) is no group to include, so the yellow verdict line suggests the option only when warned groups exist that the cleanup would leave out, and otherwise says the warning is about the folder. A flagged group stops the whole cleanup unless `--skip-flagged` leaves flagged groups out.
 
 For each group:
 
