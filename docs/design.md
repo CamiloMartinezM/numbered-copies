@@ -65,13 +65,21 @@ A red group needs a person to look at it. `check --write-flagged FILE` writes ev
 
 For each group:
 
-1. Every copy must still have the size, modification time, and SHA-256 the check recorded, and the copies to delete must not be read-only. Otherwise the group is skipped untouched, rather than half cleaned.
+1. Every copy must still have the size, modification time, and SHA-256 the check recorded, and the group's files must be deletable and renamable (see below). Otherwise the group is skipped untouched, rather than half cleaned.
 2. Every copy, the kept one too, is copied into the backup folder, keeping its relative path, and each backup's hash is verified. Backing up the kept copy means no race between the check and a deletion can lose it.
 3. The other copies are deleted from the highest number down to the plain file, each verified again right before it is deleted.
 4. The kept copy takes the plain name. It is first located by hash under its own name, the plain name, or any other copy name of the group in its folder, even a number the group never had, because a sync client may already have renamed or renumbered it. Only a file with the kept copy's hash is ever renamed.
 5. The plain name must then hold the kept copy's hash. Every action and the group's outcome go into `manifest.json` in the backup folder, which is written as soon as the folder exists, rewritten after each group, and also written when a run is interrupted.
 
 The backup folder must lie outside the scanned folder and be missing or an empty folder, so backups never mix between runs. One function checks this; the command runs it before it asks for confirmation, so a bad folder is refused without a question, and `apply_cleanup` runs it again before it creates anything. A run stops at the first group where something no longer matches; a group that changed before anything was touched is skipped and the run continues.
+
+What "deletable and renamable" means is decided before the first backup, so a problem gives `skipped` and not `stopped`:
+
+- On POSIX, deleting and renaming need write and search permission on the folder and nothing on the file, so the group's folder is checked with `os.access` and the files are not. A read-only file in a writable folder is cleaned.
+- On Windows, the standard library cannot tell that a file is locked before the deletion fails. For every file the group will delete or rename, the kept copy included, the tool first tests the read-only attribute (the delete-access open below succeeds on a read-only file, and only the deletion fails), then opens the file through `ctypes` (`CreateFileW`, `DELETE` access only, every sharing mode, no data access) and closes it at once. That open fails when another program holds the file without sharing delete access, which is what makes a deletion fail with a sharing violation. Python's own `open` is such a program. A read-only kept copy skips the group too, although renaming it would work, so that the attribute is never ignored silently.
+- The alternatives were a trial rename and accepting a failure part-way through. A trial rename changes names that sync clients react to, and an undo that fails leaves a group half renamed. A failure part-way leaves the group half cleaned.
+
+The check cannot see a program that opens a file after it ran; its deletion then fails and the run stops, as it did before the check existed, with the manifest recording what was done. The `ctypes` code is limited to Windows and sits in one small function of `cleanup.py`. The Linux and macOS check has not been run on a real Linux or macOS machine: its tests skip on Windows.
 
 Deleting from the highest number down matters in synced folders. Desktop sync clients may renumber the remaining siblings after a deletion. Removing the higher copies first keeps the plain file's name stable, and the hash checks before every deletion mean a renumbered file is never deleted by mistake.
 

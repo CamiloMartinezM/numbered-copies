@@ -101,13 +101,18 @@ The kept copy is always `(max)`; to keep a different copy, handle that group by 
 
 `clean` changes nothing without `--apply`, refuses while any group is flagged (unless accepted, or left out with `--skip-flagged`), and asks for confirmation unless `--yes` (end of input at the question counts as "no": it prints "Cancelled; nothing was changed." and exits 1). It cleans clear and accepted groups; warned groups only with `--include-warned`. For each group it:
 
-1. checks that every copy still has the size, modification time and SHA-256 the check recorded, and that none of the copies to delete is read-only, and skips the group untouched otherwise;
+1. checks that every copy still has the size, modification time and SHA-256 the check recorded, and that its files can be deleted and renamed, and skips the group untouched otherwise (see below);
 2. copies every copy, the kept one too, into the backup folder, keeping relative paths, and verifies each backup's hash;
 3. deletes the other copies from the highest number down to the plain file, verifying each one right before deleting it;
 4. gives the kept copy the plain name, finding it by hash, under any copy number of the group, if the sync client already renamed or renumbered it;
 5. verifies that the plain name now holds the kept copy, and rewrites `manifest.json` in the backup folder with every action and hash.
 
 The backup folder defaults to `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`, must lie outside the scanned folder, and must be missing or an empty folder (an existing file is refused). `clean --apply` checks this before it asks for confirmation and exits 2 without changing anything when the folder does not qualify. A run stops at the first group where a file no longer matches what it expects; an interrupted run (Ctrl+C) still records the current group's actions in the manifest.
+
+What "can be deleted and renamed" means depends on the system, and the group is checked once, before its first backup:
+
+- Windows: none of the files the group will delete or rename, the kept copy included, is read-only, and every one of them can be opened with delete access, which fails for a file that another program holds open without sharing delete access. The tool probes this through the Windows API (`ctypes`); a file that another program opens after the check can still stop the run at its deletion.
+- Linux and macOS: the group's folder has write and search permission. The permissions of the files themselves do not matter, so a read-only file in a writable folder is cleaned and a writable file in a read-only folder is not.
 
 Exit codes of `clean`: 0 done or dry run, 1 cancelled or a group skipped, 2 refused, 3 stopped part-way.
 

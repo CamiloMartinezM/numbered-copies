@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,15 @@ from numbered_copies.copies import scan_folder
 from numbered_copies.rules import FolderReport, check_folder, fingerprint
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
+
+windows_only = pytest.mark.skipif(
+    sys.platform != "win32", reason="needs the Windows read-only attribute or file locking"
+)
+# Root ignores folder permissions, so the POSIX tests cannot fail for it.
+posix_permissions = pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX folder permissions, which Windows and root do not have",
+)
 
 
 @pytest.fixture
@@ -206,8 +216,9 @@ def test_apply_skips_group_changed_since_check(root: Path, tmp_path: Path) -> No
     assert not (root / "b (1).md").exists()
 
 
+@windows_only
 def test_read_only_copy_skips_group_untouched(root: Path, tmp_path: Path) -> None:
-    """A copy that cannot be deleted skips its group before anything changes."""
+    """On Windows, a read-only copy to delete skips its group before anything changes."""
     locked = _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
@@ -220,6 +231,84 @@ def test_read_only_copy_skips_group_untouched(root: Path, tmp_path: Path) -> Non
     assert [o.status for o in outcomes] == ["skipped", "done"]
     assert "read-only" in outcomes[0].detail
     assert all(p.exists() for p in locked)
+
+
+@windows_only
+def test_read_only_kept_copy_skips_group_untouched(root: Path, tmp_path: Path) -> None:
+    """On Windows, the kept copy is checked too: a read-only one skips its group."""
+    locked = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    os.chmod(locked[-1], stat.S_IREAD)
+    try:
+        outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+    finally:
+        os.chmod(locked[-1], stat.S_IREAD | stat.S_IWRITE)
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert "read-only" in outcomes[0].detail
+    assert all(p.exists() for p in locked)
+    assert not (backup / "a.md").exists()
+
+
+@windows_only
+@pytest.mark.parametrize("held", [0, -1], ids=["copy to delete", "kept copy"])
+def test_file_held_open_by_another_program_skips_group_untouched(
+    root: Path, tmp_path: Path, held: int
+) -> None:
+    """On Windows, a file held open without delete sharing skips its group before any backup."""
+    locked = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    with locked[held].open("rb"):  # Python's `open` does not share delete access
+        outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert "in use by another program" in outcomes[0].detail
+    assert all(p.exists() for p in locked)
+    assert not (backup / "a.md").exists()
+    # Once the file is released, the same group is cleaned.
+    (again,) = apply_cleanup(planned[:1], root=root, backup_dir=tmp_path / "backup2")
+    assert again.status == "done"
+    assert [p.name for p in root.glob("a*.md")] == ["a.md"]
+
+
+@posix_permissions
+def test_read_only_files_in_a_writable_folder_are_cleaned(root: Path, tmp_path: Path) -> None:
+    """Deleting and renaming need write permission on the folder, not on the files."""
+    paths = _ladder(root, "a.md", _growing(3))
+    kept_sha = _sha(paths[-1])
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    for path in paths:
+        os.chmod(path, stat.S_IREAD)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == ["a.md"]
+    assert _sha(root / "a.md") == kept_sha
+
+
+@posix_permissions
+def test_read_only_folder_skips_its_group_before_any_backup(root: Path, tmp_path: Path) -> None:
+    """A folder without write permission skips its group, writable files or not."""
+    locked = _ladder(root / "locked", "a.md", _growing(2))
+    _ladder(root / "open", "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    os.chmod(root / "locked", stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+    finally:
+        os.chmod(root / "locked", stat.S_IRWXU)
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert "not writable" in outcomes[0].detail
+    assert all(p.exists() for p in locked)
+    assert not (backup / "locked").exists()
 
 
 def test_apply_accepts_kept_copy_renamed_by_sync_client(

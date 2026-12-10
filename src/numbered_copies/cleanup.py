@@ -9,10 +9,12 @@ wrong file.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
 import shutil
+import sys
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,6 +42,13 @@ __all__ = [
 
 _HASH_CHUNK = 1024 * 1024
 
+# Win32 values for the probe in `_windows_delete_error`.
+_DELETE = 0x0001_0000
+_FILE_SHARE_ALL = 0x7  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+_OPEN_EXISTING = 3
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000
+_ERROR_SHARING_VIOLATION = 32
+
 
 @dataclass(frozen=True)
 class PlannedGroup:
@@ -64,9 +73,9 @@ class GroupOutcome:
 
     Attributes:
         group: The group's relative path.
-        status: ``"done"``; ``"skipped"`` when a file changed after the check, before anything
-            was touched; or ``"stopped"`` when something went wrong after the group's first
-            change, which also ends the run.
+        status: ``"done"``; ``"skipped"`` when a file changed after the check, or cannot be
+            deleted or renamed, before anything was touched; or ``"stopped"`` when something
+            went wrong after the group's first change, which also ends the run.
         detail: A short explanation.
         actions: The backups, deletions, and renames performed, as recorded in the manifest.
     """
@@ -172,13 +181,14 @@ def apply_cleanup(
 ) -> list[GroupOutcome]:
     """Clean the planned groups one by one, backing up every copy before anything is deleted.
 
-    For each group: verify every copy against the check and that the copies to delete are not
-    read-only, back up every copy (the kept one too) and verify the backups, delete the others
-    from the highest number down (verifying each right before deleting it), give the kept
-    copy the plain name, and verify the result. The manifest is written as soon as the backup
-    folder exists and rewritten after each group, and the run ends at the first ``"stopped"``
-    group. A file-system error stops the run like
-    any other problem; an interruption such as Ctrl+C is recorded and then re-raised.
+    For each group: verify every copy against the check and that the group's files can be
+    deleted and renamed (a writable folder on POSIX; on Windows, files that are not read-only
+    and not held open by another program), back up every copy (the kept one too) and verify
+    the backups, delete the others from the highest number down (verifying each right before
+    deleting it), give the kept copy the plain name, and verify the result. The manifest is
+    written as soon as the backup folder exists and rewritten after each group, and the run
+    ends at the first ``"stopped"`` group. A file-system error stops the run like any other
+    problem; an interruption such as Ctrl+C is recorded and then re-raised.
 
     Args:
         plan: Groups from `plan_cleanup`.
@@ -255,14 +265,14 @@ def _clean_group(
     hashes = {number: planned.report.contents[number].sha256 for number in group.copies}
     kept_sha = hashes[planned.keep.number]
 
-    # 1. Every copy must still be exactly what the check saw, and deletable where needed.
+    # 1. Every copy must still be exactly what the check saw, and the group must be changeable.
     for number, copy in group.copies.items():
         if not _matches(copy, hashes[number]):
             label = "plain file" if number == 0 else f"({number})"
             return GroupOutcome(name, "skipped", f"{label} changed after the check; untouched")
-    for copy in planned.delete:
-        if not os.access(copy.path, os.W_OK):
-            return GroupOutcome(name, "skipped", f"{copy.path.name} is read-only; untouched")
+    blocker = _deletion_blocker(planned)
+    if blocker is not None:
+        return GroupOutcome(name, "skipped", f"{blocker}; untouched")
 
     # 2. Back up every copy, the kept one first, and verify each backup.
     for copy in [planned.keep, *planned.delete]:
@@ -347,6 +357,85 @@ def _matches(copy: CopyFile, sha256: str | None) -> bool:
     if stat.st_size != copy.size or stat.st_mtime_ns != copy.mtime_ns:
         return False
     return _sha256(copy.path) == sha256
+
+
+def _deletion_blocker(planned: PlannedGroup) -> str | None:
+    """Say why the group's files cannot be deleted and renamed, before anything is touched.
+
+    On POSIX, deleting and renaming a file need write and search permission on its folder, not
+    on the file, so only the group's folder is checked. On Windows, the folder does not
+    matter, but every file the group will delete or rename, the kept copy included, must not
+    be read-only and must be openable with delete access, which a file that another program
+    holds open without sharing delete access is not. The check is made once, so a file that is
+    locked after it still stops the group at its deletion.
+
+    Args:
+        planned: The group's plan.
+
+    Returns:
+        str | None: The reason, or None when nothing stands in the way.
+    """
+    if sys.platform != "win32":
+        folder = planned.report.group.folder
+        if os.access(folder, os.W_OK | os.X_OK):
+            return None
+        return "its folder is not writable"
+    for copy in [planned.keep, *planned.delete]:
+        name = copy.path.name
+        if not os.access(copy.path, os.W_OK):
+            return f"{name} is read-only"
+        error = _windows_delete_error(copy.path)
+        if error == _ERROR_SHARING_VIOLATION:
+            return f"{name} is in use by another program"
+        if error is not None:
+            return f"{name} cannot be deleted or renamed: {ctypes.FormatError(error).strip()}"
+    return None
+
+
+def _windows_delete_error(path: Path) -> int | None:
+    """Open a file with delete access, as deleting or renaming it does, and close it at once.
+
+    The handle asks for DELETE access only and allows every kind of sharing, so the probe never
+    disturbs another program. It fails when another program holds the file open without
+    sharing delete access, which Python's own `open` does. It cannot see the read-only
+    attribute: the open works, and only the deletion fails. The reparse-point flag makes a
+    link or a sync client's placeholder the thing that is probed, not its target, as in
+    `os.remove`, and keeps the probe from downloading the file.
+
+    Args:
+        path: The file to probe.
+
+    Returns:
+        int | None: None when the file opened, or the Windows error code of the failure.
+            Always None off Windows.
+    """
+    if sys.platform != "win32":
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,  # file name
+        ctypes.c_uint32,  # desired access
+        ctypes.c_uint32,  # share mode
+        ctypes.c_void_p,  # security attributes
+        ctypes.c_uint32,  # creation disposition
+        ctypes.c_uint32,  # flags and attributes
+        ctypes.c_void_p,  # template file
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel32.CreateFileW(
+        str(path),
+        _DELETE,
+        _FILE_SHARE_ALL,
+        None,
+        _OPEN_EXISTING,
+        _FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle == ctypes.c_void_p(-1).value:  # INVALID_HANDLE_VALUE
+        return ctypes.get_last_error()
+    kernel32.CloseHandle(handle)
+    return None
 
 
 def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
