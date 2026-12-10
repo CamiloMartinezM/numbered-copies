@@ -91,9 +91,9 @@ The verdict is red when any group is flagged, yellow when a group is warned or r
 
 A red result means "look before deleting". To clean a flagged group after you have checked it:
 
-1. `check --write-flagged flagged.txt` writes every flagged group as a commented-out entry, `# <fingerprint>  <relative path>`, after a comment with its red results. The fingerprint identifies the exact copies you are looking at.
+1. `check --write-flagged flagged.txt` writes every flagged group as a commented-out entry, `# <fingerprint>  <relative path>`, after a comment with its red results. The fingerprint identifies the exact copies you are looking at. A group that fails rule 9 cannot be accepted, so it is written as comments only, with its reasons and a note, and has no entry.
 2. Look at the groups (`check --diff` shows the line differences) and remove the `# ` in front of the entries you accept, leaving the rest of the line as it is (the path is read exactly as written, spaces included). Be careful with groups without a plain file: numbered names without a plain file are often distinct documents.
-3. `clean --accept flagged.txt` treats the accepted groups' red results for rules 2 to 7 as yellow and cleans them. Rule 9 stays red. If a group's files changed after you reviewed it, its fingerprint no longer matches, the acceptance lapses, and the tool says so.
+3. `clean --accept flagged.txt` treats the accepted groups' red results for rules 2 to 7 as yellow and cleans them. Rule 9 stays red: an entry added by hand for a group that fails it does not accept it, and `check` names the path. If a group's files changed after you reviewed it, its fingerprint no longer matches, the acceptance lapses, and the tool says so.
 
 The kept copy is always `(max)`; to keep a different copy, handle that group by hand.
 

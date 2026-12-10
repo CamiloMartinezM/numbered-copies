@@ -10,6 +10,8 @@ from cyclopts import CycloptsError
 from rich.prompt import Confirm
 
 from numbered_copies.cli import app
+from numbered_copies.copies import scan_folder
+from numbered_copies.rules import check_folder, fingerprint
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 
@@ -112,6 +114,40 @@ def test_accept_file_round_trip_for_names_with_a_leading_space(
 
     assert code == 1  # accepted: the red rule 3 counts as yellow
     assert "match no group" not in capsys.readouterr().out
+
+
+def test_check_write_flagged_says_which_groups_cannot_be_accepted(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The count of written groups separates the ones that fail rule 9."""
+    _ladder(root, "e.md", ["", ""])
+    _ladder(root, "bad.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+
+    assert _run("check", root, "--write-flagged", flagged) == 2
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "2 flagged group(s) written" in out
+    assert "1 of them cannot be accepted (rule 9)" in out
+
+
+def test_check_names_accepted_paths_of_groups_that_fail_rule_9(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry added by hand for such a group is reported, and the group stays flagged."""
+    _ladder(root, "e.md", ["", ""])
+    flagged = tmp_path / "flagged.txt"
+    group = check_folder(scan_folder(root)).groups[0]
+    flagged.write_text(f"{fingerprint(group.contents)}  e.md\n", encoding="utf-8")
+
+    code = _run("check", root, "--accept", flagged)
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "fail rule 9 and cannot be accepted: e.md" in out
+    assert "changed since" not in out
+    assert _run("clean", root, "--accept", flagged, "--apply", "--yes") == 2
+    assert (root / "e (1).md").exists()
 
 
 def test_check_reports_stale_acceptance(

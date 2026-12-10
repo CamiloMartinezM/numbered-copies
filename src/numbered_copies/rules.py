@@ -95,7 +95,8 @@ class GroupReport:
         group: The group.
         contents: What reading each copy gave, keyed by copy number.
         results: Results of rules 2 to 9, in rule order.
-        accepted: Whether the user accepted the group after reviewing it.
+        accepted: Whether the user accepted the group after reviewing it. Never true for a
+            group that fails rule 9.
     """
 
     group: Group
@@ -107,6 +108,11 @@ class GroupReport:
     def verdict(self) -> Status:
         """Worst status among the results: green (clear), yellow (warned), or red (flagged)."""
         return max([Status.GREEN, *(r.status for r in self.results)])
+
+    @property
+    def acceptable(self) -> bool:
+        """Whether a review could accept this group: False when it fails rule 9."""
+        return not _fails_rule_9(self.results)
 
 
 @dataclass(frozen=True)
@@ -157,7 +163,8 @@ def evaluate_group(
         group: The group to judge.
         contents: What reading each copy gave, keyed by copy number.
         accepted: Whether the user reviewed and accepted the group; its red results for rules
-            2 to 7 then count as yellow.
+            2 to 7 then count as yellow. Ignored for a group that fails rule 9, which cannot
+            be accepted.
 
     Returns:
         GroupReport: The results in rule order.
@@ -189,6 +196,7 @@ def evaluate_group(
         ]
     results.append(_safety_rule(group, unreadable))
 
+    accepted = accepted and not _fails_rule_9(results)
     if accepted:
         results = [
             RuleResult(r.rule, Status.YELLOW, f"accepted after review: {r.detail}")
@@ -276,19 +284,21 @@ def read_accept_file(path: Path) -> dict[str, str]:
     return entries
 
 
-def write_flagged(report: FolderReport, path: Path) -> int:
+def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
     """Write every flagged group as a commented-out accept entry, after a comment saying why.
 
     Accepting is opt-in: the user removes the ``# `` in front of the entries of the groups
     they reviewed. Each entry carries the group's fingerprint, so an acceptance lapses if the
-    group changes afterwards.
+    group changes afterwards. A group that fails rule 9 cannot be accepted, so it is written
+    as comments only, with its reasons and a note, and has no entry.
 
     Args:
         report: The folder report.
         path: File to write.
 
     Returns:
-        int: Number of flagged groups written.
+        tuple[int, int]: Number of flagged groups written, and how many of them cannot be
+            accepted because they fail rule 9.
     """
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     lines = [
@@ -298,16 +308,20 @@ def write_flagged(report: FolderReport, path: Path) -> int:
         '# "# " in front of its entry, then pass this file to `clean --accept`, which then',
         "# keeps (max) for that group. An entry lapses if the group's files change.",
         "# Careful with groups that have no plain file: they may be distinct documents.",
-        "# Rule 9 (unreadable, empty, or nested copies) cannot be accepted.",
+        "# Rule 9 (unreadable, empty, or nested copies) cannot be accepted: such groups are",
+        "# listed without an entry.",
         "",
     ]
     for group in flagged:
         reasons = [f"rule {r.rule}: {r.detail}" for r in group.results if r.status is Status.RED]
         lines.append("# " + "; ".join(reasons))
         relative = group.group.relative_to(report.scan.root)
-        lines.append(f"# {fingerprint(group.contents)}  {relative}")
+        if group.acceptable:
+            lines.append(f"# {fingerprint(group.contents)}  {relative}")
+        else:
+            lines.append(f"# cannot be accepted (rule 9), so it has no entry: {relative}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return len(flagged)
+    return len(flagged), sum(not group.acceptable for group in flagged)
 
 
 def copy_label(number: int) -> str:
@@ -570,6 +584,18 @@ def _safety_rule(group: Group, unreadable: list[int]) -> RuleResult:
     if problems:
         return RuleResult(9, Status.RED, "; ".join(problems))
     return RuleResult(9, Status.GREEN, "readable, not empty, not nested")
+
+
+def _fails_rule_9(results: list[RuleResult]) -> bool:
+    """Return True when the rule 9 result in `results` is red, which no review can accept.
+
+    Args:
+        results: A group's results.
+
+    Returns:
+        bool: Whether the group fails rule 9, whatever the reason.
+    """
+    return any(r.rule == 9 and r.status is Status.RED for r in results)
 
 
 def _same_max_rule(scan: ScanResult) -> RuleResult:

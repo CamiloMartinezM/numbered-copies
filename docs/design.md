@@ -53,12 +53,13 @@ The folder verdict is the worst result. `check` exits with 0, 1, or 2 for green,
 
 ## Review and acceptance
 
-A red group needs a person to look at it. `check --write-flagged FILE` writes every flagged group as a commented-out entry, `# <fingerprint>  <relative path>`, after a comment listing its red results. Removing the `# ` accepts the group: `--accept FILE` then treats its red results for rules 2 to 7 as yellow. Rule 9 cannot be accepted.
+A red group needs a person to look at it. `check --write-flagged FILE` writes every flagged group after a comment listing its red results, and a group that can be accepted as a commented-out entry, `# <fingerprint>  <relative path>`. Removing the `# ` accepts the group: `--accept FILE` then treats its red results for rules 2 to 7 as yellow. Rule 9 cannot be accepted: a group that fails it is written as comments only, its reasons and a note that it cannot be accepted, with no entry to uncomment, and the count `check` prints says how many groups were written that way.
 
 - Entries start commented out, so an unedited file accepts nothing.
 - The fingerprint is a hash over every copy number and its content hash. If the group changes after the review, for example when a new copy appears, the acceptance lapses and the tool reports it.
 - An entry is the fingerprint, exactly two spaces (as the tool writes it), and the path to the end of the line, kept exactly as written, so a path that starts or ends with a space still matches its group. Whitespace before the fingerprint is ignored, so removing only the `#` works, and backslashes in the path count as forward slashes.
 - A line that is neither a comment nor a fingerprint and a path is an error, so a typo cannot silently accept or skip a group.
+- An entry written by hand for a group that fails rule 9 does not accept it: the group stays flagged and unaccepted, and `check` names its path as not acceptable, as it names stale entries. `clean` refuses while a group is flagged, and its refusal suggests `--accept` only when some flagged group can be accepted; it also counts the flagged groups that fail rule 9.
 
 ## Cleanup
 

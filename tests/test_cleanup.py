@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -36,6 +37,46 @@ def test_plan_refuses_flagged_without_skip(root: Path) -> None:
 
     with pytest.raises(CleanupRefusedError, match="flagged"):
         plan_cleanup(_check(root), skip_flagged=False)
+
+
+def test_plan_refusal_suggests_accept_for_groups_that_can_be_accepted(root: Path) -> None:
+    """Groups flagged by rules 2 to 7 can be reviewed and accepted, so the refusal says how."""
+    _ladder(root, "bad.md", ["longer text", "short"])
+
+    with pytest.raises(CleanupRefusedError) as refused:
+        plan_cleanup(_check(root), skip_flagged=False)
+
+    assert "--accept" in str(refused.value)
+    assert "rule 9" not in str(refused.value)
+
+
+def test_plan_refusal_counts_groups_that_fail_rule_9(root: Path) -> None:
+    """With some groups failing rule 9, the refusal suggests --accept and counts those."""
+    _ladder(root, "bad.md", ["longer text", "short"])
+    _ladder(root, "empty.md", ["", ""])
+
+    with pytest.raises(CleanupRefusedError) as refused:
+        plan_cleanup(_check(root), skip_flagged=False)
+
+    message = str(refused.value)
+    assert "--accept" in message
+    assert re.search(r"\b1\b[^.]*rule 9", message)
+
+
+def test_plan_refusal_does_not_suggest_accept_when_every_flagged_group_fails_rule_9(
+    root: Path,
+) -> None:
+    """Nothing can be accepted, so the refusal only offers --skip-flagged."""
+    _ladder(root, "empty.md", ["", ""])
+    _ladder(root, "other.md", ["", ""])
+
+    with pytest.raises(CleanupRefusedError) as refused:
+        plan_cleanup(_check(root), skip_flagged=False)
+
+    message = str(refused.value)
+    assert "--accept" not in message
+    assert "rule 9" in message
+    assert "--skip-flagged" in message
 
 
 def test_plan_skip_flagged_keeps_only_unflagged(root: Path) -> None:

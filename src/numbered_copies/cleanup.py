@@ -100,12 +100,7 @@ def plan_cleanup(
     """
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     if flagged and not skip_flagged:
-        count = len(flagged)
-        raise CleanupRefusedError(
-            f"{count} group{'s are' if count != 1 else ' is'} flagged red. Review "
-            f"{'them' if count != 1 else 'it'}, then accept reviewed groups with --accept or "
-            "leave flagged groups out with --skip-flagged."
-        )
+        raise CleanupRefusedError(_flagged_refusal(flagged))
     planned = []
     for group_report in report.groups:
         if group_report.verdict is Status.RED:
@@ -207,6 +202,35 @@ def apply_cleanup(
         if outcome.status == "stopped":
             break
     return outcomes
+
+
+def _flagged_refusal(flagged: list[GroupReport]) -> str:
+    """Explain why flagged groups stop the cleanup and what the user can do about them.
+
+    `--accept` is suggested only when some flagged group can be accepted; groups that fail
+    rule 9 cannot be, and are counted.
+
+    Args:
+        flagged: The flagged groups; not empty.
+
+    Returns:
+        str: The refusal message.
+    """
+    count = len(flagged)
+    blocked = sum(not group.acceptable for group in flagged)
+    message = f"{count} group{'s are' if count != 1 else ' is'} flagged red"
+    if blocked == count:
+        return (
+            f"{message} and {'all fail' if count != 1 else 'fails'} rule 9, which cannot be "
+            f"accepted. Review {'them' if count != 1 else 'it'}, or leave flagged groups out "
+            "with --skip-flagged."
+        )
+    if blocked:
+        message += f" ({blocked} fail{'s' if blocked == 1 else ''} rule 9 and cannot be accepted)"
+    return (
+        f"{message}. Review {'them' if count != 1 else 'it'}, then accept reviewed groups with "
+        "--accept or leave flagged groups out with --skip-flagged."
+    )
 
 
 def _clean_group(

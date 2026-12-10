@@ -1,6 +1,7 @@
 """Tests for the ten rules, group and folder reports, and accept files."""
 
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -242,6 +243,8 @@ def test_accepted_group_downgrades_rules_2_to_7_not_9(tmp_path: Path) -> None:
     assert smaller.verdict is Status.YELLOW
     assert _status(nested, 9) is Status.RED
     assert nested.verdict is Status.RED
+    assert smaller.accepted
+    assert not nested.accepted
 
 
 def test_folder_verdict_and_counts(tmp_path: Path) -> None:
@@ -263,9 +266,9 @@ def test_write_flagged_starts_every_entry_commented_out(tmp_path: Path) -> None:
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    count = write_flagged(report, flagged_file)
+    counts = write_flagged(report, flagged_file)
 
-    assert count == 2
+    assert counts == (2, 0)
     assert read_accept_file(flagged_file) == {}
 
 
@@ -286,6 +289,50 @@ def test_accept_file_round_trip(tmp_path: Path) -> None:
     assert accepted == {"sub/bad.md": fingerprint(bad.contents)}
     assert rechecked.verdict is Status.YELLOW
     assert next(g for g in rechecked.groups if g.group.plain_name == "bad.md").accepted
+
+
+def test_write_flagged_writes_rule_9_groups_as_comments_only(tmp_path: Path) -> None:
+    """A group that fails rule 9 gets its reasons and a note, but no entry to uncomment."""
+    _ladder(tmp_path, "e.md", {0: ("", 0), 1: ("", 10)})
+    _ladder(tmp_path, "bad.md", {0: ("longer text", 0), 1: ("short", 10)})
+    report = check_folder(scan_folder(tmp_path))
+    flagged_file = tmp_path / "flagged.txt"
+
+    counts = write_flagged(report, flagged_file)
+    text = flagged_file.read_text(encoding="utf-8")
+    flagged_file.write_text(re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", "", text), encoding="utf-8")
+
+    empty = next(g for g in report.groups if g.group.plain_name == "e.md")
+    bad = next(g for g in report.groups if g.group.plain_name == "bad.md")
+    assert counts == (2, 1)
+    assert "rule 9: (1) is empty" in text
+    assert re.search(r"cannot be accepted.*e\.md", text)
+    assert fingerprint(empty.contents) not in text
+    assert read_accept_file(flagged_file) == {"bad.md": fingerprint(bad.contents)}
+
+
+def test_hand_written_entry_does_not_accept_a_group_that_fails_rule_9(tmp_path: Path) -> None:
+    """An entry typed in for a group that fails rule 9 leaves it unaccepted, flagged, and named."""
+    _ladder(tmp_path, "e.md", {0: ("", 0), 1: ("", 10)})
+    first = check_folder(scan_folder(tmp_path))
+    entry = {"e.md": fingerprint(first.groups[0].contents)}
+
+    rechecked = check_folder(scan_folder(tmp_path), accepted=entry)
+
+    (group,) = rechecked.groups
+    assert not group.accepted
+    assert not group.acceptable
+    assert group.verdict is Status.RED
+    assert rechecked.verdict is Status.RED
+
+
+def test_group_is_acceptable_unless_it_fails_rule_9(tmp_path: Path) -> None:
+    """Only a red rule 9 makes a flagged group impossible to accept."""
+    _ladder(tmp_path, "bad.md", {0: ("longer text", 0), 1: ("short", 10)})
+    _ladder(tmp_path, "e.md", {0: ("", 0), 1: ("", 10)})
+
+    assert _evaluate(_group(tmp_path, "bad.md")).acceptable
+    assert not _evaluate(_group(tmp_path, "e.md")).acceptable
 
 
 def test_acceptance_is_tied_to_the_reviewed_copies(tmp_path: Path) -> None:
