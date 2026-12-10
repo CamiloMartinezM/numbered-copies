@@ -16,7 +16,7 @@ Sync clients sometimes leave several versions of one file side by side as `name.
 ## Non-goals
 
 - Restoring another folder from the kept copies, or merging the contents of different copies.
-- Cleaning numbered folders: they are reported, never changed.
+- Renaming or merging numbered folders: they are reported and never changed themselves. The groups inside them are warned, and cleaned only when asked.
 - Talking to any cloud API: the tool sees only the local file system.
 
 ## Vocabulary
@@ -24,54 +24,75 @@ Sync clients sometimes leave several versions of one file side by side as `name.
 | Term | Meaning |
 |---|---|
 | Plain file | `name.ext` |
-| Copy N | `name (N).ext`: one space, then a positive number without leading zeros in parentheses, before the last extension as `pathlib` defines it |
-| Group | A plain name and its copies in one folder, with at least two files |
+| Copy N | `name (N).ext`: one space, then a positive number without leading zeros in parentheses, before the last extension as `pathlib` defines it, or before `.tar.gz`, `.tar.bz2`, `.tar.xz` and `.tar.zst` |
+| Group | A plain name and its copies in one folder, with at least two files; names that differ only in case belong to one group |
 | Ladder | The copy numbers present in a group |
 | Kept copy | The highest-numbered copy, `(max)` |
+| Lone numbered file | `name (N).ext` with N below 1000 that is in no group: its folder holds no plain file and no other copy of its plain name |
 | Clear, warned, flagged | A group with no yellow or red result; with yellow but no red; with any red |
 
-A group needs two files because a lone numbered name, such as `Holiday (2001).md` or a single `Report (1).pdf`, duplicates nothing. Counting it would also make year-like names nest real copies (`Budget (2019).md` and `Budget (2019) (1).md` would share a file with a phantom `Budget.md` group).
+A group needs two files because a lone numbered name, such as `Holiday (2001).md` or a single `Report (1).pdf`, duplicates nothing. Counting it would also make year-like names nest real copies (`Budget (2019).md` and `Budget (2019) (1).md` would be nested in a phantom `Budget.md` group).
+
+A lone numbered file is still worth a mention, though: when a sync client deletes only some of several same-name files, the survivor can be a lone `name (1).ext`. So `scan` and `check` list lone numbered files under their own heading after the summary, and the `--json` report has them as `lone_files`. Only numbers below 1000 count, because a larger number such as `(2001)` looks like a year. The list is for information: it never changes the verdict or the exit code, and `clean` never touches these files.
+
+Plain names are compared with `str.casefold()` on every platform. Windows and macOS file systems and most sync-client folders ignore case, so `Notes.md` and `notes (1).md` are one group, and a Linux folder gets the same groups as a Windows one. A group's plain name is spelled like its plain file; without one, like the kept copy without its number. When the files do not all spell the plain name alike (`a.md`, `a (1).md`, `A (2).md`), rule 2 is red and names the spellings; a person can accept that, and the cleanup then gives the kept copy the plain name's spelling. Two files for one ladder slot (`a (1).md` and `A (1).md`) can exist only on a case-sensitive file system; they make rule 9 red.
+
+Nesting is decided by names, not by files. A group is nested when its plain name is itself a copy name of another group's plain name in the same folder (`a.md`, `a (1).md`, `a (2) (1).md` and `a (2) (2).md` nest the groups of `a.md` and `a (2).md`), even when the file between them, `a (2).md`, is missing, because cleaning both groups would leave `a.md` and a new `a (2).md` for another pass. A plain name that is a copy name of nothing with a group stays an ordinary group: `Budget (2019).md` and `Budget (2019) (1).md` are not nested.
+
+Browsers write the number before a compound extension (`archive (1).tar.gz`) and some sync clients before the last one (`archive.tar (1).gz`). Both are copy 1 of `archive.tar.gz`, and one folder can hold both, so they join one group under that plain name and the kept copy is renamed to it. If both spellings carry the same number, two files share a slot and rule 9 is red. Only the four extensions above count, so `v1.2 (1).txt` and `report (1).final.pdf` are read as they always were.
 
 ## Rules
 
 | # | Rule | Fails as | Why |
 |---|---|---|---|
 | 1 | Every group has the same highest copy number | yellow | Describes the folder as a whole; it says nothing about any one group |
-| 2 | The ladder is complete: plain file and copies 1 to max | red | A gap or a missing plain file means the history is not the simple one the tool assumes; such files may be distinct documents |
+| 2 | The ladder is complete: plain file and copies 1 to max, all spelled alike | red | A gap or a missing plain file means the history is not the simple one the tool assumes; such files may be distinct documents. Names that differ in case (`a.md`, `A (2).md`) form one group, but the cleanup would respell one of them, so a person looks first |
 | 3 | `(max)` is the largest copy in bytes | red | A smaller latest copy may have lost content |
 | 4 | `(max)` has at least as many characters as the plain file | red | The same check in characters, which UTF-8 byte counts can hide |
 | 5 | `(max)` has at least as many characters as every other copy | red | As rule 4, against every copy |
 | 6 | `(max)` is the newest copy | red; yellow on a tie with different content | The kept copy should be the latest version |
-| 7 | The newest copy is the largest | red; yellow on an ambiguous newest | The latest version should not be smaller than an older one |
+| 7 | The newest copy is the largest | red; on a tie for the newest time between copies with different content, red when every tied copy is smaller than the largest copy, yellow otherwise | The latest version should not be smaller than an older one. A tie leaves it open which copy is the newest, so it only warns when the choice decides the outcome: when every tied copy is smaller than the largest copy, any choice gives a smaller newest version |
 | 8 | No line of another copy is missing from `(max)` | yellow | Lines that only older copies have would be gone after the cleanup; edits look the same, so this warns rather than blocks |
-| 9 | Every copy is readable, `(max)` is not empty, and no file belongs to two groups | red, never acceptable | Without these, no decision is safe |
-| 10 | Every folder was listed and none is named like a copy | yellow | An unlistable folder makes the report incomplete; numbered folders are out of scope |
+| 9 | Every copy is readable and unchanged during the check, `(max)` is not empty, no group is nested in another, and no two files share a copy number | red, never acceptable | Without these, no decision is safe |
+| 10 | Every folder was listed and none is named like a copy | yellow, for the folder and for each group inside a numbered folder | An unlistable folder makes the report incomplete. A numbered folder is often a duplicate of its plain-named sibling, so it is never changed and the groups inside it are warned: they are cleaned only when asked |
 
-Rules 4, 5 and 8 compare UTF-8 text (up to 64 MiB) and are n/a otherwise. If other copies are text but `(max)` is not, rules 4 and 5 are red: a readable note replaced by unreadable bytes must not pass. When a copy cannot be read, rules 3 to 8 are n/a for that group and rule 9 explains why, so no comparison rests on missing data.
+Rules 4, 5 and 8 compare UTF-8 text (up to 64 MiB) and are n/a otherwise. A file with a NUL byte is binary, even when every byte is valid UTF-8, so blocks padded with NULs are never compared as text; other control characters (tabs, form feeds) leave a file text. The report gives every copy a kind: `text`, `binary`, `empty`, or `too large` (a copy above 64 MiB, hashed but not read as text). Rules 4, 5 and 8 compare only text and binary copies, so they leave empty and too-large copies out: such a copy never makes them red or yellow, they name the copies that were too large, and a rule is n/a when no comparison is left, with a detail that names the empty or too-large copies, or says the copies are not UTF-8 text. An empty `(max)` still fails rule 9. A change of kind between `(max)` and the plain file (rule 4) or any other copy (rule 5) is red in both directions, text to binary and binary to text: a readable note replaced by unreadable bytes must not pass, and neither must a binary document replaced by a text page, such as an HTML error page saved under its name. When a copy cannot be read, rules 3 to 8 are n/a for that group and rule 9 explains why, so no comparison rests on missing data. The scan records every copy's size and modification time, and `check` reads the files later, so the check takes both values again from each open file, before and after reading it. A copy whose size or time differs from the scan's, or that changes during the read, *changed during the check*: it is treated like an unreadable copy, and rule 9 names it. The report therefore never mixes the scan's size and time with a later hash and text. The check does not wait or retry; a new `check` judges the new state.
 
-The folder verdict is the worst result. `check` exits with 0, 1, or 2 for green, yellow, or red, so scripts can stop on red.
+Rule 10 judges the folder as a whole and also gives each group whose folder is a numbered folder below the scanned folder, or lies inside one, a yellow result naming the outermost such folder. The scanned folder itself never counts, even if its own name looks numbered. Those groups are warned, so `clean` leaves them out without `--include-warned`, accepted or not: a review of a group's files does not cover the folder it lies in. The rule's counts, in the rules table and in the `--json` report, add the folder's own result to one result for each such group.
+
+The folder verdict is the worst result. `check` exits with 0, 1, or 2 for green, yellow, or red, so scripts can stop on red. Rule 10 only counts numbered and unlistable folders in the rules table, so `scan` and `check` also name them, under the summary. `scan` has no rules, and a folder it cannot list leaves groups out of its list without a sign in the table, so it exits 1 then; numbered folders alone do not change its exit code. Reading every copy can take minutes on a streaming drive, so `check` also exits 2 before reading anything when an output path (`--json`, `--write-flagged`) is a folder or has no parent folder: a typo should not cost a whole check.
 
 ## Review and acceptance
 
-A red group needs a person to look at it. `check --write-flagged FILE` writes every flagged group as a commented-out entry, `# <fingerprint>  <relative path>`, after a comment listing its red results. Removing the `# ` accepts the group: `--accept FILE` then treats its red results for rules 2 to 7 as yellow. Rule 9 cannot be accepted.
+A red group needs a person to look at it. `check --write-flagged FILE` writes every flagged group after a comment listing its red results, and a group that can be accepted as a commented-out entry, `# <fingerprint>  <relative path>`. Removing the `# ` accepts the group: `--accept FILE` then treats its red results for rules 2 to 7 as yellow. Rule 9 cannot be accepted: a group that fails it is written as comments only, its reasons and a note that it cannot be accepted, with no entry to uncomment, and the count `check` prints says how many groups were written that way.
 
 - Entries start commented out, so an unedited file accepts nothing.
 - The fingerprint is a hash over every copy number and its content hash. If the group changes after the review, for example when a new copy appears, the acceptance lapses and the tool reports it.
+- An entry is the fingerprint, exactly two spaces (as the tool writes it), and the path to the end of the line, kept exactly as written, so a path that starts or ends with a space still matches its group. Whitespace before the fingerprint is ignored, so removing only the `#` works, and backslashes in the path count as forward slashes.
 - A line that is neither a comment nor a fingerprint and a path is an error, so a typo cannot silently accept or skip a group.
+- An entry written by hand for a group that fails rule 9 does not accept it: the group stays flagged and unaccepted, and `check` names its path as not acceptable, as it names stale entries. `clean` refuses while a group is flagged, and its refusal suggests `--accept` only when some flagged group can be accepted; it also counts the flagged groups that fail rule 9.
 
 ## Cleanup
 
-`clean` runs the same check, prints the plan, and changes nothing without `--apply`. It cleans clear and accepted groups by default; warned groups need `--include-warned`, because a warning should be acknowledged. A flagged group stops the whole cleanup unless `--skip-flagged` leaves flagged groups out.
+`clean` runs the same check, prints the plan, and changes nothing without `--apply`. It cleans clear and accepted groups by default; warned groups need `--include-warned`, because a warning should be acknowledged, and so does an accepted group inside a numbered folder, because an acceptance covers a group's red results and not where the group lies. One function, `needs_include_warned`, decides this for both the plan and the yellow verdict line. A folder warning (rule 1 or 10) is no group to include, so the yellow verdict line suggests the option only when warned groups exist that the cleanup would leave out, and otherwise says the warning is about the folder. A flagged group stops the whole cleanup unless `--skip-flagged` leaves flagged groups out. When standard input is closed or empty, the confirmation question gets the answer "no" rather than a crash, so a script that forgets `--yes` changes nothing.
 
 For each group:
 
-1. Every copy must still have the size, modification time, and SHA-256 the check recorded, and the copies to delete must not be read-only. Otherwise the group is skipped untouched, rather than half cleaned.
+1. Every copy must still have the size, modification time, and SHA-256 the check recorded, and the group's files must be deletable and renamable (see below). Otherwise the group is skipped untouched, rather than half cleaned.
 2. Every copy, the kept one too, is copied into the backup folder, keeping its relative path, and each backup's hash is verified. Backing up the kept copy means no race between the check and a deletion can lose it.
 3. The other copies are deleted from the highest number down to the plain file, each verified again right before it is deleted.
-4. The kept copy takes the plain name. It is first located by hash under its own name, the plain name, or another copy name, because a sync client may already have renamed or renumbered it.
-5. The plain name must then hold the kept copy's hash. Every action and the group's outcome go into `manifest.json` in the backup folder, which is rewritten after each group and also when a run is interrupted.
+4. The kept copy takes the plain name. It is first located by hash under its own name, the plain name, or any other copy name of the group in its folder, even a number the group never had, because a sync client may already have renamed or renumbered it. Only a file with the kept copy's hash is ever renamed.
+5. The plain name must then hold the kept copy's hash. Every action and the group's outcome go into `manifest.json` in the backup folder, which is written as soon as the folder exists, rewritten after each group, and also written when a run is interrupted.
 
-The backup folder must lie outside the scanned folder and be empty, so backups never mix between runs. A run stops at the first group where something no longer matches; a group that changed before anything was touched is skipped and the run continues.
+The backup folder must lie outside the scanned folder and be missing or an empty folder, so backups never mix between runs. One function checks this; the command runs it before it asks for confirmation, so a bad folder is refused without a question, and `apply_cleanup` runs it again before it creates anything. A group where anything goes wrong before its first deletion is skipped and the run continues: a changed file, a backup that cannot be copied or whose hash differs, a copy that changed after its backup, a first deletion that fails. Nothing of the group was deleted, so skipping loses nothing, and the backups already made stay in the backup folder and in the group's actions in the manifest. The run stops at the first group where something goes wrong after a deletion, because that group is half cleaned and what comes next is for a person to decide.
+
+What "deletable and renamable" means is decided before the first backup, so a problem gives `skipped` and not `stopped`:
+
+- On POSIX, deleting and renaming need write and search permission on the folder and nothing on the file, so the group's folder is checked with `os.access` and the files are not. A read-only file in a writable folder is cleaned.
+- On Windows, the standard library cannot tell that a file is locked before the deletion fails. For every file the group will delete or rename, the kept copy included, the tool first tests the read-only attribute (the delete-access open below succeeds on a read-only file, and only the deletion fails), then opens the file through `ctypes` (`CreateFileW`, `DELETE` access only, every sharing mode, no data access) and closes it at once. That open fails when another program holds the file without sharing delete access, which is what makes a deletion fail with a sharing violation. Python's own `open` is such a program. A read-only kept copy skips the group too, although renaming it would work, so that the attribute is never ignored silently.
+- The alternatives were a trial rename and accepting a failure part-way through. A trial rename changes names that sync clients react to, and an undo that fails leaves a group half renamed. A failure part-way leaves the group half cleaned.
+
+The check cannot see a program that opens a file after it ran; its deletion then fails: the group is skipped when that was its first deletion, and the run stops otherwise, with the manifest recording what was done. The `ctypes` code is limited to Windows and sits in one small function of `cleanup.py`. The Linux and macOS check has not been run on a real Linux or macOS machine: its tests skip on Windows.
 
 Deleting from the highest number down matters in synced folders. Desktop sync clients may renumber the remaining siblings after a deletion. Removing the higher copies first keeps the plain file's name stable, and the hash checks before every deletion mean a renumbered file is never deleted by mistake.
 
@@ -81,6 +102,6 @@ The walk never follows symlinks or Windows junctions, which Python's `os.walk` e
 
 ## Implementation
 
-- Python 3.12, managed with uv; `cyclopts` for the command line and `rich` for output.
+- Python 3.12 or later, managed with uv; `cyclopts` for the command line and `rich` for output.
 - `src/numbered_copies/`: `files.py` (folder walking), `copies.py` (name parsing, groups, file content), `rules.py` (rules, reports, accept files), `cleanup.py` (plan, backups, manifest), `cli.py` (commands).
 - Tests build their folders in `tmp_path` and never touch real folders; `ruff`, `ruff format`, and strict `mypy` gate every change.

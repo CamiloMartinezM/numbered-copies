@@ -73,7 +73,7 @@ def find_files(
 
     This function traverses the directory tree and returns a sorted list of file paths
     that satisfy the search criteria. At least one of `extensions` or `name_patterns` must be
-    provided.
+    provided. `None` means no filter on that criterion, while an empty list matches no file.
 
     Args:
         folder (str | Path): Path to the folder to search.
@@ -106,6 +106,9 @@ def find_files(
     """
     if extensions is None and name_patterns is None:
         raise ValueError("At least one of `extensions` or `name_patterns` must be provided.")
+    if extensions == [] or name_patterns == []:
+        # An empty list is a filter that nothing passes, not a missing filter.
+        return []
 
     folder_path = Path(folder).resolve() if resolve else Path(folder)
     found_files: list[Any] = []
@@ -258,6 +261,10 @@ def format_size_bytes(
     i = min(math.floor(math.log(size_bytes_int, 1024)), len(size_name) - 1)
     p = math.pow(1024, i)
     s = round(size_bytes_int / p, 2)
+    if s >= 1024 and i < len(size_name) - 1:
+        # Rounding reached 1024 of this unit, so show it in the next unit up.
+        i += 1
+        s = round(size_bytes_int / math.pow(1024, i), 2)
     return f"{s} {size_name[i]}"
 
 

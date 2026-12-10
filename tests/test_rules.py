@@ -1,10 +1,13 @@
 """Tests for the ten rules, group and folder reports, and accept files."""
 
 import os
+import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from numbered_copies import copies
 from numbered_copies.copies import FileContent, Group, read_content, scan_folder
 from numbered_copies.rules import (
     FolderReport,
@@ -19,6 +22,7 @@ from numbered_copies.rules import (
 )
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
+GROWING: dict[int, tuple[str | bytes, int]] = {0: ("a\n", 0), 1: ("a\nb\n", 10)}  # a clear group
 
 
 def test_clear_group_all_green(tmp_path: Path) -> None:
@@ -44,6 +48,22 @@ def test_rule2_gap_and_missing_plain_red(tmp_path: Path) -> None:
     assert "(1)" in next(r.detail for r in gap.results if r.rule == 2)
     assert _status(noplain, 2) is Status.RED
     assert _status(noplain, 4) is Status.NA  # no plain file to compare with
+
+
+def test_rule2_differing_spellings_red_and_acceptable(tmp_path: Path) -> None:
+    """Names that differ in case make rule 2 red, naming the spellings; a review can accept it."""
+    _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})
+    _ladder(tmp_path, "A.md", {2: ("abc", 20)})
+
+    report = _evaluate(_group(tmp_path))
+    accepted = _evaluate(_group(tmp_path), accepted=True)
+
+    assert _status(report, 2) is Status.RED
+    assert _detail(report, 2) == "spellings differ: a.md, A (2).md"
+    assert report.verdict is Status.RED
+    assert _status(accepted, 2) is Status.YELLOW
+    assert _status(accepted, 9) is Status.GREEN
+    assert accepted.verdict is Status.YELLOW
 
 
 def test_rule3_kept_copy_smaller_red(tmp_path: Path) -> None:
@@ -104,6 +124,54 @@ def test_rule7_newest_not_largest_red(tmp_path: Path) -> None:
     assert _status(report, 7) is Status.RED
 
 
+def test_rule7_tie_where_every_tied_copy_is_smaller_red(tmp_path: Path) -> None:
+    """Whichever tied copy is chosen as the newest, it is smaller than the largest copy."""
+    _ladder(
+        tmp_path,
+        "r.md",
+        {0: ("a much longer older text", 0), 1: ("tiny1", 20), 2: ("tiny2", 20)},
+    )
+
+    report = _evaluate(_group(tmp_path, "r.md"))
+
+    detail = next(r.detail for r in report.results if r.rule == 7)
+    assert _status(report, 7) is Status.RED
+    assert "(1), (2)" in detail
+    assert "24 B" in detail
+
+
+def test_rule7_tie_with_a_tied_copy_as_large_as_the_largest_yellow(tmp_path: Path) -> None:
+    """When the tie decides whether the newest copy is the largest, it is only a warning."""
+    _ladder(tmp_path, "a.md", {0: ("aaaa", 0), 1: ("bbbb", 20), 2: ("cc", 20)})
+    _ladder(tmp_path, "b.md", {0: ("ab", 0), 1: ("a", 20), 2: ("abc", 20)})
+
+    equal = _evaluate(_group(tmp_path, "a.md"))  # (1) is as large as plain
+    largest = _evaluate(_group(tmp_path, "b.md"))  # (2) is the largest copy
+
+    assert _status(equal, 7) is Status.YELLOW
+    assert _status(largest, 7) is Status.YELLOW
+
+
+def test_rule7_tie_with_identical_content_is_judged_as_without_a_tie(tmp_path: Path) -> None:
+    """Tied copies with the same content count as one newest copy, smaller than the plain file."""
+    _ladder(tmp_path, "a.md", {0: ("a longer older text", 0), 1: ("tiny", 20), 2: ("tiny", 20)})
+
+    detail = next(r.detail for r in _evaluate(_group(tmp_path)).results if r.rule == 7)
+
+    assert detail.startswith("newest (2) has 4 B")
+
+
+def test_rule7_tie_stays_acceptable(tmp_path: Path) -> None:
+    """A reviewed group with a red rule 7 on a tie counts as yellow."""
+    _ladder(tmp_path, "r.md", {0: ("a much longer older text", 0), 1: ("t1", 20), 2: ("t2", 20)})
+
+    report = _evaluate(_group(tmp_path, "r.md"), accepted=True)
+
+    detail = next(r.detail for r in report.results if r.rule == 7)
+    assert _status(report, 7) is Status.YELLOW
+    assert detail.startswith("accepted after review")
+
+
 def test_rule8_lost_lines_yellow(tmp_path: Path) -> None:
     """A line found only in an older copy is a warning."""
     _ladder(tmp_path, "a.md", {0: ("a\nb\n", 0), 1: ("a\nc\nd\n", 10)})
@@ -147,6 +215,34 @@ def test_nested_group_red(tmp_path: Path) -> None:
         assert _status(_evaluate(group), 9) is Status.RED
 
 
+def test_two_files_in_one_ladder_slot_red_and_never_acceptable(tmp_path: Path) -> None:
+    """A copy number claimed by two files makes rule 9 red, which a review cannot accept."""
+    _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})
+    # On a case-sensitive file system, `A (1).md` would be a second file for slot 1.
+    group = replace(_group(tmp_path), slot_collisions={1: ["A (1).md", "a (1).md"]})
+
+    report = _evaluate(group)
+    accepted = _evaluate(group, accepted=True)
+
+    assert _status(report, 9) is Status.RED
+    assert "(1): A (1).md, a (1).md" in _detail(report, 9)
+    assert accepted.verdict is Status.RED
+    assert _status(accepted, 9) is Status.RED
+
+
+def test_same_number_in_both_compound_spellings_is_red(tmp_path: Path) -> None:
+    """`archive (1).tar.gz` and `archive.tar (1).gz` compete for slot 1, which makes rule 9 red."""
+    (tmp_path / "archive.tar.gz").write_bytes(b"a")
+    (tmp_path / "archive (1).tar.gz").write_bytes(b"ab")
+    (tmp_path / "archive.tar (1).gz").write_bytes(b"abc")
+
+    report = _evaluate(_group(tmp_path, "archive.tar.gz"), accepted=True)
+
+    assert _status(report, 9) is Status.RED
+    assert "(1): archive (1).tar.gz, archive.tar (1).gz" in _detail(report, 9)
+    assert report.verdict is Status.RED
+
+
 def test_binary_files_mark_text_rules_na(tmp_path: Path) -> None:
     """Rules 4, 5 and 8 do not apply to files that are not UTF-8 text."""
     _ladder(tmp_path, "p.pdf", {0: (b"%PDF\xff\x00", 0), 1: (b"%PDF\xff\x00\x01", 10)})
@@ -155,6 +251,171 @@ def test_binary_files_mark_text_rules_na(tmp_path: Path) -> None:
 
     assert [_status(report, rule) for rule in (4, 5, 8)] == [Status.NA] * 3
     assert report.verdict is Status.GREEN
+
+
+def test_nul_padded_copies_are_binary_so_text_rules_are_na(tmp_path: Path) -> None:
+    """Copies of NUL bytes are binary: rules 4, 5 and 8 do not compare them as text."""
+    _ladder(tmp_path, "blob.bin", {0: (bytes(16), 0), 1: (bytes(32), 10)})
+
+    report = _evaluate(_group(tmp_path, "blob.bin"))
+
+    assert [_status(report, rule) for rule in (4, 5, 8)] == [Status.NA] * 3
+    assert report.verdict is Status.GREEN
+
+
+def test_text_plain_file_and_kept_copy_with_nul_byte_is_red(tmp_path: Path) -> None:
+    """A text note whose newest copy contains a NUL byte is red, as for any binary kept copy."""
+    _ladder(tmp_path, "a.md", {0: ("hello\n", 0), 1: (b"hello\n\x00more bytes", 10)})
+
+    report = _evaluate(_group(tmp_path))
+
+    assert _status(report, 4) is Status.RED
+    assert _status(report, 5) is Status.RED
+
+
+def test_empty_older_copy_is_left_out_of_rules_4_and_5(tmp_path: Path) -> None:
+    """Rules 4 and 5 compare only text and binary copies, so an empty plain file is left out."""
+    _ladder(tmp_path, "Paper.pdf", {0: (b"", 0), 1: (b"%PDF\xff\x00 real bytes", 10)})
+
+    report = _evaluate(_group(tmp_path, "Paper.pdf"))
+
+    assert _status(report, 4) is Status.NA
+    assert _status(report, 5) is Status.NA
+    assert report.verdict is Status.GREEN
+
+
+def test_empty_kept_copy_is_red_for_rule_9_but_left_out_of_rules_4_and_5(
+    tmp_path: Path,
+) -> None:
+    """An empty kept copy next to a binary plain file only fails rule 9."""
+    _ladder(tmp_path, "Paper.pdf", {0: (b"%PDF\xff\x00 real bytes", 0), 1: (b"", 10)})
+
+    report = _evaluate(_group(tmp_path, "Paper.pdf"))
+
+    assert _status(report, 4) is Status.NA
+    assert _status(report, 5) is Status.NA
+    assert _status(report, 9) is Status.RED
+
+
+def test_empty_kept_copy_next_to_text_is_left_out_of_rules_4_5_and_8(tmp_path: Path) -> None:
+    """An empty kept copy is not compared as text, so only rules 3 and 9 report it."""
+    _ladder(tmp_path, "a.md", {0: ("hello\n", 0), 1: ("", 10)})
+
+    report = _evaluate(_group(tmp_path))
+
+    assert [_status(report, rule) for rule in (4, 5, 8)] == [Status.NA] * 3
+    assert [_detail(report, rule) for rule in (4, 5, 8)] == ["(1) empty"] * 3
+    assert _status(report, 3) is Status.RED
+    assert _status(report, 9) is Status.RED
+
+
+def test_empty_plain_file_next_to_text_is_named_in_the_na_details(tmp_path: Path) -> None:
+    """With nothing to compare because the plain file is empty, the detail says so."""
+    _ladder(tmp_path, "a.md", {0: ("", 0), 1: ("hello\n", 10)})
+
+    report = _evaluate(_group(tmp_path))
+
+    assert [_status(report, rule) for rule in (4, 5, 8)] == [Status.NA] * 3
+    assert [_detail(report, rule) for rule in (4, 5, 8)] == ["plain empty"] * 3
+
+
+def test_too_large_kept_copy_is_not_binary_for_rules_4_5_and_8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text log whose newest copy grew past the size limit is not compared, and not red."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
+    _ladder(tmp_path, "log.txt", {0: ("short\n", 0), 1: ("a much longer log\n", 10)})
+
+    report = _evaluate(_group(tmp_path, "log.txt"))
+
+    for rule in (4, 5, 8):
+        assert _status(report, rule) is Status.NA
+        assert "(1) too large to compare" in _detail(report, rule)
+    assert report.verdict is Status.GREEN
+
+
+def test_too_large_middle_copy_is_named_while_the_rest_is_compared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rules 5 and 8 still compare the copies they can read and name the one they skipped."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
+    _ladder(tmp_path, "log.txt", {0: ("ab\n", 0), 1: ("x" * 20, 10), 2: ("ab\nc\n", 20)})
+
+    report = _evaluate(_group(tmp_path, "log.txt"))
+
+    assert _status(report, 4) is Status.GREEN
+    assert "too large" not in _detail(report, 4)
+    for rule in (5, 8):
+        assert _status(report, rule) is Status.GREEN
+        assert "(1) too large to compare" in _detail(report, rule)
+
+
+def test_copy_rewritten_after_the_scan_is_red_for_rule_9_and_not_evaluated(
+    tmp_path: Path,
+) -> None:
+    """A copy that changed between the scan and the read stops the group from being judged."""
+    _ladder(tmp_path, "t.md", {0: ("one\n", 0), 1: ("one\ntwo\n", 10)})
+    scan = scan_folder(tmp_path)
+    _ladder(tmp_path, "t.md", {1: ("one\ntwo\nand a much longer new line\n", 20)})
+
+    report = check_folder(scan).groups[0]
+
+    assert _status(report, 9) is Status.RED
+    assert "(1) changed during the check" in _detail(report, 9)
+    assert all(_status(report, rule) is Status.NA for rule in (3, 4, 5, 6, 7, 8))
+    assert "(1) changed during the check" in _detail(report, 3)
+    assert report.verdict is Status.RED
+
+
+def test_copy_with_a_new_time_only_is_changed_during_the_check(tmp_path: Path) -> None:
+    """A different modification time alone, with the same size, counts as a change."""
+    _ladder(tmp_path, "t.md", {0: ("one\n", 0), 1: ("two\n", 10)})
+    scan = scan_folder(tmp_path)
+    _ladder(tmp_path, "t.md", {1: ("two\n", 30)})
+
+    report = check_folder(scan).groups[0]
+
+    assert _status(report, 9) is Status.RED
+
+
+def test_group_that_changed_during_the_check_cannot_be_accepted(tmp_path: Path) -> None:
+    """An accept file lowers red results of rules 2 to 7 only, so rule 9 keeps the group red."""
+    _ladder(tmp_path, "t.md", {0: ("one\n", 0), 1: ("one\ntwo\n", 10)})
+    scan = scan_folder(tmp_path)
+    _ladder(tmp_path, "t.md", {1: ("one\ntwo\nthree\n", 20)})
+    reviewed = {"t.md": fingerprint(check_folder(scan).groups[0].contents)}
+
+    report = check_folder(scan, accepted=reviewed).groups[0]
+
+    assert _status(report, 9) is Status.RED
+    assert report.verdict is Status.RED
+
+
+def test_fresh_check_after_the_change_judges_the_group_normally(tmp_path: Path) -> None:
+    """Scanning again after the change gives the usual results for the new state."""
+    _ladder(tmp_path, "t.md", {0: ("one\n", 0), 1: ("one\ntwo\n", 10)})
+    _ladder(tmp_path, "t.md", {1: ("one\ntwo\nthree\n", 20)})
+
+    report = check_folder(scan_folder(tmp_path)).groups[0]
+
+    assert report.verdict is Status.GREEN
+
+
+def test_unreadable_and_changed_copies_are_both_named_by_rule_9(tmp_path: Path) -> None:
+    """When one copy cannot be read and another changed, rule 9 names both reasons."""
+    _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10), 2: ("abc", 20)})
+    group = _group(tmp_path)
+    contents = {
+        0: FileContent(sha256=None, text=None, error="PermissionError: denied"),
+        1: FileContent(sha256=None, text=None, error=None, changed_during_check=True),
+        2: read_content(group.copies[2].path),
+    }
+
+    report = evaluate_group(group, contents)
+
+    assert "could not read plain" in _detail(report, 9)
+    assert "(1) changed during the check" in _detail(report, 9)
+    assert all(_status(report, rule) is Status.NA for rule in (3, 4, 5, 6, 7, 8))
 
 
 def test_rule1_mixed_max_numbers_yellow(tmp_path: Path) -> None:
@@ -170,6 +431,19 @@ def test_rule1_mixed_max_numbers_yellow(tmp_path: Path) -> None:
     assert "(2)" in detail
 
 
+def test_lone_numbered_files_never_change_the_verdict(tmp_path: Path) -> None:
+    """Lone numbered files are listed by the scan, but no rule judges them."""
+    (tmp_path / "notes (1).md").write_text("x", encoding="utf-8")
+    alone = check_folder(scan_folder(tmp_path))
+    _ladder(tmp_path, "a.md", {0: ("a\n", 0), 1: ("a\nb\n", 10)})
+    with_group = check_folder(scan_folder(tmp_path))
+
+    assert alone.scan.lone_files == [tmp_path / "notes (1).md"]
+    assert alone.verdict is Status.GREEN
+    assert with_group.verdict is Status.GREEN
+    assert [g.group.plain_name for g in with_group.groups] == ["a.md"]
+
+
 def test_rule10_numbered_dir_yellow(tmp_path: Path) -> None:
     """A numbered folder is reported as a folder-level warning."""
     (tmp_path / "Folder (1)").mkdir()
@@ -178,6 +452,62 @@ def test_rule10_numbered_dir_yellow(tmp_path: Path) -> None:
 
     assert _status(report, 10) is Status.YELLOW
     assert report.verdict is Status.YELLOW
+
+
+def test_rule10_warns_groups_inside_numbered_folders(tmp_path: Path) -> None:
+    """A group in a numbered folder, or deeper inside one, is warned and the result names it."""
+    _ladder(tmp_path / "Projects (1)", "f.md", GROWING)
+    _ladder(tmp_path / "Projects (1)" / "sub", "f.md", GROWING)
+    _ladder(tmp_path / "docs" / "Notes (2)" / "deep", "g.md", GROWING)
+    _ladder(tmp_path, "plain.md", GROWING)
+
+    report = check_folder(scan_folder(tmp_path))
+
+    by_path = {g.group.relative_to(tmp_path): g for g in report.groups}
+    details = {path: [r.detail for r in g.results if r.rule == 10] for path, g in by_path.items()}
+    assert len(details["Projects (1)/f.md"]) == 1
+    assert "Projects (1)" in details["Projects (1)/f.md"][0]
+    assert "Projects (1)" in details["Projects (1)/sub/f.md"][0]
+    assert "docs/Notes (2)" in details["docs/Notes (2)/deep/g.md"][0]
+    for path in ("Projects (1)/f.md", "Projects (1)/sub/f.md", "docs/Notes (2)/deep/g.md"):
+        assert _status(by_path[path], 10) is Status.YELLOW
+        assert by_path[path].verdict is Status.YELLOW
+    # A group outside numbered folders has the results it always had.
+    assert [r.rule for r in by_path["plain.md"].results] == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert by_path["plain.md"].verdict is Status.GREEN
+
+
+def test_rule10_does_not_warn_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> None:
+    """The scanned folder itself never counts, even if its own name looks numbered."""
+    _ladder(tmp_path / "Projects (1)", "f.md", {0: ("a\n", 0), 1: ("a\nb\n", 10)})
+
+    report = check_folder(scan_folder(tmp_path / "Projects (1)"))
+
+    assert [r.rule for r in report.groups[0].results] == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert report.verdict is Status.GREEN
+
+
+def test_rule10_counts_the_folder_result_and_each_warned_group(tmp_path: Path) -> None:
+    """Rule 10 counts the folder's own result and one for each group in a numbered folder."""
+    _ladder(tmp_path / "Projects (1)", "f.md", GROWING)
+    _ladder(tmp_path / "Projects (1)", "g.md", GROWING)
+    _ladder(tmp_path, "plain.md", GROWING)
+
+    report = check_folder(scan_folder(tmp_path))
+
+    assert report.rule_counts()[10] == {Status.YELLOW: 3}
+    assert report.rule_counts()[2] == {Status.GREEN: 3}
+
+
+def test_nested_groups_without_the_middle_file_are_red(tmp_path: Path) -> None:
+    """Both groups are red under rule 9, though the file `a (2).md` between them is missing."""
+    for number, name in enumerate(["a.md", "a (1).md", "a (2) (1).md", "a (2) (2).md"]):
+        (tmp_path / name).write_text("x" * (number + 1), encoding="utf-8")
+
+    reports = check_folder(scan_folder(tmp_path)).groups
+
+    assert [r.group.plain_name for r in reports] == ["a (2).md", "a.md"]
+    assert all(_status(r, 9) is Status.RED for r in reports)
 
 
 def test_accepted_group_downgrades_rules_2_to_7_not_9(tmp_path: Path) -> None:
@@ -194,6 +524,8 @@ def test_accepted_group_downgrades_rules_2_to_7_not_9(tmp_path: Path) -> None:
     assert smaller.verdict is Status.YELLOW
     assert _status(nested, 9) is Status.RED
     assert nested.verdict is Status.RED
+    assert smaller.accepted
+    assert not nested.accepted
 
 
 def test_folder_verdict_and_counts(tmp_path: Path) -> None:
@@ -215,9 +547,9 @@ def test_write_flagged_starts_every_entry_commented_out(tmp_path: Path) -> None:
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    count = write_flagged(report, flagged_file)
+    counts = write_flagged(report, flagged_file)
 
-    assert count == 2
+    assert counts == (2, 0)
     assert read_accept_file(flagged_file) == {}
 
 
@@ -238,6 +570,50 @@ def test_accept_file_round_trip(tmp_path: Path) -> None:
     assert accepted == {"sub/bad.md": fingerprint(bad.contents)}
     assert rechecked.verdict is Status.YELLOW
     assert next(g for g in rechecked.groups if g.group.plain_name == "bad.md").accepted
+
+
+def test_write_flagged_writes_rule_9_groups_as_comments_only(tmp_path: Path) -> None:
+    """A group that fails rule 9 gets its reasons and a note, but no entry to uncomment."""
+    _ladder(tmp_path, "e.md", {0: ("", 0), 1: ("", 10)})
+    _ladder(tmp_path, "bad.md", {0: ("longer text", 0), 1: ("short", 10)})
+    report = check_folder(scan_folder(tmp_path))
+    flagged_file = tmp_path / "flagged.txt"
+
+    counts = write_flagged(report, flagged_file)
+    text = flagged_file.read_text(encoding="utf-8")
+    flagged_file.write_text(re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", "", text), encoding="utf-8")
+
+    empty = next(g for g in report.groups if g.group.plain_name == "e.md")
+    bad = next(g for g in report.groups if g.group.plain_name == "bad.md")
+    assert counts == (2, 1)
+    assert "rule 9: (1) is empty" in text
+    assert re.search(r"cannot be accepted.*e\.md", text)
+    assert fingerprint(empty.contents) not in text
+    assert read_accept_file(flagged_file) == {"bad.md": fingerprint(bad.contents)}
+
+
+def test_hand_written_entry_does_not_accept_a_group_that_fails_rule_9(tmp_path: Path) -> None:
+    """An entry typed in for a group that fails rule 9 leaves it unaccepted, flagged, and named."""
+    _ladder(tmp_path, "e.md", {0: ("", 0), 1: ("", 10)})
+    first = check_folder(scan_folder(tmp_path))
+    entry = {"e.md": fingerprint(first.groups[0].contents)}
+
+    rechecked = check_folder(scan_folder(tmp_path), accepted=entry)
+
+    (group,) = rechecked.groups
+    assert not group.accepted
+    assert not group.acceptable
+    assert group.verdict is Status.RED
+    assert rechecked.verdict is Status.RED
+
+
+def test_group_is_acceptable_unless_it_fails_rule_9(tmp_path: Path) -> None:
+    """Only a red rule 9 makes a flagged group impossible to accept."""
+    _ladder(tmp_path, "bad.md", {0: ("longer text", 0), 1: ("short", 10)})
+    _ladder(tmp_path, "e.md", {0: ("", 0), 1: ("", 10)})
+
+    assert _evaluate(_group(tmp_path, "bad.md")).acceptable
+    assert not _evaluate(_group(tmp_path, "e.md")).acceptable
 
 
 def test_acceptance_is_tied_to_the_reviewed_copies(tmp_path: Path) -> None:
@@ -262,6 +638,44 @@ def test_accept_file_rejects_entries_without_fingerprint(tmp_path: Path) -> None
         read_accept_file(accept_file)
 
 
+def test_accept_file_keeps_paths_exactly_as_written(tmp_path: Path) -> None:
+    """Spaces at either end of a path belong to the path; spaces before the fingerprint do not."""
+    fp = "0123456789abcdef"
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_text(
+        f"# comment\n\n   # indented comment\n{fp}  docs/ends with space.md \n"
+        f"{fp}   lead.md\n {fp}  docs/a.md\n\t{fp}  sub\\b.md\r\n",
+        encoding="utf-8",
+    )
+
+    assert read_accept_file(accept_file) == {
+        "docs/ends with space.md ": fp,
+        " lead.md": fp,
+        "docs/a.md": fp,
+        "sub/b.md": fp,
+    }
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "0123456789abcdef docs/a.md",  # one space, not the two write_flagged writes
+        "0123456789abcdef\tdocs/a.md",
+        "0123456789abcdef  ",  # no path
+        "0123456789abcdef      ",  # only spaces
+        "0123456789abcde  docs/a.md",  # 15 digits
+        "0123456789ABCDEF  docs/a.md",  # not lower-case hex
+    ],
+)
+def test_accept_file_rejects_malformed_lines_with_their_number(tmp_path: Path, line: str) -> None:
+    """A line that is not a comment or `<fingerprint>  <path>` is an error naming its line."""
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_text(f"# comment\n{line}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="line 2"):
+        read_accept_file(accept_file)
+
+
 def test_kept_copy_not_text_while_others_are_is_red(tmp_path: Path) -> None:
     """A readable note replaced by bytes that are not UTF-8 text must not pass as clear."""
     _ladder(tmp_path, "a.md", {0: ("hello\n", 0), 1: (b"\xff\xfe\x00\x01 garbled bytes", 10)})
@@ -270,6 +684,43 @@ def test_kept_copy_not_text_while_others_are_is_red(tmp_path: Path) -> None:
 
     assert _status(report, 4) is Status.RED
     assert _status(report, 5) is Status.RED
+
+
+def test_binary_plain_file_replaced_by_text_kept_copy_is_red(tmp_path: Path) -> None:
+    """An HTML error page saved under a PDF's name must not pass as the newer, larger version."""
+    page = b"<html><body>404 Not Found, the document moved</body></html>"
+    _ladder(tmp_path, "doc.pdf", {0: (b"%PDF\xff\xfe\x01", 0), 1: (page, 10)})
+
+    report = _evaluate(_group(tmp_path, "doc.pdf"))
+
+    assert _status(report, 4) is Status.RED
+    assert _status(report, 5) is Status.RED
+    assert "plain" in _detail(report, 5)
+    assert report.verdict is Status.RED
+
+
+def test_kind_change_in_rule_5_names_only_copies_of_the_other_kind(tmp_path: Path) -> None:
+    """Rule 5 compares only text and binary copies, so only the binary copy is named."""
+    _ladder(
+        tmp_path, "d.pdf", {0: (b"%PDF\xff\x00", 0), 1: (b"", 5), 2: (b"text of the new page", 10)}
+    )
+
+    report = _evaluate(_group(tmp_path, "d.pdf"))
+
+    assert _status(report, 5) is Status.RED
+    assert "plain" in _detail(report, 5)
+    assert "(1)" not in _detail(report, 5)
+
+
+def test_accepting_a_kind_change_turns_rules_4_and_5_yellow(tmp_path: Path) -> None:
+    """A reviewed binary-to-text change can be accepted, like any other red result of 4 and 5."""
+    _ladder(tmp_path, "doc.pdf", {0: (b"%PDF\xff\xfe\x01", 0), 1: (b"<html>moved</html>", 10)})
+
+    report = _evaluate(_group(tmp_path, "doc.pdf"), accepted=True)
+
+    assert _status(report, 4) is Status.YELLOW
+    assert _status(report, 5) is Status.YELLOW
+    assert report.verdict is Status.YELLOW
 
 
 def test_rule2_huge_copy_number_stays_short(tmp_path: Path) -> None:
@@ -358,6 +809,19 @@ def _status(report: GroupReport | FolderReport, rule: int) -> Status:
     """
     results = report.results if isinstance(report, GroupReport) else report.global_results
     return next(r.status for r in results if r.rule == rule)
+
+
+def _detail(report: GroupReport, rule: int) -> str:
+    """Return the detail of one rule in a group report.
+
+    Args:
+        report: Report to look in.
+        rule: Rule number.
+
+    Returns:
+        str: That rule's detail.
+    """
+    return next(r.detail for r in report.results if r.rule == rule)
 
 
 def _uncomment(path: Path, relative: str) -> None:

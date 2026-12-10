@@ -23,6 +23,13 @@ EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
         (".gitignore (1)", (".gitignore", 1)),
         ("f(x) (1).md", ("f(x).md", 1)),
         ("a (1) (1).md", ("a (1).md", 1)),
+        ("archive (1).tar.gz", ("archive.tar.gz", 1)),
+        ("archive (2).tar.bz2", ("archive.tar.bz2", 2)),
+        ("archive (3).tar.xz", ("archive.tar.xz", 3)),
+        ("archive (10).tar.zst", ("archive.tar.zst", 10)),
+        ("Archive (1).TAR.GZ", ("Archive.TAR.GZ", 1)),
+        ("archive (1) (2).tar.gz", ("archive (1).tar.gz", 2)),
+        ("v1.2 (1).txt", ("v1.2.txt", 1)),
         ("Report (12).pdf", ("Report.pdf", 12)),
         ("AGENTS.md", None),
         ("Report (final).md", None),
@@ -32,6 +39,13 @@ EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
         ("(1).md", None),
         (" (1).md", None),
         ("x (1) .md", None),
+        ("archive.tar.gz", None),
+        ("report (1).final.pdf", None),
+        ("archive (1).tar.7z", None),
+        ("archive (1).tar", ("archive.tar", 1)),
+        ("archive (0).tar.gz", None),
+        ("archive (01).tar.gz", None),
+        ("(1).tar.gz", None),
     ],
 )
 def test_parse_copy_name_cases(name: str, expected: tuple[str, int] | None) -> None:
@@ -89,6 +103,47 @@ def test_scan_ignores_lone_numbered_file_without_siblings(tmp_path: Path) -> Non
     assert scan_folder(tmp_path).groups == []
 
 
+def test_scan_lists_lone_numbered_files(tmp_path: Path) -> None:
+    """A numbered file with no plain file and no sibling copy is reported, not grouped."""
+    _write(tmp_path / "notes (1).md")
+    _write(tmp_path / "sub" / "archive (2).tar.gz")
+    _write(tmp_path / "Budget (2019) (1).md")
+    _write(tmp_path / "todo.txt")
+
+    scan = scan_folder(tmp_path)
+
+    assert scan.groups == []
+    assert scan.lone_files == [
+        tmp_path / "Budget (2019) (1).md",
+        tmp_path / "notes (1).md",
+        tmp_path / "sub" / "archive (2).tar.gz",
+    ]
+
+
+def test_scan_lone_files_below_1000_only(tmp_path: Path) -> None:
+    """Numbers from 1000 up look like years, so such a name alone is not reported."""
+    _write(tmp_path / "Report (999).md")
+    _write(tmp_path / "Summary (1000).md")
+    _write(tmp_path / "Holiday (2001).md")
+
+    assert scan_folder(tmp_path).lone_files == [tmp_path / "Report (999).md"]
+
+
+def test_scan_numbered_files_of_a_group_are_not_lone(tmp_path: Path) -> None:
+    """A file with a plain file or a sibling copy, in any spelling, belongs to a group."""
+    _write(tmp_path / "a.md")
+    _write(tmp_path / "a (1).md")
+    _write(tmp_path / "Notes (1).md")
+    _write(tmp_path / "notes (2).md")
+    _write(tmp_path / "Report (5).md")
+    _write(tmp_path / "Report (5) (1).md")
+
+    scan = scan_folder(tmp_path)
+
+    assert len(scan.groups) == 3
+    assert scan.lone_files == []
+
+
 def test_year_like_names_do_not_nest_real_copies(tmp_path: Path) -> None:
     """A duplicate of a year-titled note is a normal group, not nested with a phantom group."""
     _write(tmp_path / "Budget (2019).md", "v1")
@@ -114,6 +169,138 @@ def test_scan_marks_nested_groups(tmp_path: Path) -> None:
     assert groups["a.md"].nested
     assert groups["a (1).md"].nested
     assert not groups["b.md"].nested
+
+
+def test_scan_marks_nested_groups_when_the_middle_file_is_missing(tmp_path: Path) -> None:
+    """A group whose plain name is a copy name of another group nests both, file or not."""
+    for name in ["a.md", "a (1).md", "a (2) (1).md", "a (2) (2).md"]:
+        _write(tmp_path / name)
+
+    groups = {g.plain_name: g for g in scan_folder(tmp_path).groups}
+
+    assert sorted(groups) == ["a (2).md", "a.md"]
+    assert groups["a.md"].nested
+    assert groups["a (2).md"].nested
+
+
+def test_scan_copies_of_a_missing_copy_alone_are_not_nested(tmp_path: Path) -> None:
+    """Without a group for `a.md`, the group `a (2).md` stands alone."""
+    _write(tmp_path / "a (2) (1).md")
+    _write(tmp_path / "a (2) (2).md")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "a (2).md"
+    assert not group.nested
+
+
+def test_scan_nesting_compares_names_ignoring_case(tmp_path: Path) -> None:
+    """Nesting uses the same case-insensitive names as grouping."""
+    for name in ["a.md", "a (1).md", "A (2) (1).md", "A (2) (2).md"]:
+        _write(tmp_path / name)
+
+    groups = scan_folder(tmp_path).groups
+
+    assert [g.nested for g in groups] == [True, True]
+
+
+def test_scan_groups_names_that_differ_in_case(tmp_path: Path) -> None:
+    """Plain names are compared ignoring case, so one group collects every spelling."""
+    _write(tmp_path / "a.md", "a0")
+    _write(tmp_path / "a (1).md", "a1")
+    _write(tmp_path / "A (2).md", "a22")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "a.md"
+    assert sorted(group.copies) == [0, 1, 2]
+    assert group.kept.path == tmp_path / "A (2).md"
+    assert group.spelling_files == ["a.md", "A (2).md"]
+    assert group.slot_collisions == {}
+
+
+def test_scan_finds_a_plain_file_spelled_differently(tmp_path: Path) -> None:
+    """The group takes the spelling of the plain file that exists."""
+    _write(tmp_path / "Notes.md")
+    _write(tmp_path / "notes (1).md")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "Notes.md"
+    assert sorted(group.copies) == [0, 1]
+
+
+def test_scan_without_plain_file_uses_the_kept_copys_spelling(tmp_path: Path) -> None:
+    """With no plain file, the plain name is the kept copy's name without its number."""
+    _write(tmp_path / "x (1).md")
+    _write(tmp_path / "X (2).md")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "X.md"
+    assert group.spelling_files == ["x (1).md", "X (2).md"]
+
+
+def test_scan_groups_of_one_spelling_have_one_spelling(tmp_path: Path) -> None:
+    """A group whose files share one spelling lists that spelling once."""
+    _write(tmp_path / "a.md")
+    _write(tmp_path / "a (1).md")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.spelling_files == ["a.md"]
+
+
+def test_scan_two_files_in_one_ladder_slot_are_recorded(tmp_path: Path) -> None:
+    """Names that differ only in case but are separate files share a slot, which is recorded."""
+    _write(tmp_path / "a.md")
+    if (tmp_path / "A.md").exists():
+        pytest.skip("this file system ignores case, so a.md and A.md cannot both exist")
+    _write(tmp_path / "A.md")
+    _write(tmp_path / "a (1).md")
+    _write(tmp_path / "A (1).md")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.slot_collisions == {0: ["A.md", "a.md"], 1: ["A (1).md", "a (1).md"]}
+    assert sorted(group.copies) == [0, 1]
+
+
+def test_scan_joins_both_spellings_of_a_compound_extension(tmp_path: Path) -> None:
+    """`archive (1).tar.gz` and `archive.tar (2).gz` are copies of one archive."""
+    _write(tmp_path / "archive.tar.gz")
+    _write(tmp_path / "archive (1).tar.gz")
+    _write(tmp_path / "archive.tar (2).gz")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "archive.tar.gz"
+    assert sorted(group.copies) == [0, 1, 2]
+    assert group.kept.path == tmp_path / "archive.tar (2).gz"
+    assert group.slot_collisions == {}
+
+
+def test_scan_compound_extension_copies_without_plain_file(tmp_path: Path) -> None:
+    """Copies before a compound extension form a group named like the plain archive."""
+    _write(tmp_path / "archive (1).tar.gz")
+    _write(tmp_path / "archive (2).tar.gz")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "archive.tar.gz"
+    assert sorted(group.copies) == [1, 2]
+
+
+def test_scan_same_number_in_both_compound_spellings_shares_a_slot(tmp_path: Path) -> None:
+    """Both spellings of copy 1 are recorded as two files for one slot."""
+    _write(tmp_path / "archive.tar.gz")
+    _write(tmp_path / "archive (1).tar.gz")
+    _write(tmp_path / "archive.tar (1).gz")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.slot_collisions == {1: ["archive (1).tar.gz", "archive.tar (1).gz"]}
+    assert sorted(group.copies) == [0, 1]
 
 
 def test_scan_reports_numbered_dirs(tmp_path: Path) -> None:
@@ -207,6 +394,26 @@ def test_read_content_text_binary_bom_and_error(tmp_path: Path) -> None:
     assert missing.error is not None
 
 
+def test_read_content_nul_bytes_are_binary(tmp_path: Path) -> None:
+    """A file with a NUL byte is binary even when every byte is valid UTF-8."""
+    blob = _write(tmp_path / "blob.bin", bytes(16))
+    mixed = _write(tmp_path / "mixed.txt", b"readable line\n\x00 then more\n")
+
+    assert read_content(blob).text is None
+    assert read_content(blob).sha256 == hashlib.sha256(bytes(16)).hexdigest()
+    assert read_content(mixed).text is None
+
+
+def test_read_content_other_control_characters_stay_text(tmp_path: Path) -> None:
+    """A BOM, tabs, CR LF and form feeds do not make a UTF-8 file binary."""
+    path = _write(tmp_path / "t.txt", b"\xef\xbb\xbfa\tb\r\nc\x0c\n")
+
+    content = read_content(path)
+
+    assert content.text == "a\tb\r\nc\x0c\n"
+    assert len(content.text) == 8
+
+
 def test_read_content_large_file_hashes_without_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -218,6 +425,76 @@ def test_read_content_large_file_hashes_without_text(
 
     assert content.text is None
     assert content.sha256 == hashlib.sha256(b"0123456789").hexdigest()
+
+
+def test_read_content_names_the_kind_of_each_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Text, binary, empty and too large files each get their own kind; an unread file has none."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
+    big = read_content(_write(tmp_path / "big.md", "0123456789ab"))
+
+    assert read_content(_write(tmp_path / "t.md", "héllo")).kind == "text"
+    assert read_content(_write(tmp_path / "p.pdf", b"%PDF\xff\xfe")).kind == "binary"
+    assert read_content(_write(tmp_path / "n.bin", bytes(4))).kind == "binary"
+    assert read_content(_write(tmp_path / "e.md", b"")).kind == "empty"
+    assert big.kind == "too large"
+    assert big.text is None
+    assert big.sha256 == hashlib.sha256(b"0123456789ab").hexdigest()
+    assert read_content(tmp_path / "missing.md").kind is None
+
+
+def test_read_content_flags_a_file_that_differs_from_the_scan(tmp_path: Path) -> None:
+    """A size or time other than the scanned one means the file changed during the check."""
+    path = _write(tmp_path / "t.md", "four")
+    stat = path.stat()
+    scanned = {"scanned_size": stat.st_size, "scanned_mtime_ns": stat.st_mtime_ns}
+
+    same = read_content(path, **scanned)
+    other_size = read_content(
+        path, scanned_size=stat.st_size + 1, scanned_mtime_ns=stat.st_mtime_ns
+    )
+    other_time = read_content(
+        path, scanned_size=stat.st_size, scanned_mtime_ns=stat.st_mtime_ns + 1
+    )
+
+    assert not same.changed_during_check
+    assert same.text == "four"
+    assert not read_content(path).changed_during_check  # callers without a scan are unaffected
+    for changed in (other_size, other_time):
+        assert changed.changed_during_check
+        assert (changed.sha256, changed.text, changed.kind, changed.error) == (None,) * 4
+
+
+def test_read_content_flags_a_file_that_changes_during_the_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file saved again while it is read is reported, not hashed as if it were stable."""
+    path = _write(tmp_path / "t.md", "first version\n")
+    stat = path.stat()
+    real_fstat = os.fstat
+    looks: list[int] = []
+
+    def fstat_then_save(fd: int) -> os.stat_result:
+        """Stat an open file, saving a new version first on every look after the first.
+
+        Args:
+            fd: File descriptor of the file being read.
+
+        Returns:
+            os.stat_result: What `os.fstat` returns for `fd`.
+        """
+        if looks:
+            _write(path, "second version, saved while the first was being read\n")
+        looks.append(fd)
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", fstat_then_save)
+
+    content = read_content(path, scanned_size=stat.st_size, scanned_mtime_ns=stat.st_mtime_ns)
+
+    assert content.changed_during_check
+    assert content.sha256 is None
 
 
 def _write(path: Path, content: str | bytes = "x") -> Path:

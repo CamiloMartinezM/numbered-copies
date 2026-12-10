@@ -3,10 +3,14 @@
 import hashlib
 import json
 import os
+import re
+import shutil
 import stat
-from collections.abc import Mapping
+import sys
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import IO, Any
 
 import pytest
 
@@ -20,6 +24,15 @@ from numbered_copies.copies import scan_folder
 from numbered_copies.rules import FolderReport, check_folder, fingerprint
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
+
+windows_only = pytest.mark.skipif(
+    sys.platform != "win32", reason="needs the Windows read-only attribute or file locking"
+)
+# Root ignores folder permissions, so the POSIX tests cannot fail for it.
+posix_permissions = pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX folder permissions, which Windows and root do not have",
+)
 
 
 @pytest.fixture
@@ -36,6 +49,46 @@ def test_plan_refuses_flagged_without_skip(root: Path) -> None:
 
     with pytest.raises(CleanupRefusedError, match="flagged"):
         plan_cleanup(_check(root), skip_flagged=False)
+
+
+def test_plan_refusal_suggests_accept_for_groups_that_can_be_accepted(root: Path) -> None:
+    """Groups flagged by rules 2 to 7 can be reviewed and accepted, so the refusal says how."""
+    _ladder(root, "bad.md", ["longer text", "short"])
+
+    with pytest.raises(CleanupRefusedError) as refused:
+        plan_cleanup(_check(root), skip_flagged=False)
+
+    assert "--accept" in str(refused.value)
+    assert "rule 9" not in str(refused.value)
+
+
+def test_plan_refusal_counts_groups_that_fail_rule_9(root: Path) -> None:
+    """With some groups failing rule 9, the refusal suggests --accept and counts those."""
+    _ladder(root, "bad.md", ["longer text", "short"])
+    _ladder(root, "empty.md", ["", ""])
+
+    with pytest.raises(CleanupRefusedError) as refused:
+        plan_cleanup(_check(root), skip_flagged=False)
+
+    message = str(refused.value)
+    assert "--accept" in message
+    assert re.search(r"\b1\b[^.]*rule 9", message)
+
+
+def test_plan_refusal_does_not_suggest_accept_when_every_flagged_group_fails_rule_9(
+    root: Path,
+) -> None:
+    """Nothing can be accepted, so the refusal only offers --skip-flagged."""
+    _ladder(root, "empty.md", ["", ""])
+    _ladder(root, "other.md", ["", ""])
+
+    with pytest.raises(CleanupRefusedError) as refused:
+        plan_cleanup(_check(root), skip_flagged=False)
+
+    message = str(refused.value)
+    assert "--accept" not in message
+    assert "rule 9" in message
+    assert "--skip-flagged" in message
 
 
 def test_plan_skip_flagged_keeps_only_unflagged(root: Path) -> None:
@@ -61,6 +114,53 @@ def test_plan_leaves_warned_groups_out_unless_included(root: Path) -> None:
 
     assert sorted(p.target.name for p in default) == ["clear.md", "reviewed.md"]
     assert sorted(p.target.name for p in included) == ["clear.md", "reviewed.md", "warned.md"]
+
+
+def test_plan_leaves_groups_inside_numbered_folders_out_unless_included(root: Path) -> None:
+    """A group in a numbered folder, or below one, is warned, so it is cleaned only on request."""
+    _ladder(root, "clear.md", _growing(2))
+    _ladder(root / "Projects (1)", "f.md", _growing(2))
+    _ladder(root / "Projects (1)" / "sub", "f.md", _growing(2))
+    report = _check(root)
+
+    default, _ = plan_cleanup(report, skip_flagged=False)
+    included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
+
+    assert [p.report.group.relative_to(root) for p in default] == ["clear.md"]
+    assert sorted(p.report.group.relative_to(root) for p in included) == [
+        "Projects (1)/f.md",
+        "Projects (1)/sub/f.md",
+        "clear.md",
+    ]
+
+
+def test_plan_leaves_accepted_groups_inside_numbered_folders_out_unless_included(
+    root: Path,
+) -> None:
+    """Accepting covers red results, not the warning about where the group is."""
+    _ladder(root / "Projects (1)", "f.md", ["longer text", "short"])
+    _ladder(root, "reviewed.md", ["longer text", "short"])
+    accepted = {**_accept(root, "Projects (1)/f.md"), **_accept(root, "reviewed.md")}
+    report = _check(root, accepted=accepted)
+
+    default, _ = plan_cleanup(report, skip_flagged=False)
+    included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
+
+    assert [p.report.group.relative_to(root) for p in default] == ["reviewed.md"]
+    assert sorted(p.report.group.relative_to(root) for p in included) == [
+        "Projects (1)/f.md",
+        "reviewed.md",
+    ]
+
+
+def test_plan_cleans_the_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> None:
+    """When the numbered folder is the scanned folder, its groups are not warned for that."""
+    scanned = tmp_path / "Projects (1)"
+    _ladder(scanned, "f.md", _growing(2))
+
+    planned, _ = plan_cleanup(_check(scanned), skip_flagged=False)
+
+    assert [p.target.name for p in planned] == ["f.md"]
 
 
 def test_plan_orders_deletions_high_to_low(root: Path) -> None:
@@ -135,6 +235,53 @@ def test_backup_dir_not_empty_is_refused(root: Path, tmp_path: Path) -> None:
         apply_cleanup(planned, root=root, backup_dir=backup)
 
 
+def test_empty_plan_leaves_a_backup_folder_with_an_empty_manifest(
+    root: Path, tmp_path: Path
+) -> None:
+    """The manifest is written before the first group, so a backup folder never lacks one."""
+    backup = tmp_path / "backup"
+
+    outcomes = apply_cleanup([], root=root, backup_dir=backup)
+
+    assert outcomes == []
+    assert [p.name for p in backup.iterdir()] == ["manifest.json"]
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["groups"] == []
+    assert manifest["root"] == str(root)
+    assert manifest["backup_dir"] == str(backup)
+
+
+def test_manifest_exists_while_the_first_group_is_being_handled(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that dies in its first group still leaves a manifest next to the backups."""
+    _ladder(root, "a.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    seen: list[bool] = []
+    _after_deleting(
+        monkeypatch, root / "a.md", lambda: seen.append((backup / "manifest.json").is_file())
+    )
+
+    apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert seen == [True]
+
+
+def test_backup_dir_that_is_a_file_is_refused(root: Path, tmp_path: Path) -> None:
+    """A backup path that names an existing file is refused with a message, not a traceback."""
+    paths = _ladder(root, "a.md", _growing(2))
+    not_a_folder = tmp_path / "some-file.txt"
+    not_a_folder.write_text("x", encoding="utf-8")
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+
+    with pytest.raises(CleanupRefusedError, match=r"some-file\.txt"):
+        apply_cleanup(planned, root=root, backup_dir=not_a_folder)
+
+    assert all(p.exists() for p in paths)
+    assert not_a_folder.read_text(encoding="utf-8") == "x"
+
+
 def test_apply_skips_group_changed_since_check(root: Path, tmp_path: Path) -> None:
     """A group edited after the check is skipped untouched; other groups still run."""
     changed = _ladder(root, "a.md", _growing(2))
@@ -149,8 +296,162 @@ def test_apply_skips_group_changed_since_check(root: Path, tmp_path: Path) -> No
     assert not (root / "b (1).md").exists()
 
 
+def test_backup_that_cannot_be_copied_skips_its_group_and_the_run_continues(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An error while copying a backup, with nothing deleted yet, skips the group, not the run."""
+    paths = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_copy = shutil.copy2
+
+    def copy_unless_it_is_copy_1(src: Path, dst: Path) -> object:
+        """Copy for real, except that the backup of copy 1 fails.
+
+        Args:
+            src: File to copy.
+            dst: Where the copy goes.
+
+        Returns:
+            object: What `shutil.copy2` returns.
+
+        Raises:
+            PermissionError: For `a (1).md`.
+        """
+        if src.name == "a (1).md":
+            raise PermissionError(13, "Permission denied", str(src))
+        return real_copy(src, dst)
+
+    monkeypatch.setattr(shutil, "copy2", copy_unless_it_is_copy_1)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert "Permission denied" in outcomes[0].detail
+    assert all(p.exists() for p in paths)
+    # The kept copy was backed up before the failure, and the manifest says so.
+    assert [a["action"] for a in outcomes[0].actions] == ["backup"]
+    manifest = json.loads((tmp_path / "backup" / "manifest.json").read_text(encoding="utf-8"))
+    assert [g["status"] for g in manifest["groups"]] == ["skipped", "done"]
+    assert [a["action"] for a in manifest["groups"][0]["actions"]] == ["backup"]
+
+
+def test_backup_that_differs_skips_its_group_before_any_deletion(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backup whose hash differs skips the group, and the run goes on with the next one."""
+    paths = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_copy = shutil.copy2
+
+    def copy_garbling_copy_1(src: Path, dst: Path) -> object:
+        """Copy for real, then damage the backup of copy 1.
+
+        Args:
+            src: File to copy.
+            dst: Where the copy goes.
+
+        Returns:
+            object: What `shutil.copy2` returns.
+        """
+        result = real_copy(src, dst)
+        if src.name == "a (1).md":
+            Path(dst).write_bytes(b"garbled")
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", copy_garbling_copy_1)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert outcomes[0].detail == "backup of a (1).md differs; nothing deleted"
+    assert all(p.exists() for p in paths)
+    assert [a["action"] for a in outcomes[0].actions] == ["backup"]
+
+
+def test_copy_changed_before_the_first_deletion_skips_its_group(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The re-check right before the first deletion skips the group when nothing is deleted yet."""
+    paths = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_copy = shutil.copy2
+
+    def copy_then_edit_the_first_file_to_delete(src: Path, dst: Path) -> object:
+        """Copy for real; once the last backup is made, edit copy 1, which is deleted first.
+
+        Args:
+            src: File to copy.
+            dst: Where the copy goes.
+
+        Returns:
+            object: What `shutil.copy2` returns.
+        """
+        result = real_copy(src, dst)
+        if src == paths[0]:
+            paths[1].write_text("edited while the backups were made", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", copy_then_edit_the_first_file_to_delete)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert outcomes[0].detail == "a (1).md changed before its deletion; nothing deleted"
+    assert all(p.exists() for p in paths)
+    assert [a["action"] for a in outcomes[0].actions] == ["backup"] * 3
+
+
+@pytest.mark.parametrize(
+    ("failing", "statuses", "remaining"),
+    [
+        ("a (1).md", ["skipped", "done"], ["a (1).md", "a (2).md", "a.md"]),
+        ("a.md", ["stopped"], ["a (2).md", "a.md"]),
+    ],
+    ids=["first deletion fails, so nothing is deleted", "second deletion fails, so one is"],
+)
+def test_a_failing_deletion_stops_the_run_only_once_something_is_deleted(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+    statuses: list[str],
+    remaining: list[str],
+) -> None:
+    """Before its first deletion a group is only skipped; after it, the run stops."""
+    _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_remove = os.remove
+
+    def remove_unless_locked(path: str | os.PathLike[str]) -> None:
+        """Delete for real, except one file that cannot be deleted.
+
+        Args:
+            path: File to delete.
+
+        Raises:
+            PermissionError: For the file named by `failing`.
+        """
+        if Path(path).name == failing:
+            raise PermissionError(13, "Permission denied", str(path))
+        real_remove(path)
+
+    monkeypatch.setattr(os, "remove", remove_unless_locked)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == statuses
+    assert "Permission denied" in outcomes[0].detail
+    assert sorted(p.name for p in root.glob("a*.md")) == remaining
+    assert [a["action"] for a in outcomes[0].actions].count("backup") == 3
+
+
+@windows_only
 def test_read_only_copy_skips_group_untouched(root: Path, tmp_path: Path) -> None:
-    """A copy that cannot be deleted skips its group before anything changes."""
+    """On Windows, a read-only copy to delete skips its group before anything changes."""
     locked = _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
@@ -163,6 +464,84 @@ def test_read_only_copy_skips_group_untouched(root: Path, tmp_path: Path) -> Non
     assert [o.status for o in outcomes] == ["skipped", "done"]
     assert "read-only" in outcomes[0].detail
     assert all(p.exists() for p in locked)
+
+
+@windows_only
+def test_read_only_kept_copy_skips_group_untouched(root: Path, tmp_path: Path) -> None:
+    """On Windows, the kept copy is checked too: a read-only one skips its group."""
+    locked = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    os.chmod(locked[-1], stat.S_IREAD)
+    try:
+        outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+    finally:
+        os.chmod(locked[-1], stat.S_IREAD | stat.S_IWRITE)
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert "read-only" in outcomes[0].detail
+    assert all(p.exists() for p in locked)
+    assert not (backup / "a.md").exists()
+
+
+@windows_only
+@pytest.mark.parametrize("held", [0, -1], ids=["copy to delete", "kept copy"])
+def test_file_held_open_by_another_program_skips_group_untouched(
+    root: Path, tmp_path: Path, held: int
+) -> None:
+    """On Windows, a file held open without delete sharing skips its group before any backup."""
+    locked = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    with locked[held].open("rb"):  # Python's `open` does not share delete access
+        outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert "in use by another program" in outcomes[0].detail
+    assert all(p.exists() for p in locked)
+    assert not (backup / "a.md").exists()
+    # Once the file is released, the same group is cleaned.
+    (again,) = apply_cleanup(planned[:1], root=root, backup_dir=tmp_path / "backup2")
+    assert again.status == "done"
+    assert [p.name for p in root.glob("a*.md")] == ["a.md"]
+
+
+@posix_permissions
+def test_read_only_files_in_a_writable_folder_are_cleaned(root: Path, tmp_path: Path) -> None:
+    """Deleting and renaming need write permission on the folder, not on the files."""
+    paths = _ladder(root, "a.md", _growing(3))
+    kept_sha = _sha(paths[-1])
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    for path in paths:
+        os.chmod(path, stat.S_IREAD)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == ["a.md"]
+    assert _sha(root / "a.md") == kept_sha
+
+
+@posix_permissions
+def test_read_only_folder_skips_its_group_before_any_backup(root: Path, tmp_path: Path) -> None:
+    """A folder without write permission skips its group, writable files or not."""
+    locked = _ladder(root / "locked", "a.md", _growing(2))
+    _ladder(root / "open", "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    os.chmod(root / "locked", stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+    finally:
+        os.chmod(root / "locked", stat.S_IRWXU)
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert "not writable" in outcomes[0].detail
+    assert all(p.exists() for p in locked)
+    assert not (backup / "locked").exists()
 
 
 def test_apply_accepts_kept_copy_renamed_by_sync_client(
@@ -252,6 +631,138 @@ def test_apply_finds_renumbered_kept_copy_by_hash(
     assert outcome.status == "done"
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
     assert _sha(plain) == kept_sha
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_search_skips_a_candidate_that_fails_while_it_is_read(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    """An `OSError` on one candidate means "not here"; the next candidate still holds the copy."""
+    plain, _first, kept = _ladder(root, "a.md", _growing(3))
+    kept_sha = _sha(kept)
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_open: Callable[..., IO[Any]] = Path.open
+
+    def open_after_the_client_moved_the_file(self: Path, *args: Any, **kwargs: Any) -> IO[Any]:
+        """Let the sync client move the kept copy under the search that has just found it.
+
+        The kept copy is renamed to the plain name after the search saw it, and reading its old
+        path then fails.
+
+        Args:
+            self: The path being opened.
+            *args: Passed on to `Path.open`.
+            **kwargs: Passed on to `Path.open`.
+
+        Returns:
+            IO[Any]: The opened file.
+
+        Raises:
+            OSError: When the kept copy's old path is opened.
+        """
+        if self == kept:
+            os.rename(kept, plain)
+            raise error(f"{self} is gone")
+        return real_open(self, *args, **kwargs)
+
+    # The plain file is the last copy to go; from then on the search runs.
+    after_plain_deleted = _after_deleting(
+        monkeypatch,
+        plain,
+        lambda: monkeypatch.setattr(Path, "open", open_after_the_client_moved_the_file),
+    )
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert after_plain_deleted
+    assert outcome.status == "done"
+    assert sorted(p.name for p in root.iterdir()) == ["a.md"]
+    assert _sha(plain) == kept_sha
+    assert outcome.actions[-1]["action"] == "renamed by sync client"
+
+
+def test_group_stops_when_no_candidate_holds_the_kept_copy(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The group stops with "no longer found" only when no candidate holds the kept copy."""
+    plain, _first, kept = _ladder(root, "a.md", _growing(3))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    after_plain_deleted = _after_deleting(monkeypatch, plain, lambda: os.remove(kept))
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert after_plain_deleted
+    assert outcome.status == "stopped"
+    assert outcome.detail == "the kept copy is no longer found"
+
+
+@pytest.mark.parametrize("new_name", ["x (1).md", "X (1).md"])
+def test_kept_copy_renumbered_into_a_missing_slot_is_found(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_name: str
+) -> None:
+    """A ladder with a gap: the sync client moves (2) into the free slot (1) and is still found."""
+    _plain, _first, kept = _ladder(root, "x.md", _growing(3))
+    (root / "x (1).md").unlink()
+    kept_sha = _sha(kept)
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    after_plain_deleted = _after_deleting(
+        monkeypatch, root / "x.md", lambda: os.rename(kept, root / new_name)
+    )
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert after_plain_deleted
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == ["x.md"]
+    assert _sha(root / "x.md") == kept_sha
+    assert outcome.actions[-1]["action"] == "rename"
+    assert outcome.actions[-1]["from"] == str(root / new_name)
+
+
+def test_search_never_renames_another_file(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Other copy numbers with other content, and other groups' files, are never renamed."""
+    _ladder(root, "x.md", _growing(3, "x"))
+    (root / "x (1).md").unlink()
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    kept_content = (root / "x (2).md").read_text(encoding="utf-8")
+
+    def lose_the_kept_copy_and_add_strangers() -> None:
+        """Remove the kept copy; leave a copy with other content and another group's file."""
+        os.remove(root / "x (2).md")
+        (root / "x (7).md").write_text("some other file", encoding="utf-8")
+        (root / "y (1).md").write_text(kept_content, encoding="utf-8")
+
+    _after_deleting(monkeypatch, root / "x.md", lose_the_kept_copy_and_add_strangers)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "stopped"
+    assert outcome.detail == "the kept copy is no longer found"
+    assert sorted(p.name for p in root.iterdir()) == ["x (7).md", "y (1).md"]
+    assert (root / "x (7).md").read_text(encoding="utf-8") == "some other file"
+
+
+def test_search_checks_the_kept_copys_own_name_before_other_numbers(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the same content under two names, the kept copy's own name is the one renamed."""
+    _plain, _first, kept = _ladder(root, "x.md", _growing(3))
+    (root / "x (1).md").unlink()
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    kept_content = kept.read_text(encoding="utf-8")
+
+    def add_another_file_with_the_same_content() -> None:
+        """Let a sync client leave a copy of the kept content in the free slot."""
+        (root / "x (1).md").write_text(kept_content, encoding="utf-8", newline="")
+
+    _after_deleting(monkeypatch, root / "x.md", add_another_file_with_the_same_content)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert sorted(p.name for p in root.iterdir()) == ["x (1).md", "x.md"]
 
 
 def test_apply_stops_when_a_path_now_holds_another_file(
@@ -363,6 +874,94 @@ def test_missing_plain_file_group_renames_kept_copy(root: Path, tmp_path: Path) 
     assert outcome.status == "done"
     assert sorted(p.name for p in root.iterdir()) == ["x.md"]
     assert (root / "x.md").read_text(encoding="utf-8") == "x22"
+
+
+@pytest.mark.parametrize(
+    ("plain", "first", "kept"),
+    [
+        ("a.md", "a (1).md", "A (2).md"),
+        ("Notes.md", "notes (1).md", "notes (2).md"),
+    ],
+)
+def test_accepted_group_with_differing_spellings_is_cleaned(
+    root: Path, tmp_path: Path, plain: str, first: str, kept: str
+) -> None:
+    """The kept copy ends up under the plain file's spelling, and every copy is backed up."""
+    contents = _growing(3)
+    for name, content, seconds in zip((plain, first, kept), contents, (0, 10, 20), strict=True):
+        path = root / name
+        path.write_text(content, encoding="utf-8", newline="")
+        os.utime(path, ns=(T0 + seconds * 10**9, T0 + seconds * 10**9))
+    report = _check(root, accepted=_accept(root, plain))
+    planned, _ = plan_cleanup(report, skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == [plain]
+    assert (root / plain).read_text(encoding="utf-8") == contents[2]
+    assert sorted(p.name for p in backup.glob("*.md")) == sorted([plain, first, kept])
+
+
+def test_compound_extension_group_keeps_the_highest_copy_under_the_plain_name(
+    root: Path, tmp_path: Path
+) -> None:
+    """Copies in either spelling of a compound extension are cleaned into `archive.tar.gz`."""
+    names = ["archive.tar.gz", "archive (1).tar.gz", "archive.tar (2).gz"]
+    for number, name in enumerate(names):
+        path = root / name
+        path.write_bytes(b"line\n" * (number + 1))
+        os.utime(path, ns=(T0 + number * 10**10, T0 + number * 10**10))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == ["archive.tar.gz"]
+    assert (root / "archive.tar.gz").read_bytes() == b"line\n" * 3
+
+
+def test_files_sharing_a_copy_number_are_never_cleaned(root: Path) -> None:
+    """A group with two files for one copy number is flagged, so no plan includes it."""
+    for name in ["archive.tar.gz", "archive (1).tar.gz", "archive.tar (1).gz"]:
+        (root / name).write_bytes(b"same")
+
+    planned, flagged = plan_cleanup(_check(root), skip_flagged=True)
+
+    assert planned == []
+    assert [g.group.plain_name for g in flagged] == ["archive.tar.gz"]
+
+
+def _after_deleting(
+    monkeypatch: pytest.MonkeyPatch, path: Path, action: Callable[[], object]
+) -> list[bool]:
+    """Run `action` right after the cleanup deletes `path`, as a sync client reacting to it.
+
+    Args:
+        monkeypatch: Fixture that replaces `os.remove` for the test.
+        path: The deletion to react to.
+        action: What the "sync client" does once the file is gone.
+
+    Returns:
+        list[bool]: Gets one ``True`` when the reaction ran, so a test can check it did.
+    """
+    real_remove = os.remove
+    ran: list[bool] = []
+
+    def remove_then_react(target: str | os.PathLike[str]) -> None:
+        """Delete for real, then react to the deletion of `path`.
+
+        Args:
+            target: File to delete.
+        """
+        real_remove(target)
+        if Path(target) == path:
+            action()
+            ran.append(True)
+
+    monkeypatch.setattr(os, "remove", remove_then_react)
+    return ran
 
 
 def _growing(count: int, prefix: str = "line") -> list[str]:

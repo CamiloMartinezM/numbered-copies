@@ -1,21 +1,23 @@
 Folder: <folder>
 14 files scanned, 5 groups, 13 files in groups (285.0 B)
+Numbered folders (1), never renamed or merged; groups inside them are cleaned only with --include-warned:
+  archive (1)
 5 groups
-┏━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┓
-┃ Group        ┃ Copies (size, modified)             ┃ Newest ┃
-┡━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━┩
-│ budget.md    │ plain 10 B, YYYY-MM-DD HH:MM        │  (2)   │
-│              │ (1) 20 B, YYYY-MM-DD HH:MM          │        │
-│              │ (2) 32 B, YYYY-MM-DD HH:MM  <- kept │        │
-│ docs/plan.md │ plain 7 B, YYYY-MM-DD HH:MM         │  (1)   │
-│              │ (1) 32 B, YYYY-MM-DD HH:MM  <- kept │        │
-│ photo.png    │ plain 16 B, YYYY-MM-DD HH:MM        │  (3)   │
-│              │ (1) 24 B, YYYY-MM-DD HH:MM          │        │
-│              │ (2) 32 B, YYYY-MM-DD HH:MM          │        │
-│              │ (3) 40 B, YYYY-MM-DD HH:MM  <- kept │        │
-│ report.txt   │ plain 11 B, YYYY-MM-DD HH:MM        │  (1)   │
-│              │ (1) 18 B, YYYY-MM-DD HH:MM  <- kept │        │
-│ summary.txt  │ plain 36 B, YYYY-MM-DD HH:MM        │  (1)   │
-│              │ (1) 7 B, YYYY-MM-DD HH:MM  <- kept  │        │
-└──────────────┴─────────────────────────────────────┴────────┘
+┏━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┓
+┃ Group        ┃ Copies (size, modified)                ┃ Newest ┃
+┡━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━┩
+│ budget.md    │ plain 10 B, YYYY-MM-DD HH:MM:SS        │  (2)   │
+│              │ (1) 20 B, YYYY-MM-DD HH:MM:SS          │        │
+│              │ (2) 32 B, YYYY-MM-DD HH:MM:SS  <- kept │        │
+│ docs/plan.md │ plain 7 B, YYYY-MM-DD HH:MM:SS         │  (1)   │
+│              │ (1) 32 B, YYYY-MM-DD HH:MM:SS  <- kept │        │
+│ photo.png    │ plain 16 B, YYYY-MM-DD HH:MM:SS        │  (3)   │
+│              │ (1) 24 B, YYYY-MM-DD HH:MM:SS          │        │
+│              │ (2) 32 B, YYYY-MM-DD HH:MM:SS          │        │
+│              │ (3) 40 B, YYYY-MM-DD HH:MM:SS  <- kept │        │
+│ report.txt   │ plain 11 B, YYYY-MM-DD HH:MM:SS        │  (1)   │
+│              │ (1) 18 B, YYYY-MM-DD HH:MM:SS  <- kept │        │
+│ summary.txt  │ plain 36 B, YYYY-MM-DD HH:MM:SS        │  (1)   │
+│              │ (1) 7 B, YYYY-MM-DD HH:MM:SS  <- kept  │        │
+└──────────────┴────────────────────────────────────────┴────────┘
 exit code: 0

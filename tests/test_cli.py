@@ -1,17 +1,25 @@
 """Tests for the command line, run through the real cyclopts app."""
 
+import io
 import json
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 from cyclopts import CycloptsError
+from rich.console import Console, ConsoleDimensions
 from rich.prompt import Confirm
 
+from numbered_copies import cli, copies
 from numbered_copies.cli import app
+from numbered_copies.copies import ScanResult, scan_folder
+from numbered_copies.rules import check_folder, fingerprint, format_time
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
+# Local time to the minute; the seconds are exact in every time zone (offsets are whole minutes).
+MINUTE_STAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
 
 
 @pytest.fixture
@@ -20,6 +28,16 @@ def root(tmp_path: Path) -> Path:
     folder = tmp_path / "synced"
     folder.mkdir()
     return folder
+
+
+@pytest.fixture
+def wide_console(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the console so wide that no printed line or table cell wraps.
+
+    Args:
+        monkeypatch: Pytest's monkeypatch fixture.
+    """
+    monkeypatch.setattr(Console, "size", property(lambda _self: ConsoleDimensions(400, 25)))
 
 
 def test_scan_lists_groups_without_reading_content(
@@ -44,6 +62,135 @@ def test_scan_lists_groups_without_reading_content(
 
     assert _run("scan", root) == 0
     assert "a.md" in capsys.readouterr().out
+
+
+def test_scan_shows_the_full_time_of_each_copy(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """`scan` shows seconds: the times of `_ladder` end in :20 and :30 in every time zone."""
+    _ladder(root, "a.md", ["a", "ab"])
+
+    assert _run("scan", root) == 0
+
+    out = capsys.readouterr().out
+    assert re.search(rf"plain 1 B, {MINUTE_STAMP}:20 ", out)
+    assert re.search(rf"\(1\) 2 B, {MINUTE_STAMP}:30 ", out)
+
+
+def test_check_group_tables_show_the_full_time_of_each_copy(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """The warned group table of `check` shows seconds too."""
+    _ladder(root, "w.md", ["a\nb\n", "a\nc\nd\n"])
+
+    assert _run("check", root) == 1
+
+    out = capsys.readouterr().out
+    assert re.search(rf"plain 4 B, {MINUTE_STAMP}:20, ", out)
+    assert re.search(rf"\(1\) 6 B, {MINUTE_STAMP}:30, ", out)
+
+
+def test_scan_shows_times_before_1970_and_out_of_range_times_in_full(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """A time before 1970 keeps its UTC marker and an unrepresentable one its whole fallback."""
+    before = _ladder(root, "old.md", ["a", "ab"])[0]
+    beyond = _ladder(root, "far.md", ["a", "ab"])[1]
+    _set_mtime(before, -10 * 86_400 * 10**9)
+    _set_mtime(beyond, 3 * 10**20)  # past the year 9999
+
+    assert _run("scan", root) == 0
+
+    out = capsys.readouterr().out
+    assert f"plain 1 B, {format_time(before.stat().st_mtime_ns)} " in out
+    assert f"(1) 2 B, {beyond.stat().st_mtime_ns} ns since 1970" in out
+
+
+def test_scan_newest_column_lists_every_copy_with_the_newest_time(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """A tie for the newest time shows every tied copy, in ascending order."""
+    newest = T0 + 100 * 10**9
+    tied = _ladder(root, "tied.md", ["a", "b", "c"])
+    _set_mtime(tied[1], newest)
+    _set_mtime(tied[2], newest)
+    with_plain = _ladder(root, "with_plain.md", ["a", "b", "c"])
+    _set_mtime(with_plain[0], newest)
+    _set_mtime(with_plain[2], newest)
+    _ladder(root, "single.md", ["a", "b", "c"])
+
+    assert _run("scan", root) == 0
+
+    labels = _table_column(capsys.readouterr().out, 2)
+    assert labels["single.md"] == "(2)"
+    assert labels["tied.md"] == "(1), (2)"
+    assert labels["with_plain.md"] == "plain, (2)"
+
+
+@pytest.mark.parametrize(("command", "code"), [("scan", 0), ("check", 1)])
+def test_numbered_folders_are_named(
+    command: str,
+    code: int,
+    root: Path,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+) -> None:
+    """`scan` and `check` list numbered folders, relative to the scanned folder; `scan` exits 0."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    (root / "Projects (1)").mkdir()
+    (root / "sub" / "Notes (2)").mkdir(parents=True)
+
+    assert _run(command, root) == code
+
+    lines = _section(capsys.readouterr().out, "Numbered folders (2)")
+    assert lines == ["Projects (1)", "sub/Notes (2)"]
+
+
+@pytest.mark.parametrize("command", ["scan", "check"])
+def test_unlistable_folders_are_named_and_make_scan_exit_1(
+    command: str,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+) -> None:
+    """A folder that cannot be listed is named; `scan` exits 1 and `check` keeps its yellow 1."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    _ladder(root / "locked", "b.md", ["a\n", "a\nb\n"])
+    _make_unlistable(monkeypatch, root / "locked")
+
+    assert _run(command, root) == 1
+
+    assert _section(capsys.readouterr().out, "Folders that could not be listed (1)") == ["locked"]
+
+
+@pytest.mark.parametrize("command", ["scan", "check"])
+def test_folders_that_are_fine_print_no_folder_sections(
+    command: str, root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Without numbered or unlistable folders, neither section is printed and the code is 0."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+
+    assert _run(command, root) == 0
+
+    out = capsys.readouterr().out
+    assert "Numbered folders" not in out
+    assert "could not be listed" not in out
+
+
+def test_a_long_list_of_numbered_folders_ends_with_a_count(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Only the first folders are listed; the line after them says how many more there are."""
+    for number in range(1, 26):
+        (root / f"Dir ({number})").mkdir()
+
+    assert _run("scan", root) == 0
+
+    lines = _section(capsys.readouterr().out, "Numbered folders (25)")
+    assert len(lines) == 21
+    assert lines[0] == "Dir (1)"
+    assert lines[-1] == "... and 5 more"
 
 
 def test_check_exit_codes_green_yellow_red(
@@ -81,6 +228,164 @@ def test_check_json_report_fields(root: Path, tmp_path: Path) -> None:
     assert {r["rule"] for r in group["results"]} == set(range(2, 10))
 
 
+@pytest.mark.parametrize("option", ["--json", "--write-flagged"])
+@pytest.mark.parametrize("problem", ["missing parent folder", "existing folder"])
+def test_check_rejects_an_unusable_output_path_before_scanning(
+    option: str,
+    problem: str,
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+) -> None:
+    """A path that cannot be written ends `check` with exit 2 and a message, before any scan."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    if problem == "missing parent folder":
+        path = tmp_path / "missing-folder" / "report.txt"
+    else:
+        path = tmp_path / "reports"
+        path.mkdir()
+
+    def refuse_scan(*args: object, **kwargs: object) -> None:
+        """Fail the test if the check starts scanning.
+
+        Args:
+            *args: Ignored.
+            **kwargs: Ignored.
+
+        Raises:
+            AssertionError: Always.
+        """
+        raise AssertionError("the check scanned the folder")
+
+    monkeypatch.setattr(cli, "scan_folder", refuse_scan)
+
+    assert _run("check", root, option, path) == 2
+
+    out = capsys.readouterr().out
+    assert option in out
+    assert str(path) in out
+    assert "Verdict" not in out
+
+
+def test_check_names_every_unusable_output_path(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """With both output paths unusable, `check` names both options."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    missing = tmp_path / "missing-folder" / "report.json"
+
+    code = _run("check", root, "--json", missing, "--write-flagged", tmp_path)
+
+    assert code == 2
+    out = capsys.readouterr().out
+    assert f"--json: {missing} " in out
+    assert f"--write-flagged: {tmp_path} " in out
+
+
+def test_check_overwrites_existing_output_files(root: Path, tmp_path: Path) -> None:
+    """An output path that is an existing file is overwritten, as before."""
+    _ladder(root, "a.md", ["longer text", "short"])
+    report_path = tmp_path / "report.json"
+    flagged_path = tmp_path / "flagged.txt"
+    report_path.write_text("old", encoding="utf-8")
+    flagged_path.write_text("old", encoding="utf-8")
+
+    code = _run("check", root, "--json", report_path, "--write-flagged", flagged_path)
+
+    assert code == 2
+    assert json.loads(report_path.read_text(encoding="utf-8"))["verdict"] == "red"
+    assert "a.md" in flagged_path.read_text(encoding="utf-8")
+
+
+def test_check_json_report_names_the_kind_of_each_copy(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--json` gives each copy's kind: text, empty, too large or binary."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
+    _ladder(root, "a.md", ["hello\n", "", "x" * 30])
+    (root / "a (3).md").write_bytes(b"\xff\xfe binary")
+    report_path = tmp_path / "report.json"
+
+    _run("check", root, "--json", report_path)
+
+    (group,) = json.loads(report_path.read_text(encoding="utf-8"))["groups"]
+    assert [c["kind"] for c in group["copies"]] == ["text", "empty", "too large", "binary"]
+
+
+def test_scan_and_check_list_lone_numbered_files_after_the_summary(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both commands print the section after the summary, and the exit codes do not change."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    (root / "sub").mkdir()
+    (root / "sub" / "notes (1).md").write_text("x", encoding="utf-8")
+    (root / "Holiday (2001).md").write_text("x", encoding="utf-8")
+
+    scan_code = _run("scan", root)
+    scan_out = capsys.readouterr().out
+    check_code = _run("check", root)
+    check_out = capsys.readouterr().out
+
+    assert (scan_code, check_code) == (0, 0)
+    assert "Lone numbered files (1)" in scan_out
+    assert "sub/notes (1).md" in scan_out
+    assert "Holiday" not in scan_out
+    assert scan_out.index("files scanned") < scan_out.index("Lone numbered files")
+    assert scan_out.index("Lone numbered files") < scan_out.index("Copies (size, modified)")
+    assert "Lone numbered files (1)" in check_out
+    assert "sub/notes (1).md" in check_out
+    assert check_out.index("files scanned") < check_out.index("Lone numbered files")
+    assert check_out.index("Lone numbered files") < check_out.index("Rules")
+
+
+def test_scan_and_check_print_no_lone_section_without_lone_files(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A folder without lone numbered files gets no heading for them."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+
+    _run("scan", root)
+    _run("check", root)
+
+    assert "Lone numbered files" not in capsys.readouterr().out
+
+
+def test_check_json_lists_lone_files_with_the_paths_of_the_other_path_lists(
+    root: Path, tmp_path: Path
+) -> None:
+    """`lone_files` holds paths as walked, like `numbered_dirs`, and is empty without any."""
+    (root / "sub").mkdir()
+    (root / "sub" / "notes (1).md").write_text("x", encoding="utf-8")
+    (root / "Projects (1)").mkdir()
+    with_lone = tmp_path / "with.json"
+    without_lone = tmp_path / "without.json"
+    other = tmp_path / "other"
+    _ladder(other, "a.md", ["a\n", "a\nb\n"])
+
+    _run("check", root, "--json", with_lone)
+    _run("check", other, "--json", without_lone)
+
+    report = json.loads(with_lone.read_text(encoding="utf-8"))
+    assert report["lone_files"] == [str(root / "sub" / "notes (1).md")]
+    assert report["numbered_dirs"] == [str(root / "Projects (1)")]
+    assert json.loads(without_lone.read_text(encoding="utf-8"))["lone_files"] == []
+
+
+def test_clean_leaves_lone_numbered_files_alone(root: Path, tmp_path: Path) -> None:
+    """`clean --apply` cleans groups and never renames or deletes a lone numbered file."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    lone = root / "notes (1).md"
+    lone.write_text("x", encoding="utf-8")
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", tmp_path / "bk")
+
+    assert code == 0
+    assert sorted(p.name for p in root.iterdir()) == ["a.md", "notes (1).md"]
+    assert lone.read_text(encoding="utf-8") == "x"
+
+
 def test_check_write_flagged_then_clean_accept(root: Path, tmp_path: Path) -> None:
     """Flagged groups written by `check` are accepted by `clean` once uncommented."""
     _ladder(root, "a.md", ["longer text", "short"])
@@ -96,6 +401,56 @@ def test_check_write_flagged_then_clean_accept(root: Path, tmp_path: Path) -> No
     assert code == 0
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
     assert (root / "a.md").read_text(encoding="utf-8") == "short"
+
+
+def test_accept_file_round_trip_for_names_with_a_leading_space(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A path that starts with a space is written and read back as it is, so it is accepted."""
+    _ladder(root, " lead.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    capsys.readouterr()
+
+    code = _run("check", root, "--accept", flagged)
+
+    assert code == 1  # accepted: the red rule 3 counts as yellow
+    assert "match no group" not in capsys.readouterr().out
+
+
+def test_check_write_flagged_says_which_groups_cannot_be_accepted(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The count of written groups separates the ones that fail rule 9."""
+    _ladder(root, "e.md", ["", ""])
+    _ladder(root, "bad.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+
+    assert _run("check", root, "--write-flagged", flagged) == 2
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "2 flagged group(s) written" in out
+    assert "1 of them cannot be accepted (rule 9)" in out
+
+
+def test_check_names_accepted_paths_of_groups_that_fail_rule_9(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry added by hand for such a group is reported, and the group stays flagged."""
+    _ladder(root, "e.md", ["", ""])
+    flagged = tmp_path / "flagged.txt"
+    group = check_folder(scan_folder(root)).groups[0]
+    flagged.write_text(f"{fingerprint(group.contents)}  e.md\n", encoding="utf-8")
+
+    code = _run("check", root, "--accept", flagged)
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "fail rule 9 and cannot be accepted: e.md" in out
+    assert "changed since" not in out
+    assert _run("clean", root, "--accept", flagged, "--apply", "--yes") == 2
+    assert (root / "e (1).md").exists()
 
 
 def test_check_reports_stale_acceptance(
@@ -141,6 +496,214 @@ def test_clean_leaves_warned_groups_unless_included(root: Path, tmp_path: Path) 
     assert sorted(p.name for p in root.iterdir()) == ["c.md", "w.md"]
 
 
+def test_yellow_verdict_about_the_folder_only_does_not_suggest_include_warned(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """With no warned group, the verdict names the folder rule and leaves out the option."""
+    (root / "Projects (1)").mkdir()
+
+    assert _run("check", root) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "YELLOW" in verdict
+    assert "warnings about the folder only (rule 10)" in verdict
+    assert "--include-warned" not in verdict
+
+
+def test_yellow_verdict_names_rule_1_when_only_that_folder_rule_is_yellow(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Rule 1 alone, with every group clear, is a folder warning too."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    _ladder(root, "b.md", ["a\n", "a\nb\n", "a\nb\nc\n"])
+
+    assert _run("check", root) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "warnings about the folder only (rule 1)" in verdict
+    assert "--include-warned" not in verdict
+
+
+def test_yellow_verdict_with_a_warned_group_suggests_include_warned(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """A warned group gets the suggestion, and the folder is not blamed."""
+    _ladder(root, "w.md", ["a\nb\n", "a\nc\nd\n"])
+
+    assert _run("check", root) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "clean acts on clear and accepted groups, plus --include-warned" in verdict
+    assert "folder" not in verdict
+
+
+def test_yellow_verdict_with_folder_and_group_warnings_names_both(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """With a warned group and a numbered folder, the line has the option and the folder rule."""
+    _ladder(root, "w.md", ["a\nb\n", "a\nc\nd\n"])
+    (root / "Projects (1)").mkdir()
+
+    assert _run("check", root) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "1 warned" in verdict
+    assert "about the folder (rule 10)" in verdict
+    assert "plus --include-warned" in verdict
+
+
+def test_clean_include_warned_keeps_the_as_asked_wording(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """With `--include-warned` the verdict says warned groups are cleaned as asked."""
+    _ladder(root, "w.md", ["a\nb\n", "a\nc\nd\n"])
+
+    assert _run("clean", root, "--include-warned") == 0
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "and, as asked, on warned ones" in verdict
+    assert "plus --include-warned" not in verdict
+
+
+def test_yellow_verdict_does_not_suggest_include_warned_for_accepted_groups(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """An accepted group is cleaned anyway, so the option would change nothing."""
+    _ladder(root, "a.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    capsys.readouterr()
+
+    assert _run("check", root, "--accept", flagged) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "YELLOW" in verdict
+    assert "--include-warned" not in verdict
+
+
+def test_yellow_verdict_suggests_include_warned_for_an_accepted_group_in_a_numbered_folder(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Acceptance does not cover the numbered folder, so the option still changes the plan."""
+    _ladder(root / "Projects (1)", "a.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    capsys.readouterr()
+
+    assert _run("check", root, "--accept", flagged) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "plus --include-warned" in verdict
+
+
+def test_clean_leaves_an_accepted_group_in_a_numbered_folder_unless_included(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An accepted group inside a numbered folder is cleaned only with `--include-warned`."""
+    _ladder(root / "Projects (1)", "a.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    capsys.readouterr()
+
+    first = _run(
+        "clean", root, "--accept", flagged, "--apply", "--yes", "--backup-dir", tmp_path / "bk1"
+    )
+    left_alone = sorted(p.name for p in (root / "Projects (1)").iterdir())
+    out = " ".join(capsys.readouterr().out.split())
+    second = _run(
+        "clean",
+        root,
+        "--accept",
+        flagged,
+        "--include-warned",
+        "--apply",
+        "--yes",
+        "--backup-dir",
+        tmp_path / "bk2",
+    )
+
+    assert first == 0
+    assert "Nothing to clean." in out
+    assert left_alone == ["a (1).md", "a.md"]
+    assert second == 0
+    assert [p.name for p in (root / "Projects (1)").iterdir()] == ["a.md"]
+
+
+def test_red_verdict_suggests_accept_for_a_group_that_can_be_accepted(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """A group flagged by rule 3 alone can be reviewed and accepted, so the line says how."""
+    _ladder(root, "a.md", ["longer text", "short"])
+
+    assert _run("check", root) == 2
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "accept reviewed groups with --accept" in verdict
+    assert "--skip-flagged" in verdict
+
+
+def test_red_verdict_does_not_suggest_accept_when_every_flagged_group_fails_rule_9(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """An empty kept copy fails rule 9, which no review can accept, so `--accept` is left out."""
+    _ladder(root, "e.md", ["", ""])
+
+    assert _run("check", root) == 2
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "--accept" not in verdict
+    assert "leave them out with --skip-flagged" in verdict
+
+
+def test_clean_leaves_groups_inside_numbered_folders_unless_included(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Such a group is listed as warned and left alone; `--include-warned` cleans it."""
+    _ladder(root / "Projects (1)", "f.md", ["a\n", "a\nb\n"])
+    _ladder(root / "Projects (1)" / "sub", "f.md", ["a\n", "a\nb\n"])
+
+    assert _run("clean", root) == 0
+    out = " ".join(capsys.readouterr().out.split())
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", tmp_path / "bk1")
+    left_alone = sorted(p.name for p in (root / "Projects (1)").iterdir())
+    included = _run(
+        "clean", root, "--apply", "--yes", "--include-warned", "--backup-dir", tmp_path / "bk2"
+    )
+
+    assert "Warned groups (2)" in out
+    assert "Projects (1)/f.md" in out
+    assert "Nothing to clean." in out
+    assert code == 0
+    assert left_alone == ["f (1).md", "f.md", "sub"]
+    assert included == 0
+    assert sorted(p.name for p in (root / "Projects (1)").iterdir()) == ["f.md", "sub"]
+    assert sorted(p.name for p in (root / "Projects (1)" / "sub").iterdir()) == ["f.md"]
+
+
+def test_check_json_report_has_a_rule_10_result_for_groups_in_numbered_folders(
+    root: Path, tmp_path: Path
+) -> None:
+    """`--json` gives those groups a yellow rule 10 result and counts it with the folder's."""
+    _ladder(root / "Projects (1)", "f.md", ["a\n", "a\nb\n"])
+    _ladder(root, "c.md", ["a\n", "a\nb\n"])
+    report_path = tmp_path / "report.json"
+
+    assert _run("check", root, "--json", report_path) == 1
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    groups = {g["group"]: g for g in report["groups"]}
+    warned = groups["Projects (1)/f.md"]
+    (rule_10,) = (r for r in warned["results"] if r["rule"] == 10)
+    assert rule_10["status"] == "yellow"
+    assert "Projects (1)" in rule_10["detail"]
+    assert warned["verdict"] == "yellow"
+    assert {r["rule"] for r in groups["c.md"]["results"]} == set(range(2, 10))
+    assert next(r for r in report["rules"] if r["rule"] == 10)["counts"] == {"yellow": 2}
+
+
 def test_diff_keeps_latex_backslashes(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """`--diff` prints lines literally, including LaTeX line breaks ending in two backslashes."""
     _ladder(root, "m.md", ["x\ny \\\\\n", "x\nz \\\\\n"])
@@ -184,6 +747,98 @@ def test_clean_apply_requires_confirmation_or_yes(
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
 
 
+def test_clean_counts_end_of_input_at_the_question_as_no(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """With standard input closed, `--apply` cancels instead of crashing, and changes nothing."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    code = _run("clean", root, "--apply", "--backup-dir", backup)
+
+    assert code == 1
+    assert "Cancelled; nothing was changed." in capsys.readouterr().out
+    assert all(p.exists() for p in paths)
+    assert not backup.exists()
+
+
+def test_clean_proceeds_when_the_answer_is_typed(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real question still works: "y" and a newline clean the folder."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
+
+    code = _run("clean", root, "--apply", "--backup-dir", tmp_path / "bk")
+
+    assert code == 0
+    assert sorted(p.name for p in root.iterdir()) == ["a.md"]
+
+
+def test_clean_refuses_a_backup_path_that_is_a_file(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A `--backup-dir` naming a file exits 2 with the reason, and nothing changes."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    not_a_folder = tmp_path / "some-file.txt"
+    not_a_folder.write_text("x", encoding="utf-8")
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", not_a_folder)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "Notcleaning:" in out
+    assert "some-file.txt" in out
+    assert all(p.exists() for p in paths)
+    assert not_a_folder.read_text(encoding="utf-8") == "x"
+
+
+@pytest.mark.parametrize("kind", ["inside", "not empty"])
+def test_clean_refuses_a_bad_backup_folder_before_asking(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """A backup folder inside the scanned folder, or with files in it, is refused unasked."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    if kind == "inside":
+        backup = root / "inside"
+    else:
+        backup = tmp_path / "old-backup"
+        backup.mkdir()
+        (backup / "old.txt").write_text("x", encoding="utf-8")
+    questions = _record_confirmations(monkeypatch, answer=True)
+
+    code = _run("clean", root, "--apply", "--backup-dir", backup)
+
+    assert code == 2
+    assert questions == []
+    assert all(p.exists() for p in paths)
+    assert sorted(p.name for p in root.iterdir()) == ["a (1).md", "a.md"]
+    assert not (backup / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty"])
+def test_clean_asks_and_cleans_with_a_usable_backup_folder(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """A missing or empty backup folder outside the scanned folder gets the question."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    if kind == "empty":
+        backup.mkdir()
+    questions = _record_confirmations(monkeypatch, answer=True)
+
+    code = _run("clean", root, "--apply", "--backup-dir", backup)
+
+    assert code == 0
+    assert len(questions) == 1
+    assert sorted(p.name for p in root.iterdir()) == ["a.md"]
+    assert (backup / "manifest.json").is_file()
+
+
 def test_clean_refuses_red_exit_2(root: Path, tmp_path: Path) -> None:
     """A flagged group stops `clean --apply` before anything changes."""
     paths = _ladder(root, "a.md", ["longer text", "short"])
@@ -207,10 +862,82 @@ def test_clean_skip_flagged_cleans_the_rest(root: Path, tmp_path: Path) -> None:
     assert (root / "good.md").read_text(encoding="utf-8") == "a\nb\n"
 
 
+def test_check_json_report_marks_a_copy_that_changed_during_the_check(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--json` flags the copy, records no state for it, and shows rule 9 red."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    _edit_after_scan(monkeypatch, paths[1], "a\nb\nc\n")
+    report_path = tmp_path / "report.json"
+
+    assert _run("check", root, "--json", report_path) == 2
+
+    (group,) = json.loads(report_path.read_text(encoding="utf-8"))["groups"]
+    plain, changed = group["copies"]
+    assert [plain["changed_during_check"], changed["changed_during_check"]] == [False, True]
+    assert (changed["sha256"], changed["kind"], changed["characters"]) == (None, None, None)
+    assert {r["rule"]: r["status"] for r in group["results"]}[9] == "red"
+
+
+def test_clean_refuses_a_group_that_changed_during_the_check(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A group whose copy changed between the scan and the read is flagged like any other."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    _edit_after_scan(monkeypatch, paths[1], "a\nb\nc\n")
+
+    assert _run("clean", root, "--apply", "--yes", "--backup-dir", tmp_path / "bk") == 2
+    assert all(p.exists() for p in paths)
+
+
+def test_clean_skip_flagged_leaves_a_group_that_changed_during_the_check(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `--skip-flagged` the changed group is left alone and the run still succeeds."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    _edit_after_scan(monkeypatch, paths[1], "a\nb\nc\n")
+
+    code = _run(
+        "clean", root, "--apply", "--yes", "--skip-flagged", "--backup-dir", tmp_path / "bk"
+    )
+
+    assert code == 0
+    assert all(p.exists() for p in paths)
+
+
 def test_folder_must_exist(tmp_path: Path) -> None:
     """A folder that does not exist is a usage error."""
     with pytest.raises(CycloptsError):
         _run("check", tmp_path / "missing")
+
+
+def _record_confirmations(monkeypatch: pytest.MonkeyPatch, *, answer: bool) -> list[object]:
+    """Replace the confirmation prompt with a stand-in that records its questions.
+
+    Args:
+        monkeypatch: Fixture that replaces `Confirm.ask` for the test.
+        answer: What the stand-in answers every question.
+
+    Returns:
+        list[object]: Gets every question asked, in order.
+    """
+    questions: list[object] = []
+
+    def ask(question: object, **options: object) -> bool:
+        """Record the question and answer it.
+
+        Args:
+            question: The question shown to the user.
+            **options: Prompt options such as the console.
+
+        Returns:
+            bool: The configured answer.
+        """
+        questions.append(question)
+        return answer
+
+    monkeypatch.setattr(Confirm, "ask", ask)
+    return questions
 
 
 def _run(*tokens: str | Path) -> int:
@@ -248,6 +975,129 @@ def _ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
         os.utime(path, ns=(mtime, mtime))
         paths.append(path)
     return paths
+
+
+def _set_mtime(path: Path, mtime_ns: int) -> None:
+    """Give a file a modification time, skipping the test where the file system cannot hold it.
+
+    Args:
+        path: The file.
+        mtime_ns: Modification time in nanoseconds since 1970.
+    """
+    try:
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+    except (OSError, OverflowError):
+        pytest.skip(f"this file system cannot store the time {mtime_ns}")
+
+
+def _table_column(out: str, index: int) -> dict[str, str]:
+    """Read one column of a table of three columns, keyed by the first column.
+
+    Only the first line of a row has a first cell, so for a multi-line cell this reads its
+    first line. The header row is read like the others, since a legacy Windows console draws
+    it with the same bar.
+
+    Args:
+        out: What a command printed.
+        index: Position of the column to read: 1 or 2.
+
+    Returns:
+        dict[str, str]: The cell text for each row's first-column text.
+    """
+    cells = {}
+    for line in out.splitlines():
+        parts = [part.strip() for part in line.strip("\u2502").split("\u2502")]
+        if line.startswith("\u2502") and len(parts) == 3 and parts[0]:
+            cells[parts[0]] = parts[index]
+    return cells
+
+
+def _make_unlistable(monkeypatch: pytest.MonkeyPatch, folder: Path) -> None:
+    """Make `os.scandir` refuse to list `folder`, as for a folder without permission.
+
+    Args:
+        monkeypatch: Pytest's monkeypatch fixture.
+        folder: The folder to hide.
+    """
+    real_scandir = os.scandir
+
+    def fake_scandir(path: str) -> object:
+        """Refuse to list `folder`, list everything else for real.
+
+        Args:
+            path: Folder `os.walk` wants to list.
+
+        Returns:
+            object: The real `os.scandir` iterator for other folders.
+
+        Raises:
+            PermissionError: For `folder`.
+        """
+        if Path(path) == folder:
+            raise PermissionError(13, "Access is denied", path)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+
+def _section(out: str, heading: str) -> list[str]:
+    """Read the indented lines under a heading of a command's output.
+
+    Args:
+        out: What a command printed.
+        heading: The start of the heading line, such as ``"Numbered folders (2)"``.
+
+    Returns:
+        list[str]: The lines after the heading that start with a space, without the indent.
+    """
+    lines = out.splitlines()
+    (start,) = (i for i, line in enumerate(lines) if line.startswith(heading))
+    section = []
+    for line in lines[start + 1 :]:
+        if not line.startswith(" "):
+            break
+        section.append(line.strip())
+    return section
+
+
+def _verdict(out: str) -> str:
+    """Find the verdict line of a `check` or `clean` output.
+
+    Args:
+        out: What the command printed, on a console wide enough that no line wraps.
+
+    Returns:
+        str: The line that starts with ``Verdict:``.
+    """
+    (line,) = (line for line in out.splitlines() if line.startswith("Verdict:"))
+    return line
+
+
+def _edit_after_scan(monkeypatch: pytest.MonkeyPatch, path: Path, content: str) -> None:
+    """Make the CLI's scan be followed by a rewrite of `path`, as if a sync client saved it.
+
+    Args:
+        monkeypatch: Pytest's monkeypatch fixture.
+        path: The file to rewrite, with a new modification time, right after the scan.
+        content: Its new text.
+    """
+
+    def scan_then_edit(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
+        """Scan like the real scan, then rewrite the file.
+
+        Args:
+            root: Folder to scan.
+            exclude_dirs: Folder name patterns to skip.
+
+        Returns:
+            ScanResult: What the scan found before the rewrite.
+        """
+        result = scan_folder(root, exclude_dirs=exclude_dirs)
+        path.write_text(content, encoding="utf-8", newline="")
+        os.utime(path, ns=(T0 + 99 * 10**9, T0 + 99 * 10**9))
+        return result
+
+    monkeypatch.setattr("numbered_copies.cli.scan_folder", scan_then_edit)
 
 
 def _uncomment_all(path: Path) -> None:

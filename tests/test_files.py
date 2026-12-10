@@ -230,6 +230,17 @@ def test_find_files_required_args(nested_folder: Path) -> None:
         find_files(nested_folder)
 
 
+def test_find_files_empty_filter_lists_match_nothing(nested_folder: Path) -> None:
+    """An empty list of extensions or name patterns matches no file, alone or with the other."""
+    assert find_files(nested_folder, extensions=[]) == []
+    assert find_files(nested_folder, name_patterns=[]) == []
+    assert find_files(nested_folder, extensions=[], name_patterns="*") == []
+    assert find_files(nested_folder, extensions="txt", name_patterns=[]) == []
+
+    # A single "*" pattern is not an empty filter: it still finds every file.
+    assert len(find_files(nested_folder, name_patterns="*")) == 9
+
+
 # --- Resolved and unresolved paths, excluded folders, links, and unlistable folders ---------
 
 
@@ -497,6 +508,22 @@ def test_format_size_bytes_auto_exact_unit_boundary_picks_the_higher_unit(
     size_bytes: int, expected: str
 ) -> None:
     """A size of exactly 1024 of a unit is shown in the next unit up; one byte less is not."""
+    assert format_size_bytes(size_bytes) == expected
+
+
+@pytest.mark.parametrize(
+    ("size_bytes", "expected"),
+    [
+        (1024**2 - 1, "1.0 MB"),
+        (1024**3 - 1, "1.0 GB"),
+        (1024**4 - 1, "1.0 TB"),
+        (1024**2 - 1024, "1023.0 KB"),
+    ],
+)
+def test_format_size_bytes_auto_moves_up_when_rounding_reaches_1024(
+    size_bytes: int, expected: str
+) -> None:
+    """A size that rounds to 1024 of a unit is shown in the next unit up."""
     assert format_size_bytes(size_bytes) == expected
 
 

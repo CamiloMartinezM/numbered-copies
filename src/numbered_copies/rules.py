@@ -1,9 +1,10 @@
 """The ten rules that decide whether a group's highest-numbered copy is clearly the one to keep.
 
-Rules 2 to 9 judge one group and rules 1 and 10 judge the whole folder. Each result is green
-(fine), yellow (a warning), red (do not proceed), or n/a (the rule does not apply, such as a
-character count for a PDF). A group is *clear* with no yellow or red, *warned* with yellow but
-no red, and *flagged* with any red.
+Rules 2 to 9 judge one group and rules 1 and 10 judge the whole folder; rule 10 also gives a
+group inside a numbered folder a result of its own. Each result is green (fine), yellow (a
+warning), red (do not proceed), or n/a (the rule does not apply, such as a character count for
+a PDF). A group is *clear* with no yellow or red, *warned* with yellow but no red, and
+*flagged* with any red.
 """
 
 from __future__ import annotations
@@ -13,11 +14,11 @@ import hashlib
 import itertools
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from numbered_copies.copies import FileContent, Group, ScanResult, read_content
+from numbered_copies.copies import FileContent, Group, ScanResult, parse_copy_name, read_content
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -41,22 +42,25 @@ __all__ = [
 
 RULES: dict[int, str] = {
     1: "Every group has the same highest copy number",
-    2: "Complete ladder: plain file and copies (1) to (max), no gaps",
+    2: "Complete ladder: plain file and copies (1) to (max), no gaps, all spelled alike",
     3: "(max) is the largest copy in bytes",
     4: "(max) has at least as many characters as the plain file",
     5: "(max) has at least as many characters as every other copy",
     6: "(max) is the newest copy",
     7: "The newest copy is the largest",
     8: "No line of another copy is missing from (max)",
-    9: "Safe to act on: every copy readable, (max) not empty, no nested copies",
+    9: "Safe to act on: every copy readable and unchanged during the check, (max) not empty, "
+    "no nested copies, one file per copy number",
     10: "Every folder was listed and none is a numbered copy",
 }
 
 # Rules whose red result turns yellow once the user has reviewed and accepted the group.
 ACCEPTABLE_RULES = frozenset({2, 3, 4, 5, 6, 7})
 
-# An accept-file entry: the reviewed group's fingerprint, two spaces, its relative path.
-_ACCEPT_ENTRY = re.compile(r"^(?P<fingerprint>[0-9a-f]{16})\s+(?P<path>\S.*)$")
+# An accept-file entry: the reviewed group's fingerprint, exactly two spaces, and its relative
+# path to the end of the line, with any spaces it starts or ends with. Whitespace before the
+# fingerprint is ignored, and the path needs at least one character that is not whitespace.
+_ACCEPT_ENTRY = re.compile(r"^\s*(?P<fingerprint>[0-9a-f]{16}) {2}(?P<path>.*\S.*)$")
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -92,8 +96,10 @@ class GroupReport:
     Attributes:
         group: The group.
         contents: What reading each copy gave, keyed by copy number.
-        results: Results of rules 2 to 9, in rule order.
-        accepted: Whether the user accepted the group after reviewing it.
+        results: Results of rules 2 to 9, in rule order, then rule 10 when the group lies inside
+            a numbered folder below the scanned folder.
+        accepted: Whether the user accepted the group after reviewing it. Never true for a
+            group that fails rule 9.
     """
 
     group: Group
@@ -105,6 +111,11 @@ class GroupReport:
     def verdict(self) -> Status:
         """Worst status among the results: green (clear), yellow (warned), or red (flagged)."""
         return max([Status.GREEN, *(r.status for r in self.results)])
+
+    @property
+    def acceptable(self) -> bool:
+        """Whether a review could accept this group: False when it fails rule 9."""
+        return not _fails_rule_9(self.results)
 
 
 @dataclass(frozen=True)
@@ -130,6 +141,9 @@ class FolderReport:
     def rule_counts(self) -> dict[int, dict[Status, int]]:
         """Count each rule's statuses over the folder (rules 1 and 10) or the groups.
 
+        Rule 10 counts the folder's own result plus one result for each group inside a
+        numbered folder.
+
         Returns:
             dict[int, dict[Status, int]]: For every rule number, the statuses that occurred
                 and how often.
@@ -148,14 +162,15 @@ def evaluate_group(
 ) -> GroupReport:
     """Evaluate rules 2 to 9 for one group.
 
-    When a copy cannot be stat'ed or read, rule 9 is red and rules 3 to 8 are n/a, because
-    their comparisons would rest on missing data.
+    When a copy cannot be stat'ed or read, or changed during the check, rule 9 is red and rules
+    3 to 8 are n/a, because their comparisons would rest on missing or mixed data.
 
     Args:
         group: The group to judge.
         contents: What reading each copy gave, keyed by copy number.
         accepted: Whether the user reviewed and accepted the group; its red results for rules
-            2 to 7 then count as yellow.
+            2 to 7 then count as yellow. Ignored for a group that fails rule 9, which cannot
+            be accepted.
 
     Returns:
         GroupReport: The results in rule order.
@@ -166,27 +181,32 @@ def evaluate_group(
         for number, copy in group.copies.items()
         if copy.size is None or copy.mtime_ns is None or contents[number].error is not None
     ]
+    changed = [number for number in group.copies if contents[number].changed_during_check]
 
     results = [_ladder_rule(group)]
-    if unreadable:
-        labels = ", ".join(copy_label(n) for n in unreadable)
-        reason = f"not evaluated: {labels} could not be read"
+    if unreadable or changed:
+        reasons = []
+        if unreadable:
+            reasons.append(", ".join(copy_label(n) for n in unreadable) + " could not be read")
+        if changed:
+            reasons.append(_changed_during_check(changed))
+        reason = "not evaluated: " + "; ".join(reasons)
         results += [RuleResult(rule, Status.NA, reason) for rule in (3, 4, 5, 6, 7, 8)]
     else:
         sizes = {n: c.size for n, c in group.copies.items() if c.size is not None}
         mtimes = {n: c.mtime_ns for n, c in group.copies.items() if c.mtime_ns is not None}
         hashes = {n: contents[n].sha256 for n in group.copies}
-        texts = {n: contents[n].text for n in group.copies}
         results += [
             _size_rule(kept, sizes),
-            _plain_chars_rule(kept, texts),
-            _all_chars_rule(kept, texts),
+            _plain_chars_rule(kept, contents),
+            _all_chars_rule(kept, contents),
             _newest_rule(kept, mtimes, hashes),
             _newest_largest_rule(mtimes, sizes, hashes),
-            _lost_lines_rule(kept, texts),
+            _lost_lines_rule(kept, contents),
         ]
-    results.append(_safety_rule(group, unreadable))
+    results.append(_safety_rule(group, unreadable, changed))
 
+    accepted = accepted and not _fails_rule_9(results)
     if accepted:
         results = [
             RuleResult(r.rule, Status.YELLOW, f"accepted after review: {r.detail}")
@@ -205,6 +225,9 @@ def check_folder(
 ) -> FolderReport:
     """Read every copy of every group and evaluate all ten rules.
 
+    A group inside a numbered folder below the scanned folder also gets a yellow rule 10
+    result naming that folder, so it counts as warned.
+
     Args:
         scan: The scan to judge.
         accepted: Groups the user reviewed and accepted: relative path (as in
@@ -218,9 +241,15 @@ def check_folder(
     accepted = accepted or {}
     reports = []
     for group in scan.groups:
-        contents = {number: read_content(copy.path) for number, copy in group.copies.items()}
+        contents = {
+            number: read_content(copy.path, scanned_size=copy.size, scanned_mtime_ns=copy.mtime_ns)
+            for number, copy in group.copies.items()
+        }
         reviewed = accepted.get(group.relative_to(scan.root))
         report = evaluate_group(group, contents, accepted=reviewed == fingerprint(contents))
+        in_numbered_folder = _numbered_folder_rule(group, scan.root)
+        if in_numbered_folder is not None:
+            report = replace(report, results=[*report.results, in_numbered_folder])
         reports.append(report)
         if on_group is not None:
             on_group(report)
@@ -243,9 +272,11 @@ def fingerprint(contents: Mapping[int, FileContent]) -> str:
 def read_accept_file(path: Path) -> dict[str, str]:
     """Read the groups a user accepted after review.
 
-    Each entry is the group's fingerprint, two spaces, and its path relative to the scanned
-    folder, as `write_flagged` writes it (backslashes count as forward slashes). Blank lines
-    and lines starting with ``#`` are ignored.
+    Each entry is the group's fingerprint, exactly two spaces, and its path relative to the
+    scanned folder, as `write_flagged` writes it (backslashes count as forward slashes). The
+    path is kept exactly as written up to the end of the line, including spaces at either end.
+    Whitespace before the fingerprint, blank lines, and lines starting with ``#`` (after
+    optional whitespace) are ignored.
 
     Args:
         path: The accept file.
@@ -262,29 +293,31 @@ def read_accept_file(path: Path) -> dict[str, str]:
         text = line.strip()
         if not text or text.startswith("#"):
             continue
-        match = _ACCEPT_ENTRY.match(text)
+        match = _ACCEPT_ENTRY.match(line)
         if match is None:
             raise ValueError(
                 f"{path}, line {number}: expected '<fingerprint>  <path>' as written by "
-                f"check --write-flagged, got {text!r}"
+                f"check --write-flagged, got {line!r}"
             )
         entries[match["path"].replace("\\", "/")] = match["fingerprint"]
     return entries
 
 
-def write_flagged(report: FolderReport, path: Path) -> int:
+def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
     """Write every flagged group as a commented-out accept entry, after a comment saying why.
 
     Accepting is opt-in: the user removes the ``# `` in front of the entries of the groups
     they reviewed. Each entry carries the group's fingerprint, so an acceptance lapses if the
-    group changes afterwards.
+    group changes afterwards. A group that fails rule 9 cannot be accepted, so it is written
+    as comments only, with its reasons and a note, and has no entry.
 
     Args:
         report: The folder report.
         path: File to write.
 
     Returns:
-        int: Number of flagged groups written.
+        tuple[int, int]: Number of flagged groups written, and how many of them cannot be
+            accepted because they fail rule 9.
     """
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     lines = [
@@ -294,16 +327,20 @@ def write_flagged(report: FolderReport, path: Path) -> int:
         '# "# " in front of its entry, then pass this file to `clean --accept`, which then',
         "# keeps (max) for that group. An entry lapses if the group's files change.",
         "# Careful with groups that have no plain file: they may be distinct documents.",
-        "# Rule 9 (unreadable, empty, or nested copies) cannot be accepted.",
+        "# Rule 9 (unreadable, changed, empty, or nested copies, or two files for one copy",
+        "# number) cannot be accepted: such groups are listed without an entry.",
         "",
     ]
     for group in flagged:
         reasons = [f"rule {r.rule}: {r.detail}" for r in group.results if r.status is Status.RED]
         lines.append("# " + "; ".join(reasons))
         relative = group.group.relative_to(report.scan.root)
-        lines.append(f"# {fingerprint(group.contents)}  {relative}")
+        if group.acceptable:
+            lines.append(f"# {fingerprint(group.contents)}  {relative}")
+        else:
+            lines.append(f"# cannot be accepted (rule 9), so it has no entry: {relative}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return len(flagged)
+    return len(flagged), sum(not group.acceptable for group in flagged)
 
 
 def copy_label(number: int) -> str:
@@ -336,17 +373,18 @@ def _ladder_rule(group: Group) -> RuleResult:
     """Rule 2: the plain file and every copy from 1 to the highest exist.
 
     Missing numbers are counted rather than listed, so a name like ``Scan (20261130).pdf``
-    gives a short message.
+    gives a short message. The files must also spell the plain name alike (``a.md`` and
+    ``A (2).md`` do not), because a cleanup renames the kept copy to the plain name and so
+    changes how it is spelled.
 
     Args:
         group: The group.
 
     Returns:
-        RuleResult: Red when the plain file or a copy number is missing.
+        RuleResult: Red when the plain file or a copy number is missing, or when the files
+            spell the plain name differently.
     """
     missing = group.max_number + 1 - len(group.copies)
-    if missing == 0:
-        return RuleResult(2, Status.GREEN, f"plain file and copies (1) to ({group.max_number})")
     problems = []
     if 0 not in group.copies:
         problems.append("no plain file")
@@ -357,7 +395,11 @@ def _ladder_rule(group: Group) -> RuleResult:
         listed = ", ".join(copy_label(n) for n in gaps)
         more = f" and {missing - shown:,} more" if missing > shown else ""
         problems.append(f"missing {listed}{more}")
-    return RuleResult(2, Status.RED, "; ".join(problems))
+    if len(group.spelling_files) > 1:
+        problems.append("spellings differ: " + ", ".join(group.spelling_files))
+    if problems:
+        return RuleResult(2, Status.RED, "; ".join(problems))
+    return RuleResult(2, Status.GREEN, f"plain file and copies (1) to ({group.max_number})")
 
 
 def _size_rule(kept: int, sizes: dict[int, int]) -> RuleResult:
@@ -380,24 +422,32 @@ def _size_rule(kept: int, sizes: dict[int, int]) -> RuleResult:
     return RuleResult(3, Status.GREEN, f"({kept}) has {sizes[kept]:,} B, the most")
 
 
-def _plain_chars_rule(kept: int, texts: dict[int, str | None]) -> RuleResult:
+def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     """Rule 4: the kept copy has at least as many characters as the plain file.
+
+    Only copies of kind text are compared, and a change between the kinds text and binary, in
+    either direction, is red. An empty copy or one too large to compare is neither, so the rule
+    leaves it out and it never makes this rule red.
 
     Args:
         kept: The kept copy's number.
-        texts: Decoded text per copy number (None for binary files).
+        contents: What reading each copy gave, keyed by copy number.
 
     Returns:
-        RuleResult: Red when the plain file has more characters, or is text while the kept
-            copy is not; n/a without a plain file or when neither is UTF-8 text.
+        RuleResult: Red when the plain file has more characters, or when the plain file and
+            the kept copy differ in kind; n/a without a plain file or when there is no text to
+            compare, and then naming the copies that were empty or too large.
     """
-    if 0 not in texts:
+    if 0 not in contents:
         return RuleResult(4, Status.NA, "no plain file")
-    kept_text, plain_text = texts[kept], texts[0]
-    if kept_text is None and plain_text is not None:
+    texts = _texts(contents)
+    kept_text, plain_text = texts.get(kept), texts.get(0)
+    if contents[kept].kind == "binary" and plain_text is not None:
         return RuleResult(4, Status.RED, f"plain is UTF-8 text but ({kept}) is not")
+    if contents[0].kind == "binary" and kept_text is not None:
+        return RuleResult(4, Status.RED, f"plain is not UTF-8 text but ({kept}) is")
     if kept_text is None or plain_text is None:
-        return RuleResult(4, Status.NA, "not UTF-8 text")
+        return RuleResult(4, Status.NA, _no_text({0: contents[0], kept: contents[kept]}))
     if len(kept_text) < len(plain_text):
         return RuleResult(
             4,
@@ -411,32 +461,52 @@ def _plain_chars_rule(kept: int, texts: dict[int, str | None]) -> RuleResult:
     )
 
 
-def _all_chars_rule(kept: int, texts: dict[int, str | None]) -> RuleResult:
+def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     """Rule 5: the kept copy has at least as many characters as every other copy.
+
+    Only copies of kind text are compared, and a change between the kinds text and binary, in
+    either direction, is red. Empty copies and copies too large to compare are neither, so the
+    rule leaves them out and they never make this rule red.
 
     Args:
         kept: The kept copy's number.
-        texts: Decoded text per copy number (None for binary files).
+        contents: What reading each copy gave, keyed by copy number.
 
     Returns:
-        RuleResult: Red when another text copy has more characters, or when other copies are
-            text but the kept copy is not; n/a when no text copies can be compared.
+        RuleResult: Red when another text copy has more characters, or when another copy
+            differs in kind from the kept copy (naming those copies); n/a when no text copies
+            can be compared, and then naming the copies that were empty or too large. Names
+            the copies that were too large to compare.
     """
-    kept_text = texts[kept]
-    others = {n: len(t) for n, t in texts.items() if n != kept and t is not None}
-    if kept_text is None and others:
+    texts = _texts(contents)
+    kept_text = texts.get(kept)
+    others = {n: len(t) for n, t in texts.items() if n != kept}
+    skipped = _too_large(contents)
+    if contents[kept].kind == "binary" and others:
         labels = ", ".join(copy_label(n) for n in others)
         return RuleResult(5, Status.RED, f"{labels} UTF-8 text but ({kept}) is not")
+    binary_copies = [n for n, c in contents.items() if c.kind == "binary"]
+    if kept_text is not None and binary_copies:
+        labels = ", ".join(copy_label(n) for n in binary_copies)
+        return RuleResult(5, Status.RED, f"{labels} not UTF-8 text but ({kept}) is")
     if kept_text is None or not others:
-        return RuleResult(5, Status.NA, "not UTF-8 text")
+        return RuleResult(5, Status.NA, _no_text(contents))
     most = max(others, key=lambda n: (others[n], n))
     if others[most] > len(kept_text):
         return RuleResult(
             5,
             Status.RED,
-            f"({kept}) has {len(kept_text):,} characters; {copy_label(most)} has {others[most]:,}",
+            _with_note(
+                f"({kept}) has {len(kept_text):,} characters; "
+                f"{copy_label(most)} has {others[most]:,}",
+                skipped,
+            ),
         )
-    return RuleResult(5, Status.GREEN, f"({kept}) has {len(kept_text):,} characters, the most")
+    return RuleResult(
+        5,
+        Status.GREEN,
+        _with_note(f"({kept}) has {len(kept_text):,} characters, the most", skipped),
+    )
 
 
 def _newest_rule(kept: int, mtimes: dict[int, int], hashes: dict[int, str | None]) -> RuleResult:
@@ -481,18 +551,27 @@ def _newest_largest_rule(
         hashes: SHA-256 per copy number.
 
     Returns:
-        RuleResult: Red when the newest copy is smaller than another; yellow when copies with
-            different content share the newest time.
+        RuleResult: Red when the newest copy is smaller than another. When copies with
+            different content share the newest time, red if every one of them is smaller than
+            the largest copy (whichever is chosen, the newest version is smaller), yellow if
+            one is as large as the largest copy, so the tie decides the outcome.
     """
     newest_time = max(mtimes.values())
     newest = [n for n, t in mtimes.items() if t == newest_time]
+    largest = max(sizes, key=lambda n: (sizes[n], n))
     if len({hashes[n] for n in newest}) > 1:
         labels = ", ".join(copy_label(n) for n in newest)
+        if all(sizes[n] < sizes[largest] for n in newest):
+            return RuleResult(
+                7,
+                Status.RED,
+                f"{labels} share the newest time with different content and are all smaller "
+                f"than the largest copy, {copy_label(largest)} with {sizes[largest]:,} B",
+            )
         return RuleResult(
             7, Status.YELLOW, f"{labels} share the newest time with different content"
         )
     newest_number = max(newest)
-    largest = max(sizes, key=lambda n: (sizes[n], n))
     if sizes[largest] > sizes[newest_number]:
         return RuleResult(
             7,
@@ -503,23 +582,27 @@ def _newest_largest_rule(
     return RuleResult(7, Status.GREEN, f"newest {copy_label(newest_number)} is also the largest")
 
 
-def _lost_lines_rule(kept: int, texts: dict[int, str | None]) -> RuleResult:
+def _lost_lines_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     """Rule 8: every non-blank line of the other copies also appears in the kept copy.
 
     Lines are compared exactly, so a line that was edited in the kept copy counts as lost.
 
     Args:
         kept: The kept copy's number.
-        texts: Decoded text per copy number (None for binary files).
+        contents: What reading each copy gave, keyed by copy number.
 
     Returns:
         RuleResult: Yellow when lines of other copies are missing from the kept copy; n/a when
-            no text copies can be compared.
+            no text copies can be compared (empty and too-large copies are left out), and then
+            naming the copies that were empty or too large. Names the copies that were too
+            large to compare.
     """
-    kept_text = texts[kept]
-    others = {n: t for n, t in texts.items() if n != kept and t is not None}
+    texts = _texts(contents)
+    kept_text = texts.get(kept)
+    others = {n: t for n, t in texts.items() if n != kept}
+    skipped = _too_large(contents)
     if kept_text is None or not others:
-        return RuleResult(8, Status.NA, "not UTF-8 text")
+        return RuleResult(8, Status.NA, _no_text(contents))
     kept_lines = set(kept_text.splitlines())
     lost = {
         n: {line for line in text.splitlines() if line.strip() and line not in kept_lines}
@@ -527,22 +610,87 @@ def _lost_lines_rule(kept: int, texts: dict[int, str | None]) -> RuleResult:
     }
     lost_lines = set().union(*lost.values())
     if not lost_lines:
-        return RuleResult(8, Status.GREEN, f"every line of the other copies is in ({kept})")
+        return RuleResult(
+            8, Status.GREEN, _with_note(f"every line of the other copies is in ({kept})", skipped)
+        )
     count = len(lost_lines)
-    per_copy = ", ".join(f"{copy_label(n)}: {len(lines)}" for n, lines in lost.items() if lines)
-    return RuleResult(
-        8,
-        Status.YELLOW,
-        f"{count} line{'s' if count != 1 else ''} of other copies not in ({kept}) ({per_copy})",
+    per_copy = ", ".join(
+        f"{copy_label(n)}: {len(missing)}" for n, missing in lost.items() if missing
     )
+    total = f"{count} line{'s' if count != 1 else ''}"
+    detail = f"{total} of other copies not in ({kept}) ({per_copy})"
+    return RuleResult(8, Status.YELLOW, _with_note(detail, skipped))
 
 
-def _safety_rule(group: Group, unreadable: list[int]) -> RuleResult:
-    """Rule 9: every copy is readable, the kept copy is not empty, and the group is not nested.
+def _texts(contents: Mapping[int, FileContent]) -> dict[int, str]:
+    """Collect the decoded text of the copies that rules 4, 5 and 8 compare.
+
+    Args:
+        contents: What reading each copy gave, keyed by copy number.
+
+    Returns:
+        dict[int, str]: Text per copy number, only for copies of kind text: binary, empty and
+            too-large copies are left out.
+    """
+    return {n: c.text for n, c in contents.items() if c.kind == "text" and c.text is not None}
+
+
+def _no_text(contents: Mapping[int, FileContent]) -> str:
+    """Say why a text rule had no text to compare among `contents`.
+
+    Args:
+        contents: What reading each copy gave, keyed by copy number; only the copies the rule
+            looks at.
+
+    Returns:
+        str: The empty copies and the copies too large to compare, such as
+            ``"(1) empty; (2) too large to compare"``; ``"not UTF-8 text"`` when there are
+            none, because the copies are binary.
+    """
+    empty = ", ".join(copy_label(n) for n, c in contents.items() if c.kind == "empty")
+    reasons = [f"{empty} empty"] if empty else []
+    if too_large := _too_large(contents):
+        reasons.append(too_large)
+    return "; ".join(reasons) or "not UTF-8 text"
+
+
+def _too_large(contents: Mapping[int, FileContent]) -> str:
+    """Name the copies a text rule skipped because they are too large to compare.
+
+    Args:
+        contents: What reading each copy gave, keyed by copy number.
+
+    Returns:
+        str: For example ``"(1), (2) too large to compare"``, or an empty string.
+    """
+    labels = ", ".join(copy_label(n) for n, c in contents.items() if c.kind == "too large")
+    return f"{labels} too large to compare" if labels else ""
+
+
+def _with_note(detail: str, note: str) -> str:
+    """Append a note to a rule's detail after a semicolon, if there is one."""
+    return f"{detail}; {note}" if note else detail
+
+
+def _changed_during_check(changed: list[int]) -> str:
+    """Name the copies whose size or time differed from the scan, or changed while read.
+
+    Args:
+        changed: Their copy numbers.
+
+    Returns:
+        str: For example ``"plain, (2) changed during the check"``.
+    """
+    return ", ".join(copy_label(n) for n in changed) + " changed during the check"
+
+
+def _safety_rule(group: Group, unreadable: list[int], changed: list[int]) -> RuleResult:
+    """Rule 9: copies readable and unchanged, (max) not empty, no nesting, no shared number.
 
     Args:
         group: The group.
         unreadable: Copy numbers that could not be stat'ed or read.
+        changed: Copy numbers whose size or time differed from the scan, or changed while read.
 
     Returns:
         RuleResult: Red with every reason that applies.
@@ -550,13 +698,35 @@ def _safety_rule(group: Group, unreadable: list[int]) -> RuleResult:
     problems = []
     if unreadable:
         problems.append("could not read " + ", ".join(copy_label(n) for n in unreadable))
+    if changed:
+        problems.append(_changed_during_check(changed))
     if group.kept.size == 0:
         problems.append(f"({group.max_number}) is empty")
     if group.nested:
-        problems.append("a file also belongs to another group (nested copies)")
+        problems.append("nested copies (the plain name of one group is a copy name of another)")
+    if group.slot_collisions:
+        taken = "; ".join(
+            f"{copy_label(number)}: {', '.join(names)}"
+            for number, names in group.slot_collisions.items()
+        )
+        problems.append(f"two files for one copy number ({taken})")
     if problems:
         return RuleResult(9, Status.RED, "; ".join(problems))
-    return RuleResult(9, Status.GREEN, "readable, not empty, not nested")
+    return RuleResult(
+        9, Status.GREEN, "readable, unchanged, not empty, not nested, one file per copy number"
+    )
+
+
+def _fails_rule_9(results: list[RuleResult]) -> bool:
+    """Return True when the rule 9 result in `results` is red, which no review can accept.
+
+    Args:
+        results: A group's results.
+
+    Returns:
+        bool: Whether the group fails rule 9, whatever the reason.
+    """
+    return any(r.rule == 9 and r.status is Status.RED for r in results)
 
 
 def _same_max_rule(scan: ScanResult) -> RuleResult:
@@ -581,6 +751,28 @@ def _same_max_rule(scan: ScanResult) -> RuleResult:
     return RuleResult(1, Status.YELLOW, f"highest copy {distribution}")
 
 
+def _numbered_folder_rule(group: Group, root: Path) -> RuleResult | None:
+    """Rule 10 for one group: yellow when it lies inside a numbered folder below `root`.
+
+    A numbered folder is often a duplicate of its plain-named sibling, so what it holds gets
+    the same caution. The scanned folder itself never counts, even if its name looks numbered.
+
+    Args:
+        group: The group.
+        root: The scanned folder.
+
+    Returns:
+        RuleResult | None: Yellow, naming the outermost numbered folder as a path relative to
+            `root`; None when no folder between `root` and the group is numbered.
+    """
+    parts = group.folder.relative_to(root).parts
+    for depth, part in enumerate(parts, start=1):
+        if parse_copy_name(part) is not None:
+            folder = "/".join(parts[:depth])
+            return RuleResult(10, Status.YELLOW, f"inside the numbered folder {folder}")
+    return None
+
+
 def _folders_rule(scan: ScanResult) -> RuleResult:
     """Rule 10: every folder could be listed and none is named like a numbered copy.
 
@@ -588,13 +780,15 @@ def _folders_rule(scan: ScanResult) -> RuleResult:
         scan: The scan.
 
     Returns:
-        RuleResult: Yellow when numbered folders exist (they are never cleaned) or folders
-            could not be listed (their files are missing from the report).
+        RuleResult: Yellow when numbered folders exist (the folders are never renamed or
+            merged, and the groups inside them are warned) or folders could not be listed
+            (their files are missing from the report).
     """
     problems = []
     if scan.numbered_dirs:
         count = len(scan.numbered_dirs)
-        problems.append(f"{count} numbered folder{'s' if count != 1 else ''}, not cleaned")
+        folders = f"{count} numbered folder{'s' if count != 1 else ''}"
+        problems.append(f"{folders}, never renamed or merged")
     if scan.unreadable_dirs:
         count = len(scan.unreadable_dirs)
         problems.append(f"{count} folder{'s' if count != 1 else ''} could not be listed")

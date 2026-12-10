@@ -7,7 +7,7 @@ authors = [
     { name = "CamiloMartinezM" }
 ]
 keywords = ["duplicates", "sync", "cleanup", "cli", "google-drive"]
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.12"
 dependencies = [
     "cyclopts>=5.5.3",
     "rich>=15.0.0",
