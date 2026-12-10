@@ -207,6 +207,26 @@ def test_read_content_text_binary_bom_and_error(tmp_path: Path) -> None:
     assert missing.error is not None
 
 
+def test_read_content_nul_bytes_are_binary(tmp_path: Path) -> None:
+    """A file with a NUL byte is binary even when every byte is valid UTF-8."""
+    blob = _write(tmp_path / "blob.bin", bytes(16))
+    mixed = _write(tmp_path / "mixed.txt", b"readable line\n\x00 then more\n")
+
+    assert read_content(blob).text is None
+    assert read_content(blob).sha256 == hashlib.sha256(bytes(16)).hexdigest()
+    assert read_content(mixed).text is None
+
+
+def test_read_content_other_control_characters_stay_text(tmp_path: Path) -> None:
+    """A BOM, tabs, CR LF and form feeds do not make a UTF-8 file binary."""
+    path = _write(tmp_path / "t.txt", b"\xef\xbb\xbfa\tb\r\nc\x0c\n")
+
+    content = read_content(path)
+
+    assert content.text == "a\tb\r\nc\x0c\n"
+    assert len(content.text) == 8
+
+
 def test_read_content_large_file_hashes_without_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

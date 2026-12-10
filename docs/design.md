@@ -47,7 +47,7 @@ A group needs two files because a lone numbered name, such as `Holiday (2001).md
 | 9 | Every copy is readable, `(max)` is not empty, and no file belongs to two groups | red, never acceptable | Without these, no decision is safe |
 | 10 | Every folder was listed and none is named like a copy | yellow | An unlistable folder makes the report incomplete; numbered folders are out of scope |
 
-Rules 4, 5 and 8 compare UTF-8 text (up to 64 MiB) and are n/a otherwise. If other copies are text but `(max)` is not, rules 4 and 5 are red: a readable note replaced by unreadable bytes must not pass. When a copy cannot be read, rules 3 to 8 are n/a for that group and rule 9 explains why, so no comparison rests on missing data.
+Rules 4, 5 and 8 compare UTF-8 text (up to 64 MiB) and are n/a otherwise. A file with a NUL byte is binary, even when every byte is valid UTF-8, so blocks padded with NULs are never compared as text; other control characters (tabs, form feeds) leave a file text. If other copies are text but `(max)` is not, rules 4 and 5 are red: a readable note replaced by unreadable bytes must not pass. When a copy cannot be read, rules 3 to 8 are n/a for that group and rule 9 explains why, so no comparison rests on missing data.
 
 The folder verdict is the worst result. `check` exits with 0, 1, or 2 for green, yellow, or red, so scripts can stop on red.
 

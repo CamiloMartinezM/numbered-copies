@@ -83,7 +83,7 @@ A group is **clear** with no yellow or red result, **warned** with yellow but no
 | 9 | Safe to act on: every copy readable, `(max)` not empty, no nested copies (`a (1) (1).md`) | red, never acceptable |
 | 10 | Every folder was listed and none is named like a numbered copy | yellow (numbered folders are reported, never cleaned) |
 
-Rules 4, 5 and 8 apply only to files that decode as UTF-8 text (up to 64 MiB) and show n/a otherwise, for example for PDFs; when other copies are text but `(max)` is not, rules 4 and 5 are red. Characters are Unicode code points; lines are compared exactly, ignoring blank lines, so an edited line counts as missing.
+Rules 4, 5 and 8 apply only to files that decode as UTF-8 text (up to 64 MiB, and without a NUL byte, which marks a file as binary) and show n/a otherwise, for example for PDFs; when other copies are text but `(max)` is not, rules 4 and 5 are red. Characters are Unicode code points; lines are compared exactly, ignoring blank lines, so an edited line counts as missing.
 
 The verdict is red when any group is flagged, yellow when a group is warned or rule 1 or 10 fails, and green otherwise.
 

@@ -276,7 +276,8 @@ def read_content(path: Path) -> FileContent:
         return FileContent(sha256=None, text=None, error=f"{type(error).__name__}: {error}")
 
     text: str | None = None
-    if data is not None:
+    # A NUL byte marks binary data, even when every byte is valid UTF-8.
+    if data is not None and b"\x00" not in data:
         try:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError:

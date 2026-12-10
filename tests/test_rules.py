@@ -157,6 +157,26 @@ def test_binary_files_mark_text_rules_na(tmp_path: Path) -> None:
     assert report.verdict is Status.GREEN
 
 
+def test_nul_padded_copies_are_binary_so_text_rules_are_na(tmp_path: Path) -> None:
+    """Copies of NUL bytes are binary: rules 4, 5 and 8 do not compare them as text."""
+    _ladder(tmp_path, "blob.bin", {0: (bytes(16), 0), 1: (bytes(32), 10)})
+
+    report = _evaluate(_group(tmp_path, "blob.bin"))
+
+    assert [_status(report, rule) for rule in (4, 5, 8)] == [Status.NA] * 3
+    assert report.verdict is Status.GREEN
+
+
+def test_text_plain_file_and_kept_copy_with_nul_byte_is_red(tmp_path: Path) -> None:
+    """A text note whose newest copy contains a NUL byte is red, as for any binary kept copy."""
+    _ladder(tmp_path, "a.md", {0: ("hello\n", 0), 1: (b"hello\n\x00more bytes", 10)})
+
+    report = _evaluate(_group(tmp_path))
+
+    assert _status(report, 4) is Status.RED
+    assert _status(report, 5) is Status.RED
+
+
 def test_rule1_mixed_max_numbers_yellow(tmp_path: Path) -> None:
     """Different highest copy numbers across groups are a folder-level warning."""
     _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})
