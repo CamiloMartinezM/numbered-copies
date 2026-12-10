@@ -14,43 +14,6 @@ from numbered_copies.cli import app
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 
 
-def _run(*tokens: str | Path) -> int:
-    """Run the CLI with `tokens` and return the command's exit code.
-
-    Args:
-        *tokens: Command-line tokens.
-
-    Returns:
-        int: The exit code the command returned.
-    """
-    result = app([str(t) for t in tokens], result_action="return_value", exit_on_error=False)
-    assert isinstance(result, int)
-    return result
-
-
-def _ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
-    """Create a plain file and copies 1..n with the given contents and increasing times.
-
-    Args:
-        folder: Folder to create the files in.
-        name: Plain file name such as ``"a.md"``.
-        contents: Content per copy number, starting with the plain file.
-
-    Returns:
-        list[Path]: The created files, plain file first.
-    """
-    stem, dot, ext = name.rpartition(".")
-    paths = []
-    for number, content in enumerate(contents):
-        path = folder / (name if number == 0 else f"{stem} ({number}){dot}{ext}")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="")
-        mtime = T0 + number * 10 * 10**9
-        os.utime(path, ns=(mtime, mtime))
-        paths.append(path)
-    return paths
-
-
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
     """A scanned folder kept apart from backup and report files."""
@@ -116,19 +79,6 @@ def test_check_json_report_fields(root: Path, tmp_path: Path) -> None:
     assert [c["number"] for c in group["copies"]] == [0, 1]
     assert all(len(c["sha256"]) == 64 for c in group["copies"])
     assert {r["rule"] for r in group["results"]} == set(range(2, 10))
-
-
-def _uncomment_all(path: Path) -> None:
-    """Accept every entry of a flagged file by removing the comment mark from entry lines.
-
-    Args:
-        path: The flagged file.
-    """
-    lines = path.read_text(encoding="utf-8").splitlines()
-    entry = re.compile(r"^# [0-9a-f]{16}  ")
-    path.write_text(
-        "\n".join(line[2:] if entry.match(line) else line for line in lines), encoding="utf-8"
-    )
 
 
 def test_check_write_flagged_then_clean_accept(root: Path, tmp_path: Path) -> None:
@@ -261,3 +211,53 @@ def test_folder_must_exist(tmp_path: Path) -> None:
     """A folder that does not exist is a usage error."""
     with pytest.raises(CycloptsError):
         _run("check", tmp_path / "missing")
+
+
+def _run(*tokens: str | Path) -> int:
+    """Run the CLI with `tokens` and return the command's exit code.
+
+    Args:
+        *tokens: Command-line tokens.
+
+    Returns:
+        int: The exit code the command returned.
+    """
+    result = app([str(t) for t in tokens], result_action="return_value", exit_on_error=False)
+    assert isinstance(result, int)
+    return result
+
+
+def _ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
+    """Create a plain file and copies 1..n with the given contents and increasing times.
+
+    Args:
+        folder: Folder to create the files in.
+        name: Plain file name such as ``"a.md"``.
+        contents: Content per copy number, starting with the plain file.
+
+    Returns:
+        list[Path]: The created files, plain file first.
+    """
+    stem, dot, ext = name.rpartition(".")
+    paths = []
+    for number, content in enumerate(contents):
+        path = folder / (name if number == 0 else f"{stem} ({number}){dot}{ext}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8", newline="")
+        mtime = T0 + number * 10 * 10**9
+        os.utime(path, ns=(mtime, mtime))
+        paths.append(path)
+    return paths
+
+
+def _uncomment_all(path: Path) -> None:
+    """Accept every entry of a flagged file by removing the comment mark from entry lines.
+
+    Args:
+        path: The flagged file.
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    entry = re.compile(r"^# [0-9a-f]{16}  ")
+    path.write_text(
+        "\n".join(line[2:] if entry.match(line) else line for line in lines), encoding="utf-8"
+    )
