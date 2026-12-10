@@ -3,8 +3,8 @@
 Every file the cleanup removes is first copied into a backup folder outside the scanned folder,
 and every action is recorded in that folder's ``manifest.json``. Each file is checked against
 the size, time, and SHA-256 that `check` recorded right before it is touched, so a sync client
-that edits or renumbers files during the run makes the cleanup stop instead of deleting the
-wrong file.
+that edits or renumbers files during the run makes the cleanup skip the group, or stop the run
+once a file of it was deleted, instead of deleting the wrong file.
 """
 
 from __future__ import annotations
@@ -400,7 +400,7 @@ def _clean_group(
 
 
 def _has_deleted(actions: list[dict[str, object]]) -> bool:
-    """Return True once a group has deleted a file, from when a problem stops the run.
+    """Return True once a group has deleted a file; a problem after that stops the run.
 
     Args:
         actions: The group's actions so far.
