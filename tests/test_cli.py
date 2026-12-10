@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from rich.prompt import Confirm
 
 from numbered_copies import copies
 from numbered_copies.cli import app
+from numbered_copies.copies import ScanResult, scan_folder
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 
@@ -223,6 +225,49 @@ def test_clean_skip_flagged_cleans_the_rest(root: Path, tmp_path: Path) -> None:
     assert (root / "good.md").read_text(encoding="utf-8") == "a\nb\n"
 
 
+def test_check_json_report_marks_a_copy_that_changed_during_the_check(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--json` flags the copy, records no state for it, and shows rule 9 red."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    _edit_after_scan(monkeypatch, paths[1], "a\nb\nc\n")
+    report_path = tmp_path / "report.json"
+
+    assert _run("check", root, "--json", report_path) == 2
+
+    (group,) = json.loads(report_path.read_text(encoding="utf-8"))["groups"]
+    plain, changed = group["copies"]
+    assert [plain["changed_during_check"], changed["changed_during_check"]] == [False, True]
+    assert (changed["sha256"], changed["kind"], changed["characters"]) == (None, None, None)
+    assert {r["rule"]: r["status"] for r in group["results"]}[9] == "red"
+
+
+def test_clean_refuses_a_group_that_changed_during_the_check(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A group whose copy changed between the scan and the read is flagged like any other."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    _edit_after_scan(monkeypatch, paths[1], "a\nb\nc\n")
+
+    assert _run("clean", root, "--apply", "--yes", "--backup-dir", tmp_path / "bk") == 2
+    assert all(p.exists() for p in paths)
+
+
+def test_clean_skip_flagged_leaves_a_group_that_changed_during_the_check(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `--skip-flagged` the changed group is left alone and the run still succeeds."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    _edit_after_scan(monkeypatch, paths[1], "a\nb\nc\n")
+
+    code = _run(
+        "clean", root, "--apply", "--yes", "--skip-flagged", "--backup-dir", tmp_path / "bk"
+    )
+
+    assert code == 0
+    assert all(p.exists() for p in paths)
+
+
 def test_folder_must_exist(tmp_path: Path) -> None:
     """A folder that does not exist is a usage error."""
     with pytest.raises(CycloptsError):
@@ -264,6 +309,33 @@ def _ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
         os.utime(path, ns=(mtime, mtime))
         paths.append(path)
     return paths
+
+
+def _edit_after_scan(monkeypatch: pytest.MonkeyPatch, path: Path, content: str) -> None:
+    """Make the CLI's scan be followed by a rewrite of `path`, as if a sync client saved it.
+
+    Args:
+        monkeypatch: Pytest's monkeypatch fixture.
+        path: The file to rewrite, with a new modification time, right after the scan.
+        content: Its new text.
+    """
+
+    def scan_then_edit(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
+        """Scan like the real scan, then rewrite the file.
+
+        Args:
+            root: Folder to scan.
+            exclude_dirs: Folder name patterns to skip.
+
+        Returns:
+            ScanResult: What the scan found before the rewrite.
+        """
+        result = scan_folder(root, exclude_dirs=exclude_dirs)
+        path.write_text(content, encoding="utf-8", newline="")
+        os.utime(path, ns=(T0 + 99 * 10**9, T0 + 99 * 10**9))
+        return result
+
+    monkeypatch.setattr("numbered_copies.cli.scan_folder", scan_then_edit)
 
 
 def _uncomment_all(path: Path) -> None:

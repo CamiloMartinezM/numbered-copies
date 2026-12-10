@@ -48,7 +48,8 @@ RULES: dict[int, str] = {
     6: "(max) is the newest copy",
     7: "The newest copy is the largest",
     8: "No line of another copy is missing from (max)",
-    9: "Safe to act on: every copy readable, (max) not empty, no nested copies",
+    9: "Safe to act on: every copy readable and unchanged during the check, (max) not empty, "
+    "no nested copies",
     10: "Every folder was listed and none is a numbered copy",
 }
 
@@ -148,8 +149,8 @@ def evaluate_group(
 ) -> GroupReport:
     """Evaluate rules 2 to 9 for one group.
 
-    When a copy cannot be stat'ed or read, rule 9 is red and rules 3 to 8 are n/a, because
-    their comparisons would rest on missing data.
+    When a copy cannot be stat'ed or read, or changed during the check, rule 9 is red and rules
+    3 to 8 are n/a, because their comparisons would rest on missing or mixed data.
 
     Args:
         group: The group to judge.
@@ -166,11 +167,16 @@ def evaluate_group(
         for number, copy in group.copies.items()
         if copy.size is None or copy.mtime_ns is None or contents[number].error is not None
     ]
+    changed = [number for number in group.copies if contents[number].changed_during_check]
 
     results = [_ladder_rule(group)]
-    if unreadable:
-        labels = ", ".join(copy_label(n) for n in unreadable)
-        reason = f"not evaluated: {labels} could not be read"
+    if unreadable or changed:
+        reasons = []
+        if unreadable:
+            reasons.append(", ".join(copy_label(n) for n in unreadable) + " could not be read")
+        if changed:
+            reasons.append(", ".join(copy_label(n) for n in changed) + " changed during the check")
+        reason = "not evaluated: " + "; ".join(reasons)
         results += [RuleResult(rule, Status.NA, reason) for rule in (3, 4, 5, 6, 7, 8)]
     else:
         sizes = {n: c.size for n, c in group.copies.items() if c.size is not None}
@@ -184,7 +190,7 @@ def evaluate_group(
             _newest_largest_rule(mtimes, sizes, hashes),
             _lost_lines_rule(kept, contents),
         ]
-    results.append(_safety_rule(group, unreadable))
+    results.append(_safety_rule(group, unreadable, changed))
 
     if accepted:
         results = [
@@ -217,7 +223,10 @@ def check_folder(
     accepted = accepted or {}
     reports = []
     for group in scan.groups:
-        contents = {number: read_content(copy.path) for number, copy in group.copies.items()}
+        contents = {
+            number: read_content(copy.path, scanned_size=copy.size, scanned_mtime_ns=copy.mtime_ns)
+            for number, copy in group.copies.items()
+        }
         reviewed = accepted.get(group.relative_to(scan.root))
         report = evaluate_group(group, contents, accepted=reviewed == fingerprint(contents))
         reports.append(report)
@@ -293,7 +302,7 @@ def write_flagged(report: FolderReport, path: Path) -> int:
         '# "# " in front of its entry, then pass this file to `clean --accept`, which then',
         "# keeps (max) for that group. An entry lapses if the group's files change.",
         "# Careful with groups that have no plain file: they may be distinct documents.",
-        "# Rule 9 (unreadable, empty, or nested copies) cannot be accepted.",
+        "# Rule 9 (unreadable, changed, empty, or nested copies) cannot be accepted.",
         "",
     ]
     for group in flagged:
@@ -598,12 +607,13 @@ def _with_note(detail: str, note: str) -> str:
     return f"{detail}; {note}" if note else detail
 
 
-def _safety_rule(group: Group, unreadable: list[int]) -> RuleResult:
-    """Rule 9: every copy is readable, the kept copy is not empty, and the group is not nested.
+def _safety_rule(group: Group, unreadable: list[int], changed: list[int]) -> RuleResult:
+    """Rule 9: every copy is readable and unchanged, the kept copy is not empty, no nesting.
 
     Args:
         group: The group.
         unreadable: Copy numbers that could not be stat'ed or read.
+        changed: Copy numbers whose size or time differed from the scan, or changed while read.
 
     Returns:
         RuleResult: Red with every reason that applies.
@@ -611,6 +621,8 @@ def _safety_rule(group: Group, unreadable: list[int]) -> RuleResult:
     problems = []
     if unreadable:
         problems.append("could not read " + ", ".join(copy_label(n) for n in unreadable))
+    if changed:
+        problems.append(", ".join(copy_label(n) for n in changed) + " changed during the check")
     if group.kept.size == 0:
         problems.append(f"({group.max_number}) is empty")
     if group.nested:

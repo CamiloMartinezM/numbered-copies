@@ -244,6 +244,74 @@ def test_too_large_middle_copy_is_named_while_the_rest_is_compared(
         assert "(1) too large to compare" in _detail(report, rule)
 
 
+def test_copy_rewritten_after_the_scan_is_red_for_rule_9_and_not_evaluated(
+    tmp_path: Path,
+) -> None:
+    """A copy that changed between the scan and the read stops the group from being judged."""
+    _ladder(tmp_path, "t.md", {0: ("one\n", 0), 1: ("one\ntwo\n", 10)})
+    scan = scan_folder(tmp_path)
+    _ladder(tmp_path, "t.md", {1: ("one\ntwo\nand a much longer new line\n", 20)})
+
+    report = check_folder(scan).groups[0]
+
+    assert _status(report, 9) is Status.RED
+    assert "(1) changed during the check" in _detail(report, 9)
+    assert all(_status(report, rule) is Status.NA for rule in (3, 4, 5, 6, 7, 8))
+    assert "(1) changed during the check" in _detail(report, 3)
+    assert report.verdict is Status.RED
+
+
+def test_copy_with_a_new_time_only_is_changed_during_the_check(tmp_path: Path) -> None:
+    """A different modification time alone, with the same size, counts as a change."""
+    _ladder(tmp_path, "t.md", {0: ("one\n", 0), 1: ("two\n", 10)})
+    scan = scan_folder(tmp_path)
+    _ladder(tmp_path, "t.md", {1: ("two\n", 30)})
+
+    report = check_folder(scan).groups[0]
+
+    assert _status(report, 9) is Status.RED
+
+
+def test_group_that_changed_during_the_check_cannot_be_accepted(tmp_path: Path) -> None:
+    """An accept file lowers red results of rules 2 to 7 only, so rule 9 keeps the group red."""
+    _ladder(tmp_path, "t.md", {0: ("one\n", 0), 1: ("one\ntwo\n", 10)})
+    scan = scan_folder(tmp_path)
+    _ladder(tmp_path, "t.md", {1: ("one\ntwo\nthree\n", 20)})
+    reviewed = {"t.md": fingerprint(check_folder(scan).groups[0].contents)}
+
+    report = check_folder(scan, accepted=reviewed).groups[0]
+
+    assert _status(report, 9) is Status.RED
+    assert report.verdict is Status.RED
+
+
+def test_fresh_check_after_the_change_judges_the_group_normally(tmp_path: Path) -> None:
+    """Scanning again after the change gives the usual results for the new state."""
+    _ladder(tmp_path, "t.md", {0: ("one\n", 0), 1: ("one\ntwo\n", 10)})
+    _ladder(tmp_path, "t.md", {1: ("one\ntwo\nthree\n", 20)})
+
+    report = check_folder(scan_folder(tmp_path)).groups[0]
+
+    assert report.verdict is Status.GREEN
+
+
+def test_unreadable_and_changed_copies_are_both_named_by_rule_9(tmp_path: Path) -> None:
+    """When one copy cannot be read and another changed, rule 9 names both reasons."""
+    _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10), 2: ("abc", 20)})
+    group = _group(tmp_path)
+    contents = {
+        0: FileContent(sha256=None, text=None, error="PermissionError: denied"),
+        1: FileContent(sha256=None, text=None, error=None, changed_during_check=True),
+        2: read_content(group.copies[2].path),
+    }
+
+    report = evaluate_group(group, contents)
+
+    assert "could not read plain" in _detail(report, 9)
+    assert "(1) changed during the check" in _detail(report, 9)
+    assert all(_status(report, rule) is Status.NA for rule in (3, 4, 5, 6, 7, 8))
+
+
 def test_rule1_mixed_max_numbers_yellow(tmp_path: Path) -> None:
     """Different highest copy numbers across groups are a folder-level warning."""
     _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})

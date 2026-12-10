@@ -257,6 +257,59 @@ def test_read_content_names_the_kind_of_each_file(
     assert read_content(tmp_path / "missing.md").kind is None
 
 
+def test_read_content_flags_a_file_that_differs_from_the_scan(tmp_path: Path) -> None:
+    """A size or time other than the scanned one means the file changed during the check."""
+    path = _write(tmp_path / "t.md", "four")
+    stat = path.stat()
+    scanned = {"scanned_size": stat.st_size, "scanned_mtime_ns": stat.st_mtime_ns}
+
+    same = read_content(path, **scanned)
+    other_size = read_content(
+        path, scanned_size=stat.st_size + 1, scanned_mtime_ns=stat.st_mtime_ns
+    )
+    other_time = read_content(
+        path, scanned_size=stat.st_size, scanned_mtime_ns=stat.st_mtime_ns + 1
+    )
+
+    assert not same.changed_during_check
+    assert same.text == "four"
+    assert not read_content(path).changed_during_check  # callers without a scan are unaffected
+    for changed in (other_size, other_time):
+        assert changed.changed_during_check
+        assert (changed.sha256, changed.text, changed.kind, changed.error) == (None,) * 4
+
+
+def test_read_content_flags_a_file_that_changes_during_the_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file saved again while it is read is reported, not hashed as if it were stable."""
+    path = _write(tmp_path / "t.md", "first version\n")
+    stat = path.stat()
+    real_fstat = os.fstat
+    looks: list[int] = []
+
+    def fstat_then_save(fd: int) -> os.stat_result:
+        """Stat an open file, saving a new version first on every look after the first.
+
+        Args:
+            fd: File descriptor of the file being read.
+
+        Returns:
+            os.stat_result: What `os.fstat` returns for `fd`.
+        """
+        if looks:
+            _write(path, "second version, saved while the first was being read\n")
+        looks.append(fd)
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", fstat_then_save)
+
+    content = read_content(path, scanned_size=stat.st_size, scanned_mtime_ns=stat.st_mtime_ns)
+
+    assert content.changed_during_check
+    assert content.sha256 is None
+
+
 def _write(path: Path, content: str | bytes = "x") -> Path:
     """Create `path` (and its parents) with the given content.
 

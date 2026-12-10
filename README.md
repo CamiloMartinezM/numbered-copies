@@ -80,10 +80,12 @@ A group is **clear** with no yellow or red result, **warned** with yellow but no
 | 6 | `(max)` is the newest copy | red; yellow when it shares its time with a copy of different content |
 | 7 | The newest copy is the largest | red; yellow when copies with different content share the newest time |
 | 8 | No line of another copy is missing from `(max)` | yellow |
-| 9 | Safe to act on: every copy readable, `(max)` not empty, no nested copies (`a (1) (1).md`) | red, never acceptable |
+| 9 | Safe to act on: every copy readable and unchanged during the check, `(max)` not empty, no nested copies (`a (1) (1).md`) | red, never acceptable |
 | 10 | Every folder was listed and none is named like a numbered copy | yellow (numbered folders are reported, never cleaned) |
 
 Rules 4, 5 and 8 apply only to files that decode as UTF-8 text (up to 64 MiB, and without a NUL byte, which marks a file as binary) and show n/a otherwise, for example for PDFs; when `(max)` is text and the plain file (rule 4) or another copy (rule 5) is binary, or the other way round, those rules are red. An empty copy counts as neither text nor binary, and a copy above 64 MiB is too large to compare: neither makes these rules red or yellow, and their detail names the copies that were too large. Characters are Unicode code points; lines are compared exactly, ignoring blank lines, so an edited line counts as missing.
+
+A copy whose size or modification time differs from the scan's, or that changes while it is read (a sync client still downloading, an editor saving), *changed during the check*: rule 9 names it, rules 3 to 8 show n/a for that group, and the group cannot be accepted. Run `check` again once the files are stable.
 
 The verdict is red when any group is flagged, yellow when a group is warned or rule 1 or 10 fails, and green otherwise.
 
