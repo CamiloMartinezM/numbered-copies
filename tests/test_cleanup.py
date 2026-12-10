@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -38,6 +39,46 @@ def test_plan_refuses_flagged_without_skip(root: Path) -> None:
         plan_cleanup(_check(root), skip_flagged=False)
 
 
+def test_plan_refusal_suggests_accept_for_groups_that_can_be_accepted(root: Path) -> None:
+    """Groups flagged by rules 2 to 7 can be reviewed and accepted, so the refusal says how."""
+    _ladder(root, "bad.md", ["longer text", "short"])
+
+    with pytest.raises(CleanupRefusedError) as refused:
+        plan_cleanup(_check(root), skip_flagged=False)
+
+    assert "--accept" in str(refused.value)
+    assert "rule 9" not in str(refused.value)
+
+
+def test_plan_refusal_counts_groups_that_fail_rule_9(root: Path) -> None:
+    """With some groups failing rule 9, the refusal suggests --accept and counts those."""
+    _ladder(root, "bad.md", ["longer text", "short"])
+    _ladder(root, "empty.md", ["", ""])
+
+    with pytest.raises(CleanupRefusedError) as refused:
+        plan_cleanup(_check(root), skip_flagged=False)
+
+    message = str(refused.value)
+    assert "--accept" in message
+    assert re.search(r"\b1\b[^.]*rule 9", message)
+
+
+def test_plan_refusal_does_not_suggest_accept_when_every_flagged_group_fails_rule_9(
+    root: Path,
+) -> None:
+    """Nothing can be accepted, so the refusal only offers --skip-flagged."""
+    _ladder(root, "empty.md", ["", ""])
+    _ladder(root, "other.md", ["", ""])
+
+    with pytest.raises(CleanupRefusedError) as refused:
+        plan_cleanup(_check(root), skip_flagged=False)
+
+    message = str(refused.value)
+    assert "--accept" not in message
+    assert "rule 9" in message
+    assert "--skip-flagged" in message
+
+
 def test_plan_skip_flagged_keeps_only_unflagged(root: Path) -> None:
     """With `skip_flagged`, flagged groups are left out and returned separately."""
     _ladder(root, "bad.md", ["longer text", "short"])
@@ -61,6 +102,34 @@ def test_plan_leaves_warned_groups_out_unless_included(root: Path) -> None:
 
     assert sorted(p.target.name for p in default) == ["clear.md", "reviewed.md"]
     assert sorted(p.target.name for p in included) == ["clear.md", "reviewed.md", "warned.md"]
+
+
+def test_plan_leaves_groups_inside_numbered_folders_out_unless_included(root: Path) -> None:
+    """A group in a numbered folder, or below one, is warned, so it is cleaned only on request."""
+    _ladder(root, "clear.md", _growing(2))
+    _ladder(root / "Projects (1)", "f.md", _growing(2))
+    _ladder(root / "Projects (1)" / "sub", "f.md", _growing(2))
+    report = _check(root)
+
+    default, _ = plan_cleanup(report, skip_flagged=False)
+    included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
+
+    assert [p.report.group.relative_to(root) for p in default] == ["clear.md"]
+    assert sorted(p.report.group.relative_to(root) for p in included) == [
+        "Projects (1)/f.md",
+        "Projects (1)/sub/f.md",
+        "clear.md",
+    ]
+
+
+def test_plan_cleans_the_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> None:
+    """When the numbered folder is the scanned folder, its groups are not warned for that."""
+    scanned = tmp_path / "Projects (1)"
+    _ladder(scanned, "f.md", _growing(2))
+
+    planned, _ = plan_cleanup(_check(scanned), skip_flagged=False)
+
+    assert [p.target.name for p in planned] == ["f.md"]
 
 
 def test_plan_orders_deletions_high_to_low(root: Path) -> None:

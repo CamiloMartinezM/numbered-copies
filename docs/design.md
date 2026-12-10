@@ -42,22 +42,26 @@ A group needs two files because a lone numbered name, such as `Holiday (2001).md
 | 4 | `(max)` has at least as many characters as the plain file | red | The same check in characters, which UTF-8 byte counts can hide |
 | 5 | `(max)` has at least as many characters as every other copy | red | As rule 4, against every copy |
 | 6 | `(max)` is the newest copy | red; yellow on a tie with different content | The kept copy should be the latest version |
-| 7 | The newest copy is the largest | red; yellow on an ambiguous newest | The latest version should not be smaller than an older one |
+| 7 | The newest copy is the largest | red; on a tie for the newest time between copies with different content, red when every tied copy is smaller than the largest copy, yellow otherwise | The latest version should not be smaller than an older one. A tie leaves it open which copy is the newest, so it only warns when the choice decides the outcome: when every tied copy is smaller than the largest copy, any choice gives a smaller newest version |
 | 8 | No line of another copy is missing from `(max)` | yellow | Lines that only older copies have would be gone after the cleanup; edits look the same, so this warns rather than blocks |
 | 9 | Every copy is readable, `(max)` is not empty, and no file belongs to two groups | red, never acceptable | Without these, no decision is safe |
-| 10 | Every folder was listed and none is named like a copy | yellow | An unlistable folder makes the report incomplete; numbered folders are out of scope |
+| 10 | Every folder was listed and none is named like a copy | yellow, for the folder and for each group inside a numbered folder | An unlistable folder makes the report incomplete. A numbered folder is often a duplicate of its plain-named sibling, so it is never changed and the groups inside it are warned: they are cleaned only when asked |
 
 Rules 4, 5 and 8 compare UTF-8 text (up to 64 MiB) and are n/a otherwise. If other copies are text but `(max)` is not, rules 4 and 5 are red: a readable note replaced by unreadable bytes must not pass. When a copy cannot be read, rules 3 to 8 are n/a for that group and rule 9 explains why, so no comparison rests on missing data.
+
+Rule 10 judges the folder as a whole and also gives each group whose folder is a numbered folder below the scanned folder, or lies inside one, a yellow result naming the outermost such folder. The scanned folder itself never counts, even if its own name looks numbered. Those groups are warned, so `clean` leaves them out without `--include-warned`. The rule's counts, in the rules table and in the `--json` report, add the folder's own result to one result for each such group.
 
 The folder verdict is the worst result. `check` exits with 0, 1, or 2 for green, yellow, or red, so scripts can stop on red. Rule 10 only counts numbered and unlistable folders in the rules table, so `scan` and `check` also name them, under the summary. `scan` has no rules, and a folder it cannot list leaves groups out of its list without a sign in the table, so it exits 1 then; numbered folders alone do not change its exit code. Reading every copy can take minutes on a streaming drive, so `check` also exits 2 before reading anything when an output path (`--json`, `--write-flagged`) is a folder or has no parent folder: a typo should not cost a whole check.
 
 ## Review and acceptance
 
-A red group needs a person to look at it. `check --write-flagged FILE` writes every flagged group as a commented-out entry, `# <fingerprint>  <relative path>`, after a comment listing its red results. Removing the `# ` accepts the group: `--accept FILE` then treats its red results for rules 2 to 7 as yellow. Rule 9 cannot be accepted.
+A red group needs a person to look at it. `check --write-flagged FILE` writes every flagged group after a comment listing its red results, and a group that can be accepted as a commented-out entry, `# <fingerprint>  <relative path>`. Removing the `# ` accepts the group: `--accept FILE` then treats its red results for rules 2 to 7 as yellow. Rule 9 cannot be accepted: a group that fails it is written as comments only, its reasons and a note that it cannot be accepted, with no entry to uncomment, and the count `check` prints says how many groups were written that way.
 
 - Entries start commented out, so an unedited file accepts nothing.
 - The fingerprint is a hash over every copy number and its content hash. If the group changes after the review, for example when a new copy appears, the acceptance lapses and the tool reports it.
+- An entry is the fingerprint, exactly two spaces (as the tool writes it), and the path to the end of the line, kept exactly as written, so a path that starts or ends with a space still matches its group. Whitespace before the fingerprint is ignored, so removing only the `#` works, and backslashes in the path count as forward slashes.
 - A line that is neither a comment nor a fingerprint and a path is an error, so a typo cannot silently accept or skip a group.
+- An entry written by hand for a group that fails rule 9 does not accept it: the group stays flagged and unaccepted, and `check` names its path as not acceptable, as it names stale entries. `clean` refuses while a group is flagged, and its refusal suggests `--accept` only when some flagged group can be accepted; it also counts the flagged groups that fail rule 9.
 
 ## Cleanup
 

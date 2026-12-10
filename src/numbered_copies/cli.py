@@ -146,7 +146,7 @@ def check(
             are unchanged.
         json_path: Write the full report, with every copy's size, time, and SHA-256, as JSON.
         write_flagged_to: Write the flagged groups as commented-out accept entries, each after
-            a comment saying why.
+            a comment saying why; groups that fail rule 9 cannot be accepted and get no entry.
         diff: Show line differences between the kept copy and the others for warned and
             flagged text groups.
 
@@ -168,8 +168,11 @@ def check(
         )
         _console.print(f"Report written to {escape(str(json_path))}")
     if write_flagged_to is not None:
-        count = write_flagged(report, write_flagged_to)
-        _console.print(f"{count} flagged group(s) written to {escape(str(write_flagged_to))}")
+        count, not_acceptable = write_flagged(report, write_flagged_to)
+        _console.print(
+            f"{count} flagged group(s) written to {escape(str(write_flagged_to))}"
+            + (f"; {not_acceptable} of them cannot be accepted (rule 9)" if not_acceptable else "")
+        )
     return int(report.verdict)
 
 
@@ -317,8 +320,8 @@ def _output_paths_ok(paths: dict[str, Path | None]) -> bool:
 def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) -> FolderReport:
     """Scan `root`, read every copy with a progress bar, and evaluate the rules.
 
-    Accepted paths that match no group, and accepted groups whose copies changed since the
-    review, are reported.
+    Accepted paths that match no group, accepted groups that fail rule 9 (which cannot be
+    accepted), and accepted groups whose copies changed since the review are reported.
 
     Args:
         root: Absolute folder to check.
@@ -336,11 +339,23 @@ def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) 
         )
     groups = {g.group.relative_to(root): g for g in report.groups}
     unknown = sorted(path for path in accepted if path not in groups)
-    stale = sorted(path for path in accepted if path in groups and not groups[path].accepted)
+    unacceptable = sorted(
+        path for path in accepted if path in groups and not groups[path].acceptable
+    )
+    stale = sorted(
+        path
+        for path in accepted
+        if path in groups and groups[path].acceptable and not groups[path].accepted
+    )
     if unknown:
         _console.print(
             f"[yellow]{len(unknown)} accepted path(s) match no group:[/] "
             + ", ".join(escape(path) for path in unknown)
+        )
+    if unacceptable:
+        _console.print(
+            f"[yellow]{len(unacceptable)} accepted group(s) fail rule 9 and cannot be "
+            "accepted:[/] " + ", ".join(escape(path) for path in unacceptable)
         )
     if stale:
         _console.print(

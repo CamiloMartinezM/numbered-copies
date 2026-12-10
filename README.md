@@ -82,12 +82,14 @@ A group is **clear** with no yellow or red result, **warned** with yellow but no
 | 4 | `(max)` has at least as many characters as the plain file | red |
 | 5 | `(max)` has at least as many characters as every other copy | red |
 | 6 | `(max)` is the newest copy | red; yellow when it shares its time with a copy of different content |
-| 7 | The newest copy is the largest | red; yellow when copies with different content share the newest time |
+| 7 | The newest copy is the largest | red; when copies with different content share the newest time, red if every one of them is smaller than the largest copy, yellow otherwise |
 | 8 | No line of another copy is missing from `(max)` | yellow |
 | 9 | Safe to act on: every copy readable, `(max)` not empty, no nested copies (`a (1) (1).md`) | red, never acceptable |
-| 10 | Every folder was listed and none is named like a numbered copy | yellow (numbered folders are reported, never cleaned) |
+| 10 | Every folder was listed and none is named like a numbered copy | yellow (numbered folders are reported, never changed, and each group inside one is warned) |
 
 Rules 4, 5 and 8 apply only to files that decode as UTF-8 text (up to 64 MiB) and show n/a otherwise, for example for PDFs; when other copies are text but `(max)` is not, rules 4 and 5 are red. Characters are Unicode code points; lines are compared exactly, ignoring blank lines, so an edited line counts as missing.
+
+Rule 10 also gives each group inside a numbered folder below the scanned folder, at any depth, a yellow result that names that folder, so `clean` leaves such a group alone unless you pass `--include-warned`. The scanned folder itself does not count, even if its name looks numbered. Rule 10's counts add the folder's own result to one result for each such group.
 
 The verdict is red when any group is flagged, yellow when a group is warned or rule 1 or 10 fails, and green otherwise. A yellow verdict line suggests `--include-warned` only when warned groups exist that the cleanup would leave out; when only rule 1 or 10 is yellow, it says the warning is about the folder and names the rule.
 
@@ -95,9 +97,9 @@ The verdict is red when any group is flagged, yellow when a group is warned or r
 
 A red result means "look before deleting". To clean a flagged group after you have checked it:
 
-1. `check --write-flagged flagged.txt` writes every flagged group as a commented-out entry, `# <fingerprint>  <relative path>`, after a comment with its red results. The fingerprint identifies the exact copies you are looking at.
-2. Look at the groups (`check --diff` shows the line differences) and remove the `# ` in front of the entries you accept. Be careful with groups without a plain file: numbered names without a plain file are often distinct documents.
-3. `clean --accept flagged.txt` treats the accepted groups' red results for rules 2 to 7 as yellow and cleans them. Rule 9 stays red. If a group's files changed after you reviewed it, its fingerprint no longer matches, the acceptance lapses, and the tool says so.
+1. `check --write-flagged flagged.txt` writes every flagged group as a commented-out entry, `# <fingerprint>  <relative path>`, after a comment with its red results. The fingerprint identifies the exact copies you are looking at. A group that fails rule 9 cannot be accepted, so it is written as comments only, with its reasons and a note, and has no entry.
+2. Look at the groups (`check --diff` shows the line differences) and remove the `# ` in front of the entries you accept, leaving the rest of the line as it is (the path is read exactly as written, spaces included). Be careful with groups without a plain file: numbered names without a plain file are often distinct documents.
+3. `clean --accept flagged.txt` treats the accepted groups' red results for rules 2 to 7 as yellow and cleans them. Rule 9 stays red: an entry added by hand for a group that fails it does not accept it, and `check` names the path. If a group's files changed after you reviewed it, its fingerprint no longer matches, the acceptance lapses, and the tool says so.
 
 The kept copy is always `(max)`; to keep a different copy, handle that group by hand.
 

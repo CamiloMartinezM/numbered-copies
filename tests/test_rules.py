@@ -1,6 +1,7 @@
 """Tests for the ten rules, group and folder reports, and accept files."""
 
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from numbered_copies.rules import (
 )
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
+GROWING: dict[int, tuple[str | bytes, int]] = {0: ("a\n", 0), 1: ("a\nb\n", 10)}  # a clear group
 
 
 def test_clear_group_all_green(tmp_path: Path) -> None:
@@ -104,6 +106,54 @@ def test_rule7_newest_not_largest_red(tmp_path: Path) -> None:
     assert _status(report, 7) is Status.RED
 
 
+def test_rule7_tie_where_every_tied_copy_is_smaller_red(tmp_path: Path) -> None:
+    """Whichever tied copy is chosen as the newest, it is smaller than the largest copy."""
+    _ladder(
+        tmp_path,
+        "r.md",
+        {0: ("a much longer older text", 0), 1: ("tiny1", 20), 2: ("tiny2", 20)},
+    )
+
+    report = _evaluate(_group(tmp_path, "r.md"))
+
+    detail = next(r.detail for r in report.results if r.rule == 7)
+    assert _status(report, 7) is Status.RED
+    assert "(1), (2)" in detail
+    assert "24 B" in detail
+
+
+def test_rule7_tie_with_a_tied_copy_as_large_as_the_largest_yellow(tmp_path: Path) -> None:
+    """When the tie decides whether the newest copy is the largest, it is only a warning."""
+    _ladder(tmp_path, "a.md", {0: ("aaaa", 0), 1: ("bbbb", 20), 2: ("cc", 20)})
+    _ladder(tmp_path, "b.md", {0: ("ab", 0), 1: ("a", 20), 2: ("abc", 20)})
+
+    equal = _evaluate(_group(tmp_path, "a.md"))  # (1) is as large as plain
+    largest = _evaluate(_group(tmp_path, "b.md"))  # (2) is the largest copy
+
+    assert _status(equal, 7) is Status.YELLOW
+    assert _status(largest, 7) is Status.YELLOW
+
+
+def test_rule7_tie_with_identical_content_is_judged_as_without_a_tie(tmp_path: Path) -> None:
+    """Tied copies with the same content count as one newest copy, smaller than the plain file."""
+    _ladder(tmp_path, "a.md", {0: ("a longer older text", 0), 1: ("tiny", 20), 2: ("tiny", 20)})
+
+    detail = next(r.detail for r in _evaluate(_group(tmp_path)).results if r.rule == 7)
+
+    assert detail.startswith("newest (2) has 4 B")
+
+
+def test_rule7_tie_stays_acceptable(tmp_path: Path) -> None:
+    """A reviewed group with a red rule 7 on a tie counts as yellow."""
+    _ladder(tmp_path, "r.md", {0: ("a much longer older text", 0), 1: ("t1", 20), 2: ("t2", 20)})
+
+    report = _evaluate(_group(tmp_path, "r.md"), accepted=True)
+
+    detail = next(r.detail for r in report.results if r.rule == 7)
+    assert _status(report, 7) is Status.YELLOW
+    assert detail.startswith("accepted after review")
+
+
 def test_rule8_lost_lines_yellow(tmp_path: Path) -> None:
     """A line found only in an older copy is a warning."""
     _ladder(tmp_path, "a.md", {0: ("a\nb\n", 0), 1: ("a\nc\nd\n", 10)})
@@ -180,6 +230,51 @@ def test_rule10_numbered_dir_yellow(tmp_path: Path) -> None:
     assert report.verdict is Status.YELLOW
 
 
+def test_rule10_warns_groups_inside_numbered_folders(tmp_path: Path) -> None:
+    """A group in a numbered folder, or deeper inside one, is warned and the result names it."""
+    _ladder(tmp_path / "Projects (1)", "f.md", GROWING)
+    _ladder(tmp_path / "Projects (1)" / "sub", "f.md", GROWING)
+    _ladder(tmp_path / "docs" / "Notes (2)" / "deep", "g.md", GROWING)
+    _ladder(tmp_path, "plain.md", GROWING)
+
+    report = check_folder(scan_folder(tmp_path))
+
+    by_path = {g.group.relative_to(tmp_path): g for g in report.groups}
+    details = {path: [r.detail for r in g.results if r.rule == 10] for path, g in by_path.items()}
+    assert len(details["Projects (1)/f.md"]) == 1
+    assert "Projects (1)" in details["Projects (1)/f.md"][0]
+    assert "Projects (1)" in details["Projects (1)/sub/f.md"][0]
+    assert "docs/Notes (2)" in details["docs/Notes (2)/deep/g.md"][0]
+    for path in ("Projects (1)/f.md", "Projects (1)/sub/f.md", "docs/Notes (2)/deep/g.md"):
+        assert _status(by_path[path], 10) is Status.YELLOW
+        assert by_path[path].verdict is Status.YELLOW
+    # A group outside numbered folders has the results it always had.
+    assert [r.rule for r in by_path["plain.md"].results] == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert by_path["plain.md"].verdict is Status.GREEN
+
+
+def test_rule10_does_not_warn_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> None:
+    """The scanned folder itself never counts, even if its own name looks numbered."""
+    _ladder(tmp_path / "Projects (1)", "f.md", {0: ("a\n", 0), 1: ("a\nb\n", 10)})
+
+    report = check_folder(scan_folder(tmp_path / "Projects (1)"))
+
+    assert [r.rule for r in report.groups[0].results] == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert report.verdict is Status.GREEN
+
+
+def test_rule10_counts_the_folder_result_and_each_warned_group(tmp_path: Path) -> None:
+    """Rule 10 counts the folder's own result and one for each group in a numbered folder."""
+    _ladder(tmp_path / "Projects (1)", "f.md", GROWING)
+    _ladder(tmp_path / "Projects (1)", "g.md", GROWING)
+    _ladder(tmp_path, "plain.md", GROWING)
+
+    report = check_folder(scan_folder(tmp_path))
+
+    assert report.rule_counts()[10] == {Status.YELLOW: 3}
+    assert report.rule_counts()[2] == {Status.GREEN: 3}
+
+
 def test_accepted_group_downgrades_rules_2_to_7_not_9(tmp_path: Path) -> None:
     """Accepting a reviewed group turns its red rules 2-7 yellow but keeps rule 9 red."""
     _ladder(tmp_path, "a.md", {0: ("longer text", 0), 1: ("short", 10)})
@@ -194,6 +289,8 @@ def test_accepted_group_downgrades_rules_2_to_7_not_9(tmp_path: Path) -> None:
     assert smaller.verdict is Status.YELLOW
     assert _status(nested, 9) is Status.RED
     assert nested.verdict is Status.RED
+    assert smaller.accepted
+    assert not nested.accepted
 
 
 def test_folder_verdict_and_counts(tmp_path: Path) -> None:
@@ -215,9 +312,9 @@ def test_write_flagged_starts_every_entry_commented_out(tmp_path: Path) -> None:
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    count = write_flagged(report, flagged_file)
+    counts = write_flagged(report, flagged_file)
 
-    assert count == 2
+    assert counts == (2, 0)
     assert read_accept_file(flagged_file) == {}
 
 
@@ -240,6 +337,50 @@ def test_accept_file_round_trip(tmp_path: Path) -> None:
     assert next(g for g in rechecked.groups if g.group.plain_name == "bad.md").accepted
 
 
+def test_write_flagged_writes_rule_9_groups_as_comments_only(tmp_path: Path) -> None:
+    """A group that fails rule 9 gets its reasons and a note, but no entry to uncomment."""
+    _ladder(tmp_path, "e.md", {0: ("", 0), 1: ("", 10)})
+    _ladder(tmp_path, "bad.md", {0: ("longer text", 0), 1: ("short", 10)})
+    report = check_folder(scan_folder(tmp_path))
+    flagged_file = tmp_path / "flagged.txt"
+
+    counts = write_flagged(report, flagged_file)
+    text = flagged_file.read_text(encoding="utf-8")
+    flagged_file.write_text(re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", "", text), encoding="utf-8")
+
+    empty = next(g for g in report.groups if g.group.plain_name == "e.md")
+    bad = next(g for g in report.groups if g.group.plain_name == "bad.md")
+    assert counts == (2, 1)
+    assert "rule 9: (1) is empty" in text
+    assert re.search(r"cannot be accepted.*e\.md", text)
+    assert fingerprint(empty.contents) not in text
+    assert read_accept_file(flagged_file) == {"bad.md": fingerprint(bad.contents)}
+
+
+def test_hand_written_entry_does_not_accept_a_group_that_fails_rule_9(tmp_path: Path) -> None:
+    """An entry typed in for a group that fails rule 9 leaves it unaccepted, flagged, and named."""
+    _ladder(tmp_path, "e.md", {0: ("", 0), 1: ("", 10)})
+    first = check_folder(scan_folder(tmp_path))
+    entry = {"e.md": fingerprint(first.groups[0].contents)}
+
+    rechecked = check_folder(scan_folder(tmp_path), accepted=entry)
+
+    (group,) = rechecked.groups
+    assert not group.accepted
+    assert not group.acceptable
+    assert group.verdict is Status.RED
+    assert rechecked.verdict is Status.RED
+
+
+def test_group_is_acceptable_unless_it_fails_rule_9(tmp_path: Path) -> None:
+    """Only a red rule 9 makes a flagged group impossible to accept."""
+    _ladder(tmp_path, "bad.md", {0: ("longer text", 0), 1: ("short", 10)})
+    _ladder(tmp_path, "e.md", {0: ("", 0), 1: ("", 10)})
+
+    assert _evaluate(_group(tmp_path, "bad.md")).acceptable
+    assert not _evaluate(_group(tmp_path, "e.md")).acceptable
+
+
 def test_acceptance_is_tied_to_the_reviewed_copies(tmp_path: Path) -> None:
     """A group that changed after review (here a new copy) is no longer accepted."""
     _ladder(tmp_path, "a.md", {0: ("longer text", 0), 1: ("short", 10)})
@@ -259,6 +400,44 @@ def test_accept_file_rejects_entries_without_fingerprint(tmp_path: Path) -> None
     accept_file.write_text("# comment\n\nsub\\other.md\n", encoding="utf-8")
 
     with pytest.raises(ValueError, match="line 3"):
+        read_accept_file(accept_file)
+
+
+def test_accept_file_keeps_paths_exactly_as_written(tmp_path: Path) -> None:
+    """Spaces at either end of a path belong to the path; spaces before the fingerprint do not."""
+    fp = "0123456789abcdef"
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_text(
+        f"# comment\n\n   # indented comment\n{fp}  docs/ends with space.md \n"
+        f"{fp}   lead.md\n {fp}  docs/a.md\n\t{fp}  sub\\b.md\r\n",
+        encoding="utf-8",
+    )
+
+    assert read_accept_file(accept_file) == {
+        "docs/ends with space.md ": fp,
+        " lead.md": fp,
+        "docs/a.md": fp,
+        "sub/b.md": fp,
+    }
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "0123456789abcdef docs/a.md",  # one space, not the two write_flagged writes
+        "0123456789abcdef\tdocs/a.md",
+        "0123456789abcdef  ",  # no path
+        "0123456789abcdef      ",  # only spaces
+        "0123456789abcde  docs/a.md",  # 15 digits
+        "0123456789ABCDEF  docs/a.md",  # not lower-case hex
+    ],
+)
+def test_accept_file_rejects_malformed_lines_with_their_number(tmp_path: Path, line: str) -> None:
+    """A line that is not a comment or `<fingerprint>  <path>` is an error naming its line."""
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_text(f"# comment\n{line}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="line 2"):
         read_accept_file(accept_file)
 
 

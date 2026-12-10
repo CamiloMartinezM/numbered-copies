@@ -1,9 +1,10 @@
 """The ten rules that decide whether a group's highest-numbered copy is clearly the one to keep.
 
-Rules 2 to 9 judge one group and rules 1 and 10 judge the whole folder. Each result is green
-(fine), yellow (a warning), red (do not proceed), or n/a (the rule does not apply, such as a
-character count for a PDF). A group is *clear* with no yellow or red, *warned* with yellow but
-no red, and *flagged* with any red.
+Rules 2 to 9 judge one group and rules 1 and 10 judge the whole folder; rule 10 also gives a
+group inside a numbered folder a result of its own. Each result is green (fine), yellow (a
+warning), red (do not proceed), or n/a (the rule does not apply, such as a character count for
+a PDF). A group is *clear* with no yellow or red, *warned* with yellow but no red, and
+*flagged* with any red.
 """
 
 from __future__ import annotations
@@ -13,11 +14,11 @@ import hashlib
 import itertools
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from numbered_copies.copies import FileContent, Group, ScanResult, read_content
+from numbered_copies.copies import FileContent, Group, ScanResult, parse_copy_name, read_content
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -55,8 +56,10 @@ RULES: dict[int, str] = {
 # Rules whose red result turns yellow once the user has reviewed and accepted the group.
 ACCEPTABLE_RULES = frozenset({2, 3, 4, 5, 6, 7})
 
-# An accept-file entry: the reviewed group's fingerprint, two spaces, its relative path.
-_ACCEPT_ENTRY = re.compile(r"^(?P<fingerprint>[0-9a-f]{16})\s+(?P<path>\S.*)$")
+# An accept-file entry: the reviewed group's fingerprint, exactly two spaces, and its relative
+# path to the end of the line, with any spaces it starts or ends with. Whitespace before the
+# fingerprint is ignored, and the path needs at least one character that is not whitespace.
+_ACCEPT_ENTRY = re.compile(r"^\s*(?P<fingerprint>[0-9a-f]{16}) {2}(?P<path>.*\S.*)$")
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -92,8 +95,10 @@ class GroupReport:
     Attributes:
         group: The group.
         contents: What reading each copy gave, keyed by copy number.
-        results: Results of rules 2 to 9, in rule order.
-        accepted: Whether the user accepted the group after reviewing it.
+        results: Results of rules 2 to 9, in rule order, then rule 10 when the group lies inside
+            a numbered folder below the scanned folder.
+        accepted: Whether the user accepted the group after reviewing it. Never true for a
+            group that fails rule 9.
     """
 
     group: Group
@@ -105,6 +110,11 @@ class GroupReport:
     def verdict(self) -> Status:
         """Worst status among the results: green (clear), yellow (warned), or red (flagged)."""
         return max([Status.GREEN, *(r.status for r in self.results)])
+
+    @property
+    def acceptable(self) -> bool:
+        """Whether a review could accept this group: False when it fails rule 9."""
+        return not _fails_rule_9(self.results)
 
 
 @dataclass(frozen=True)
@@ -129,6 +139,9 @@ class FolderReport:
 
     def rule_counts(self) -> dict[int, dict[Status, int]]:
         """Count each rule's statuses over the folder (rules 1 and 10) or the groups.
+
+        Rule 10 counts the folder's own result plus one result for each group inside a
+        numbered folder.
 
         Returns:
             dict[int, dict[Status, int]]: For every rule number, the statuses that occurred
@@ -155,7 +168,8 @@ def evaluate_group(
         group: The group to judge.
         contents: What reading each copy gave, keyed by copy number.
         accepted: Whether the user reviewed and accepted the group; its red results for rules
-            2 to 7 then count as yellow.
+            2 to 7 then count as yellow. Ignored for a group that fails rule 9, which cannot
+            be accepted.
 
     Returns:
         GroupReport: The results in rule order.
@@ -187,6 +201,7 @@ def evaluate_group(
         ]
     results.append(_safety_rule(group, unreadable))
 
+    accepted = accepted and not _fails_rule_9(results)
     if accepted:
         results = [
             RuleResult(r.rule, Status.YELLOW, f"accepted after review: {r.detail}")
@@ -205,6 +220,9 @@ def check_folder(
 ) -> FolderReport:
     """Read every copy of every group and evaluate all ten rules.
 
+    A group inside a numbered folder below the scanned folder also gets a yellow rule 10
+    result naming that folder, so it counts as warned.
+
     Args:
         scan: The scan to judge.
         accepted: Groups the user reviewed and accepted: relative path (as in
@@ -221,6 +239,9 @@ def check_folder(
         contents = {number: read_content(copy.path) for number, copy in group.copies.items()}
         reviewed = accepted.get(group.relative_to(scan.root))
         report = evaluate_group(group, contents, accepted=reviewed == fingerprint(contents))
+        in_numbered_folder = _numbered_folder_rule(group, scan.root)
+        if in_numbered_folder is not None:
+            report = replace(report, results=[*report.results, in_numbered_folder])
         reports.append(report)
         if on_group is not None:
             on_group(report)
@@ -243,9 +264,11 @@ def fingerprint(contents: Mapping[int, FileContent]) -> str:
 def read_accept_file(path: Path) -> dict[str, str]:
     """Read the groups a user accepted after review.
 
-    Each entry is the group's fingerprint, two spaces, and its path relative to the scanned
-    folder, as `write_flagged` writes it (backslashes count as forward slashes). Blank lines
-    and lines starting with ``#`` are ignored.
+    Each entry is the group's fingerprint, exactly two spaces, and its path relative to the
+    scanned folder, as `write_flagged` writes it (backslashes count as forward slashes). The
+    path is kept exactly as written up to the end of the line, including spaces at either end.
+    Whitespace before the fingerprint, blank lines, and lines starting with ``#`` (after
+    optional whitespace) are ignored.
 
     Args:
         path: The accept file.
@@ -262,29 +285,31 @@ def read_accept_file(path: Path) -> dict[str, str]:
         text = line.strip()
         if not text or text.startswith("#"):
             continue
-        match = _ACCEPT_ENTRY.match(text)
+        match = _ACCEPT_ENTRY.match(line)
         if match is None:
             raise ValueError(
                 f"{path}, line {number}: expected '<fingerprint>  <path>' as written by "
-                f"check --write-flagged, got {text!r}"
+                f"check --write-flagged, got {line!r}"
             )
         entries[match["path"].replace("\\", "/")] = match["fingerprint"]
     return entries
 
 
-def write_flagged(report: FolderReport, path: Path) -> int:
+def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
     """Write every flagged group as a commented-out accept entry, after a comment saying why.
 
     Accepting is opt-in: the user removes the ``# `` in front of the entries of the groups
     they reviewed. Each entry carries the group's fingerprint, so an acceptance lapses if the
-    group changes afterwards.
+    group changes afterwards. A group that fails rule 9 cannot be accepted, so it is written
+    as comments only, with its reasons and a note, and has no entry.
 
     Args:
         report: The folder report.
         path: File to write.
 
     Returns:
-        int: Number of flagged groups written.
+        tuple[int, int]: Number of flagged groups written, and how many of them cannot be
+            accepted because they fail rule 9.
     """
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     lines = [
@@ -294,16 +319,20 @@ def write_flagged(report: FolderReport, path: Path) -> int:
         '# "# " in front of its entry, then pass this file to `clean --accept`, which then',
         "# keeps (max) for that group. An entry lapses if the group's files change.",
         "# Careful with groups that have no plain file: they may be distinct documents.",
-        "# Rule 9 (unreadable, empty, or nested copies) cannot be accepted.",
+        "# Rule 9 (unreadable, empty, or nested copies) cannot be accepted: such groups are",
+        "# listed without an entry.",
         "",
     ]
     for group in flagged:
         reasons = [f"rule {r.rule}: {r.detail}" for r in group.results if r.status is Status.RED]
         lines.append("# " + "; ".join(reasons))
         relative = group.group.relative_to(report.scan.root)
-        lines.append(f"# {fingerprint(group.contents)}  {relative}")
+        if group.acceptable:
+            lines.append(f"# {fingerprint(group.contents)}  {relative}")
+        else:
+            lines.append(f"# cannot be accepted (rule 9), so it has no entry: {relative}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return len(flagged)
+    return len(flagged), sum(not group.acceptable for group in flagged)
 
 
 def copy_label(number: int) -> str:
@@ -481,18 +510,27 @@ def _newest_largest_rule(
         hashes: SHA-256 per copy number.
 
     Returns:
-        RuleResult: Red when the newest copy is smaller than another; yellow when copies with
-            different content share the newest time.
+        RuleResult: Red when the newest copy is smaller than another. When copies with
+            different content share the newest time, red if every one of them is smaller than
+            the largest copy (whichever is chosen, the newest version is smaller), yellow if
+            one is as large as the largest copy, so the tie decides the outcome.
     """
     newest_time = max(mtimes.values())
     newest = [n for n, t in mtimes.items() if t == newest_time]
+    largest = max(sizes, key=lambda n: (sizes[n], n))
     if len({hashes[n] for n in newest}) > 1:
         labels = ", ".join(copy_label(n) for n in newest)
+        if all(sizes[n] < sizes[largest] for n in newest):
+            return RuleResult(
+                7,
+                Status.RED,
+                f"{labels} share the newest time with different content and are all smaller "
+                f"than the largest copy, {copy_label(largest)} with {sizes[largest]:,} B",
+            )
         return RuleResult(
             7, Status.YELLOW, f"{labels} share the newest time with different content"
         )
     newest_number = max(newest)
-    largest = max(sizes, key=lambda n: (sizes[n], n))
     if sizes[largest] > sizes[newest_number]:
         return RuleResult(
             7,
@@ -559,6 +597,18 @@ def _safety_rule(group: Group, unreadable: list[int]) -> RuleResult:
     return RuleResult(9, Status.GREEN, "readable, not empty, not nested")
 
 
+def _fails_rule_9(results: list[RuleResult]) -> bool:
+    """Return True when the rule 9 result in `results` is red, which no review can accept.
+
+    Args:
+        results: A group's results.
+
+    Returns:
+        bool: Whether the group fails rule 9, whatever the reason.
+    """
+    return any(r.rule == 9 and r.status is Status.RED for r in results)
+
+
 def _same_max_rule(scan: ScanResult) -> RuleResult:
     """Rule 1: every group has the same highest copy number.
 
@@ -579,6 +629,28 @@ def _same_max_rule(scan: ScanResult) -> RuleResult:
         for number, count in sorted(counts.items())
     )
     return RuleResult(1, Status.YELLOW, f"highest copy {distribution}")
+
+
+def _numbered_folder_rule(group: Group, root: Path) -> RuleResult | None:
+    """Rule 10 for one group: yellow when it lies inside a numbered folder below `root`.
+
+    A numbered folder is often a duplicate of its plain-named sibling, so what it holds gets
+    the same caution. The scanned folder itself never counts, even if its name looks numbered.
+
+    Args:
+        group: The group.
+        root: The scanned folder.
+
+    Returns:
+        RuleResult | None: Yellow, naming the outermost numbered folder as a path relative to
+            `root`; None when no folder between `root` and the group is numbered.
+    """
+    parts = group.folder.relative_to(root).parts
+    for depth, part in enumerate(parts, start=1):
+        if parse_copy_name(part) is not None:
+            folder = "/".join(parts[:depth])
+            return RuleResult(10, Status.YELLOW, f"inside the numbered folder {folder}")
+    return None
 
 
 def _folders_rule(scan: ScanResult) -> RuleResult:

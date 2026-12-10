@@ -12,7 +12,8 @@ from rich.prompt import Confirm
 
 from numbered_copies import cli
 from numbered_copies.cli import app
-from numbered_copies.rules import format_time
+from numbered_copies.copies import scan_folder
+from numbered_copies.rules import check_folder, fingerprint, format_time
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 # Local time to the minute; the seconds are exact in every time zone (offsets are whole minutes).
@@ -313,6 +314,56 @@ def test_check_write_flagged_then_clean_accept(root: Path, tmp_path: Path) -> No
     assert (root / "a.md").read_text(encoding="utf-8") == "short"
 
 
+def test_accept_file_round_trip_for_names_with_a_leading_space(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A path that starts with a space is written and read back as it is, so it is accepted."""
+    _ladder(root, " lead.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    capsys.readouterr()
+
+    code = _run("check", root, "--accept", flagged)
+
+    assert code == 1  # accepted: the red rule 3 counts as yellow
+    assert "match no group" not in capsys.readouterr().out
+
+
+def test_check_write_flagged_says_which_groups_cannot_be_accepted(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The count of written groups separates the ones that fail rule 9."""
+    _ladder(root, "e.md", ["", ""])
+    _ladder(root, "bad.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+
+    assert _run("check", root, "--write-flagged", flagged) == 2
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "2 flagged group(s) written" in out
+    assert "1 of them cannot be accepted (rule 9)" in out
+
+
+def test_check_names_accepted_paths_of_groups_that_fail_rule_9(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry added by hand for such a group is reported, and the group stays flagged."""
+    _ladder(root, "e.md", ["", ""])
+    flagged = tmp_path / "flagged.txt"
+    group = check_folder(scan_folder(root)).groups[0]
+    flagged.write_text(f"{fingerprint(group.contents)}  e.md\n", encoding="utf-8")
+
+    code = _run("check", root, "--accept", flagged)
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "fail rule 9 and cannot be accepted: e.md" in out
+    assert "changed since" not in out
+    assert _run("clean", root, "--accept", flagged, "--apply", "--yes") == 2
+    assert (root / "e (1).md").exists()
+
+
 def test_check_reports_stale_acceptance(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -440,6 +491,52 @@ def test_yellow_verdict_does_not_suggest_include_warned_for_accepted_groups(
     verdict = _verdict(capsys.readouterr().out)
     assert "YELLOW" in verdict
     assert "--include-warned" not in verdict
+
+
+def test_clean_leaves_groups_inside_numbered_folders_unless_included(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Such a group is listed as warned and left alone; `--include-warned` cleans it."""
+    _ladder(root / "Projects (1)", "f.md", ["a\n", "a\nb\n"])
+    _ladder(root / "Projects (1)" / "sub", "f.md", ["a\n", "a\nb\n"])
+
+    assert _run("clean", root) == 0
+    out = " ".join(capsys.readouterr().out.split())
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", tmp_path / "bk1")
+    left_alone = sorted(p.name for p in (root / "Projects (1)").iterdir())
+    included = _run(
+        "clean", root, "--apply", "--yes", "--include-warned", "--backup-dir", tmp_path / "bk2"
+    )
+
+    assert "Warned groups (2)" in out
+    assert "Projects (1)/f.md" in out
+    assert "Nothing to clean." in out
+    assert code == 0
+    assert left_alone == ["f (1).md", "f.md", "sub"]
+    assert included == 0
+    assert sorted(p.name for p in (root / "Projects (1)").iterdir()) == ["f.md", "sub"]
+    assert sorted(p.name for p in (root / "Projects (1)" / "sub").iterdir()) == ["f.md"]
+
+
+def test_check_json_report_has_a_rule_10_result_for_groups_in_numbered_folders(
+    root: Path, tmp_path: Path
+) -> None:
+    """`--json` gives those groups a yellow rule 10 result and counts it with the folder's."""
+    _ladder(root / "Projects (1)", "f.md", ["a\n", "a\nb\n"])
+    _ladder(root, "c.md", ["a\n", "a\nb\n"])
+    report_path = tmp_path / "report.json"
+
+    assert _run("check", root, "--json", report_path) == 1
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    groups = {g["group"]: g for g in report["groups"]}
+    warned = groups["Projects (1)/f.md"]
+    (rule_10,) = (r for r in warned["results"] if r["rule"] == 10)
+    assert rule_10["status"] == "yellow"
+    assert "Projects (1)" in rule_10["detail"]
+    assert warned["verdict"] == "yellow"
+    assert {r["rule"] for r in groups["c.md"]["results"]} == set(range(2, 10))
+    assert next(r for r in report["rules"] if r["rule"] == 10)["counts"] == {"yellow": 2}
 
 
 def test_diff_keeps_latex_backslashes(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
