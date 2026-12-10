@@ -50,7 +50,7 @@ RULES: dict[int, str] = {
     7: "The newest copy is the largest",
     8: "No line of another copy is missing from (max)",
     9: "Safe to act on: every copy readable and unchanged during the check, (max) not empty, "
-    "no nested copies",
+    "no nested copies, one file per copy number",
     10: "Every folder was listed and none is a numbered copy",
 }
 
@@ -327,8 +327,8 @@ def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
         '# "# " in front of its entry, then pass this file to `clean --accept`, which then',
         "# keeps (max) for that group. An entry lapses if the group's files change.",
         "# Careful with groups that have no plain file: they may be distinct documents.",
-        "# Rule 9 (unreadable, changed, empty, or nested copies) cannot be accepted: such",
-        "# groups are listed without an entry.",
+        "# Rule 9 (unreadable, changed, empty, or nested copies, or two files for one copy",
+        "# number) cannot be accepted: such groups are listed without an entry.",
         "",
     ]
     for group in flagged:
@@ -651,7 +651,7 @@ def _with_note(detail: str, note: str) -> str:
 
 
 def _safety_rule(group: Group, unreadable: list[int], changed: list[int]) -> RuleResult:
-    """Rule 9: every copy is readable and unchanged, the kept copy is not empty, no nesting.
+    """Rule 9: copies readable and unchanged, (max) not empty, no nesting, no shared number.
 
     Args:
         group: The group.

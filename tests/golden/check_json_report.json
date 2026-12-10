@@ -69,7 +69,7 @@
     },
     {
       "rule": 9,
-      "title": "Safe to act on: every copy readable and unchanged during the check, (max) not empty, no nested copies",
+      "title": "Safe to act on: every copy readable and unchanged during the check, (max) not empty, no nested copies, one file per copy number",
       "counts": {
         "green": 5
       }
