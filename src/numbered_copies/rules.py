@@ -1,9 +1,10 @@
 """The ten rules that decide whether a group's highest-numbered copy is clearly the one to keep.
 
-Rules 2 to 9 judge one group and rules 1 and 10 judge the whole folder. Each result is green
-(fine), yellow (a warning), red (do not proceed), or n/a (the rule does not apply, such as a
-character count for a PDF). A group is *clear* with no yellow or red, *warned* with yellow but
-no red, and *flagged* with any red.
+Rules 2 to 9 judge one group and rules 1 and 10 judge the whole folder; rule 10 also gives a
+group inside a numbered folder a result of its own. Each result is green (fine), yellow (a
+warning), red (do not proceed), or n/a (the rule does not apply, such as a character count for
+a PDF). A group is *clear* with no yellow or red, *warned* with yellow but no red, and
+*flagged* with any red.
 """
 
 from __future__ import annotations
@@ -13,11 +14,11 @@ import hashlib
 import itertools
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from numbered_copies.copies import FileContent, Group, ScanResult, read_content
+from numbered_copies.copies import FileContent, Group, ScanResult, parse_copy_name, read_content
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -94,7 +95,8 @@ class GroupReport:
     Attributes:
         group: The group.
         contents: What reading each copy gave, keyed by copy number.
-        results: Results of rules 2 to 9, in rule order.
+        results: Results of rules 2 to 9, in rule order, then rule 10 when the group lies inside
+            a numbered folder below the scanned folder.
         accepted: Whether the user accepted the group after reviewing it. Never true for a
             group that fails rule 9.
     """
@@ -137,6 +139,9 @@ class FolderReport:
 
     def rule_counts(self) -> dict[int, dict[Status, int]]:
         """Count each rule's statuses over the folder (rules 1 and 10) or the groups.
+
+        Rule 10 counts the folder's own result plus one result for each group inside a
+        numbered folder.
 
         Returns:
             dict[int, dict[Status, int]]: For every rule number, the statuses that occurred
@@ -215,6 +220,9 @@ def check_folder(
 ) -> FolderReport:
     """Read every copy of every group and evaluate all ten rules.
 
+    A group inside a numbered folder below the scanned folder also gets a yellow rule 10
+    result naming that folder, so it counts as warned.
+
     Args:
         scan: The scan to judge.
         accepted: Groups the user reviewed and accepted: relative path (as in
@@ -231,6 +239,9 @@ def check_folder(
         contents = {number: read_content(copy.path) for number, copy in group.copies.items()}
         reviewed = accepted.get(group.relative_to(scan.root))
         report = evaluate_group(group, contents, accepted=reviewed == fingerprint(contents))
+        in_numbered_folder = _numbered_folder_rule(group, scan.root)
+        if in_numbered_folder is not None:
+            report = replace(report, results=[*report.results, in_numbered_folder])
         reports.append(report)
         if on_group is not None:
             on_group(report)
@@ -618,6 +629,28 @@ def _same_max_rule(scan: ScanResult) -> RuleResult:
         for number, count in sorted(counts.items())
     )
     return RuleResult(1, Status.YELLOW, f"highest copy {distribution}")
+
+
+def _numbered_folder_rule(group: Group, root: Path) -> RuleResult | None:
+    """Rule 10 for one group: yellow when it lies inside a numbered folder below `root`.
+
+    A numbered folder is often a duplicate of its plain-named sibling, so what it holds gets
+    the same caution. The scanned folder itself never counts, even if its name looks numbered.
+
+    Args:
+        group: The group.
+        root: The scanned folder.
+
+    Returns:
+        RuleResult | None: Yellow, naming the outermost numbered folder as a path relative to
+            `root`; None when no folder between `root` and the group is numbered.
+    """
+    parts = group.folder.relative_to(root).parts
+    for depth, part in enumerate(parts, start=1):
+        if parse_copy_name(part) is not None:
+            folder = "/".join(parts[:depth])
+            return RuleResult(10, Status.YELLOW, f"inside the numbered folder {folder}")
+    return None
 
 
 def _folders_rule(scan: ScanResult) -> RuleResult:

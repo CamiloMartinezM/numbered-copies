@@ -45,9 +45,11 @@ A group needs two files because a lone numbered name, such as `Holiday (2001).md
 | 7 | The newest copy is the largest | red; on a tie for the newest time between copies with different content, red when every tied copy is smaller than the largest copy, yellow otherwise | The latest version should not be smaller than an older one. A tie leaves it open which copy is the newest, so it only warns when the choice decides the outcome: when every tied copy is smaller than the largest copy, any choice gives a smaller newest version |
 | 8 | No line of another copy is missing from `(max)` | yellow | Lines that only older copies have would be gone after the cleanup; edits look the same, so this warns rather than blocks |
 | 9 | Every copy is readable, `(max)` is not empty, and no file belongs to two groups | red, never acceptable | Without these, no decision is safe |
-| 10 | Every folder was listed and none is named like a copy | yellow | An unlistable folder makes the report incomplete; numbered folders are out of scope |
+| 10 | Every folder was listed and none is named like a copy | yellow, for the folder and for each group inside a numbered folder | An unlistable folder makes the report incomplete. A numbered folder is often a duplicate of its plain-named sibling, so it is never changed and the groups inside it are warned: they are cleaned only when asked |
 
 Rules 4, 5 and 8 compare UTF-8 text (up to 64 MiB) and are n/a otherwise. If other copies are text but `(max)` is not, rules 4 and 5 are red: a readable note replaced by unreadable bytes must not pass. When a copy cannot be read, rules 3 to 8 are n/a for that group and rule 9 explains why, so no comparison rests on missing data.
+
+Rule 10 judges the folder as a whole and also gives each group whose folder is a numbered folder below the scanned folder, or lies inside one, a yellow result naming the outermost such folder. The scanned folder itself never counts, even if its own name looks numbered. Those groups are warned, so `clean` leaves them out without `--include-warned`. The rule's counts, in the rules table and in the `--json` report, add the folder's own result to one result for each such group.
 
 The folder verdict is the worst result. `check` exits with 0, 1, or 2 for green, yellow, or red, so scripts can stop on red.
 

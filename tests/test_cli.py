@@ -193,6 +193,52 @@ def test_clean_leaves_warned_groups_unless_included(root: Path, tmp_path: Path) 
     assert sorted(p.name for p in root.iterdir()) == ["c.md", "w.md"]
 
 
+def test_clean_leaves_groups_inside_numbered_folders_unless_included(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Such a group is listed as warned and left alone; `--include-warned` cleans it."""
+    _ladder(root / "Projects (1)", "f.md", ["a\n", "a\nb\n"])
+    _ladder(root / "Projects (1)" / "sub", "f.md", ["a\n", "a\nb\n"])
+
+    assert _run("clean", root) == 0
+    out = " ".join(capsys.readouterr().out.split())
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", tmp_path / "bk1")
+    left_alone = sorted(p.name for p in (root / "Projects (1)").iterdir())
+    included = _run(
+        "clean", root, "--apply", "--yes", "--include-warned", "--backup-dir", tmp_path / "bk2"
+    )
+
+    assert "Warned groups (2)" in out
+    assert "Projects (1)/f.md" in out
+    assert "Nothing to clean." in out
+    assert code == 0
+    assert left_alone == ["f (1).md", "f.md", "sub"]
+    assert included == 0
+    assert sorted(p.name for p in (root / "Projects (1)").iterdir()) == ["f.md", "sub"]
+    assert sorted(p.name for p in (root / "Projects (1)" / "sub").iterdir()) == ["f.md"]
+
+
+def test_check_json_report_has_a_rule_10_result_for_groups_in_numbered_folders(
+    root: Path, tmp_path: Path
+) -> None:
+    """`--json` gives those groups a yellow rule 10 result and counts it with the folder's."""
+    _ladder(root / "Projects (1)", "f.md", ["a\n", "a\nb\n"])
+    _ladder(root, "c.md", ["a\n", "a\nb\n"])
+    report_path = tmp_path / "report.json"
+
+    assert _run("check", root, "--json", report_path) == 1
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    groups = {g["group"]: g for g in report["groups"]}
+    warned = groups["Projects (1)/f.md"]
+    (rule_10,) = (r for r in warned["results"] if r["rule"] == 10)
+    assert rule_10["status"] == "yellow"
+    assert "Projects (1)" in rule_10["detail"]
+    assert warned["verdict"] == "yellow"
+    assert {r["rule"] for r in groups["c.md"]["results"]} == set(range(2, 10))
+    assert next(r for r in report["rules"] if r["rule"] == 10)["counts"] == {"yellow": 2}
+
+
 def test_diff_keeps_latex_backslashes(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """`--diff` prints lines literally, including LaTeX line breaks ending in two backslashes."""
     _ladder(root, "m.md", ["x\ny \\\\\n", "x\nz \\\\\n"])

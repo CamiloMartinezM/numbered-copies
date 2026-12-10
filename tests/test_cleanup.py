@@ -104,6 +104,34 @@ def test_plan_leaves_warned_groups_out_unless_included(root: Path) -> None:
     assert sorted(p.target.name for p in included) == ["clear.md", "reviewed.md", "warned.md"]
 
 
+def test_plan_leaves_groups_inside_numbered_folders_out_unless_included(root: Path) -> None:
+    """A group in a numbered folder, or below one, is warned, so it is cleaned only on request."""
+    _ladder(root, "clear.md", _growing(2))
+    _ladder(root / "Projects (1)", "f.md", _growing(2))
+    _ladder(root / "Projects (1)" / "sub", "f.md", _growing(2))
+    report = _check(root)
+
+    default, _ = plan_cleanup(report, skip_flagged=False)
+    included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
+
+    assert [p.report.group.relative_to(root) for p in default] == ["clear.md"]
+    assert sorted(p.report.group.relative_to(root) for p in included) == [
+        "Projects (1)/f.md",
+        "Projects (1)/sub/f.md",
+        "clear.md",
+    ]
+
+
+def test_plan_cleans_the_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> None:
+    """When the numbered folder is the scanned folder, its groups are not warned for that."""
+    scanned = tmp_path / "Projects (1)"
+    _ladder(scanned, "f.md", _growing(2))
+
+    planned, _ = plan_cleanup(_check(scanned), skip_flagged=False)
+
+    assert [p.target.name for p in planned] == ["f.md"]
+
+
 def test_plan_orders_deletions_high_to_low(root: Path) -> None:
     """Deletions run from the highest non-kept copy down to the plain file."""
     _ladder(root, "a.md", _growing(4))

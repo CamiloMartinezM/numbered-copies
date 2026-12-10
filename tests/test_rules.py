@@ -20,6 +20,7 @@ from numbered_copies.rules import (
 )
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
+GROWING: dict[int, tuple[str | bytes, int]] = {0: ("a\n", 0), 1: ("a\nb\n", 10)}  # a clear group
 
 
 def test_clear_group_all_green(tmp_path: Path) -> None:
@@ -227,6 +228,51 @@ def test_rule10_numbered_dir_yellow(tmp_path: Path) -> None:
 
     assert _status(report, 10) is Status.YELLOW
     assert report.verdict is Status.YELLOW
+
+
+def test_rule10_warns_groups_inside_numbered_folders(tmp_path: Path) -> None:
+    """A group in a numbered folder, or deeper inside one, is warned and the result names it."""
+    _ladder(tmp_path / "Projects (1)", "f.md", GROWING)
+    _ladder(tmp_path / "Projects (1)" / "sub", "f.md", GROWING)
+    _ladder(tmp_path / "docs" / "Notes (2)" / "deep", "g.md", GROWING)
+    _ladder(tmp_path, "plain.md", GROWING)
+
+    report = check_folder(scan_folder(tmp_path))
+
+    by_path = {g.group.relative_to(tmp_path): g for g in report.groups}
+    details = {path: [r.detail for r in g.results if r.rule == 10] for path, g in by_path.items()}
+    assert len(details["Projects (1)/f.md"]) == 1
+    assert "Projects (1)" in details["Projects (1)/f.md"][0]
+    assert "Projects (1)" in details["Projects (1)/sub/f.md"][0]
+    assert "docs/Notes (2)" in details["docs/Notes (2)/deep/g.md"][0]
+    for path in ("Projects (1)/f.md", "Projects (1)/sub/f.md", "docs/Notes (2)/deep/g.md"):
+        assert _status(by_path[path], 10) is Status.YELLOW
+        assert by_path[path].verdict is Status.YELLOW
+    # A group outside numbered folders has the results it always had.
+    assert [r.rule for r in by_path["plain.md"].results] == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert by_path["plain.md"].verdict is Status.GREEN
+
+
+def test_rule10_does_not_warn_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> None:
+    """The scanned folder itself never counts, even if its own name looks numbered."""
+    _ladder(tmp_path / "Projects (1)", "f.md", {0: ("a\n", 0), 1: ("a\nb\n", 10)})
+
+    report = check_folder(scan_folder(tmp_path / "Projects (1)"))
+
+    assert [r.rule for r in report.groups[0].results] == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert report.verdict is Status.GREEN
+
+
+def test_rule10_counts_the_folder_result_and_each_warned_group(tmp_path: Path) -> None:
+    """Rule 10 counts the folder's own result and one for each group in a numbered folder."""
+    _ladder(tmp_path / "Projects (1)", "f.md", GROWING)
+    _ladder(tmp_path / "Projects (1)", "g.md", GROWING)
+    _ladder(tmp_path, "plain.md", GROWING)
+
+    report = check_folder(scan_folder(tmp_path))
+
+    assert report.rule_counts()[10] == {Status.YELLOW: 3}
+    assert report.rule_counts()[2] == {Status.GREEN: 3}
 
 
 def test_accepted_group_downgrades_rules_2_to_7_not_9(tmp_path: Path) -> None:
