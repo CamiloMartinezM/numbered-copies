@@ -558,7 +558,7 @@ def _safety_rule(group: Group, unreadable: list[int]) -> RuleResult:
     if group.kept.size == 0:
         problems.append(f"({group.max_number}) is empty")
     if group.nested:
-        problems.append("a file also belongs to another group (nested copies)")
+        problems.append("nested copies (the plain name of one group is a copy name of another)")
     if group.slot_collisions:
         taken = "; ".join(
             f"{copy_label(number)}: {', '.join(names)}"

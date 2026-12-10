@@ -79,8 +79,10 @@ class Group:
             number.
         copies: Files of the group keyed by copy number, ascending; 0 is the plain file. When
             several files share a number, this holds the first of them by name.
-        nested: True when a file of this group also belongs to another group, as in
-            ``a.md``, ``a (1).md``, ``a (1) (1).md``.
+        nested: True when the plain name of this group is a copy name of another group's plain
+            name in the same folder, or the other way round, as in ``a.md``, ``a (1).md``,
+            ``a (1) (1).md``. The file between them need not exist: ``a.md``, ``a (1).md``,
+            ``a (2) (1).md`` and ``a (2) (2).md`` nest the groups of ``a.md`` and ``a (2).md``.
         spellings: One file name for each spelling of the plain name that the files of `copies`
             use, in ladder order, such as ``["a.md", "A (2).md"]``; more than one name means the
             files do not all spell the plain name the same way.
@@ -321,28 +323,38 @@ def _groups_in_folder(folder: Path, names: set[str]) -> list[Group]:
         if sum(len(files) for files in members.values()) > 1
     }
 
-    # A file listed in two groups (a copy in one, the plain file of the other) nests both.
-    membership: dict[str, int] = defaultdict(int)
-    for members in numbered.values():
-        for files in members.values():
-            for name in files:
-                membership[name] += 1
+    # The spelling of the plain file wins; without one, the kept copy's spelling does.
+    plain_names = {
+        key: members[0][0] if 0 in members else spelling_of_copy[members[max(members)][0]]
+        for key, members in numbered.items()
+    }
+    # A group whose plain name is a copy name of another group's plain name nests both, as
+    # "a (2).md" does inside "a.md", whether or not a file called "a (2).md" exists.
+    nested_keys: set[str] = set()
+    for key, plain_name in plain_names.items():
+        parsed = parse_copy_name(plain_name)
+        if parsed is not None and parsed[0].casefold() in numbered:
+            nested_keys |= {key, parsed[0].casefold()}
 
     groups = []
-    for members in numbered.values():
+    for key, members in numbered.items():
         copies = {
             number: _stat_copy(folder / files[0], number)
             for number, files in sorted(members.items())
         }
-        # The spelling of the plain file wins; without one, the kept copy's spelling does.
-        plain_name = members[0][0] if 0 in members else spelling_of_copy[members[max(members)][0]]
         spellings: dict[str, str] = {}
         for number, files in sorted(members.items()):
             spellings.setdefault(files[0] if number == 0 else spelling_of_copy[files[0]], files[0])
         collisions = {number: files for number, files in sorted(members.items()) if len(files) > 1}
-        nested = any(membership[name] > 1 for files in members.values() for name in files)
         groups.append(
-            Group(folder, plain_name, copies, nested, list(spellings.values()), collisions)
+            Group(
+                folder,
+                plain_names[key],
+                copies,
+                key in nested_keys,
+                list(spellings.values()),
+                collisions,
+            )
         )
     return groups
 

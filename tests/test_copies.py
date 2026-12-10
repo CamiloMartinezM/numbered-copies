@@ -130,6 +130,39 @@ def test_scan_marks_nested_groups(tmp_path: Path) -> None:
     assert not groups["b.md"].nested
 
 
+def test_scan_marks_nested_groups_when_the_middle_file_is_missing(tmp_path: Path) -> None:
+    """A group whose plain name is a copy name of another group nests both, file or not."""
+    for name in ["a.md", "a (1).md", "a (2) (1).md", "a (2) (2).md"]:
+        _write(tmp_path / name)
+
+    groups = {g.plain_name: g for g in scan_folder(tmp_path).groups}
+
+    assert sorted(groups) == ["a (2).md", "a.md"]
+    assert groups["a.md"].nested
+    assert groups["a (2).md"].nested
+
+
+def test_scan_copies_of_a_missing_copy_alone_are_not_nested(tmp_path: Path) -> None:
+    """Without a group for `a.md`, the group `a (2).md` stands alone."""
+    _write(tmp_path / "a (2) (1).md")
+    _write(tmp_path / "a (2) (2).md")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "a (2).md"
+    assert not group.nested
+
+
+def test_scan_nesting_compares_names_ignoring_case(tmp_path: Path) -> None:
+    """Nesting uses the same case-insensitive names as grouping."""
+    for name in ["a.md", "a (1).md", "A (2) (1).md", "A (2) (2).md"]:
+        _write(tmp_path / name)
+
+    groups = scan_folder(tmp_path).groups
+
+    assert [g.nested for g in groups] == [True, True]
+
+
 def test_scan_groups_names_that_differ_in_case(tmp_path: Path) -> None:
     """Plain names are compared ignoring case, so one group collects every spelling."""
     _write(tmp_path / "a.md", "a0")

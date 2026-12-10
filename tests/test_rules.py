@@ -225,6 +225,17 @@ def test_rule10_numbered_dir_yellow(tmp_path: Path) -> None:
     assert report.verdict is Status.YELLOW
 
 
+def test_nested_groups_without_the_middle_file_are_red(tmp_path: Path) -> None:
+    """Both groups are red under rule 9, though the file `a (2).md` between them is missing."""
+    for number, name in enumerate(["a.md", "a (1).md", "a (2) (1).md", "a (2) (2).md"]):
+        (tmp_path / name).write_text("x" * (number + 1), encoding="utf-8")
+
+    reports = check_folder(scan_folder(tmp_path)).groups
+
+    assert [r.group.plain_name for r in reports] == ["a (2).md", "a.md"]
+    assert all(_status(r, 9) is Status.RED for r in reports)
+
+
 def test_accepted_group_downgrades_rules_2_to_7_not_9(tmp_path: Path) -> None:
     """Accepting a reviewed group turns its red rules 2-7 yellow but keeps rule 9 red."""
     _ladder(tmp_path, "a.md", {0: ("longer text", 0), 1: ("short", 10)})
