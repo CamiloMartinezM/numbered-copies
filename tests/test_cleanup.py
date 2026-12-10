@@ -22,75 +22,6 @@ from numbered_copies.rules import FolderReport, check_folder, fingerprint
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 
 
-def _growing(count: int, prefix: str = "line") -> list[str]:
-    """Return `count` contents where each one adds a line to the previous one.
-
-    Args:
-        count: Number of contents (plain file plus copies).
-        prefix: Text that starts every line, to tell groups apart.
-
-    Returns:
-        list[str]: Contents for the plain file and copies 1..count-1, a clear group.
-    """
-    return ["".join(f"{prefix} {i}\n" for i in range(n + 1)) for n in range(count)]
-
-
-def _ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
-    """Create a plain file and copies 1..n with the given contents and increasing times.
-
-    Args:
-        folder: Folder to create the files in.
-        name: Plain file name such as ``"a.md"``.
-        contents: Content per copy number, starting with the plain file.
-
-    Returns:
-        list[Path]: The created files, plain file first.
-    """
-    stem, dot, ext = name.rpartition(".")
-    paths = []
-    for number, content in enumerate(contents):
-        path = folder / (name if number == 0 else f"{stem} ({number}){dot}{ext}")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="")
-        mtime = T0 + number * 10 * 10**9
-        os.utime(path, ns=(mtime, mtime))
-        paths.append(path)
-    return paths
-
-
-def _check(root: Path, accepted: Mapping[str, str] | None = None) -> FolderReport:
-    """Scan and check `root`.
-
-    Args:
-        root: Folder to check.
-        accepted: Accepted groups, relative path mapped to the reviewed fingerprint.
-
-    Returns:
-        FolderReport: The report.
-    """
-    return check_folder(scan_folder(root), accepted=accepted or {})
-
-
-def _accept(root: Path, relative: str) -> dict[str, str]:
-    """Review one group as it is now and return the acceptance for it.
-
-    Args:
-        root: The scanned folder.
-        relative: The group's relative path.
-
-    Returns:
-        dict[str, str]: ``{relative: fingerprint}`` as an accept file would give.
-    """
-    report = _check(root)
-    group = next(g for g in report.groups if g.group.relative_to(root) == relative)
-    return {relative: fingerprint(group.contents)}
-
-
-def _sha(path: Path) -> str:
-    """Return the SHA-256 of a file."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
     """A scanned folder kept apart from the backup folders the tests create."""
@@ -432,3 +363,72 @@ def test_missing_plain_file_group_renames_kept_copy(root: Path, tmp_path: Path) 
     assert outcome.status == "done"
     assert sorted(p.name for p in root.iterdir()) == ["x.md"]
     assert (root / "x.md").read_text(encoding="utf-8") == "x22"
+
+
+def _growing(count: int, prefix: str = "line") -> list[str]:
+    """Return `count` contents where each one adds a line to the previous one.
+
+    Args:
+        count: Number of contents (plain file plus copies).
+        prefix: Text that starts every line, to tell groups apart.
+
+    Returns:
+        list[str]: Contents for the plain file and copies 1..count-1, a clear group.
+    """
+    return ["".join(f"{prefix} {i}\n" for i in range(n + 1)) for n in range(count)]
+
+
+def _ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
+    """Create a plain file and copies 1..n with the given contents and increasing times.
+
+    Args:
+        folder: Folder to create the files in.
+        name: Plain file name such as ``"a.md"``.
+        contents: Content per copy number, starting with the plain file.
+
+    Returns:
+        list[Path]: The created files, plain file first.
+    """
+    stem, dot, ext = name.rpartition(".")
+    paths = []
+    for number, content in enumerate(contents):
+        path = folder / (name if number == 0 else f"{stem} ({number}){dot}{ext}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8", newline="")
+        mtime = T0 + number * 10 * 10**9
+        os.utime(path, ns=(mtime, mtime))
+        paths.append(path)
+    return paths
+
+
+def _check(root: Path, accepted: Mapping[str, str] | None = None) -> FolderReport:
+    """Scan and check `root`.
+
+    Args:
+        root: Folder to check.
+        accepted: Accepted groups, relative path mapped to the reviewed fingerprint.
+
+    Returns:
+        FolderReport: The report.
+    """
+    return check_folder(scan_folder(root), accepted=accepted or {})
+
+
+def _accept(root: Path, relative: str) -> dict[str, str]:
+    """Review one group as it is now and return the acceptance for it.
+
+    Args:
+        root: The scanned folder.
+        relative: The group's relative path.
+
+    Returns:
+        dict[str, str]: ``{relative: fingerprint}`` as an accept file would give.
+    """
+    report = _check(root)
+    group = next(g for g in report.groups if g.group.relative_to(root) == relative)
+    return {relative: fingerprint(group.contents)}
+
+
+def _sha(path: Path) -> str:
+    """Return the SHA-256 of a file."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
