@@ -714,10 +714,12 @@ def _report_json(report: FolderReport) -> dict[str, object]:
                         "size": copy.size,
                         "mtime_ns": copy.mtime_ns,
                         "sha256": g.contents[number].sha256,
+                        "kind": g.contents[number].kind,
                         "characters": (
                             len(text) if (text := g.contents[number].text) is not None else None
                         ),
                         "error": g.contents[number].error,
+                        "changed_during_check": g.contents[number].changed_during_check,
                     }
                     for number, copy in g.group.copies.items()
                 ],

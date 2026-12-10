@@ -207,6 +207,26 @@ def test_read_content_text_binary_bom_and_error(tmp_path: Path) -> None:
     assert missing.error is not None
 
 
+def test_read_content_nul_bytes_are_binary(tmp_path: Path) -> None:
+    """A file with a NUL byte is binary even when every byte is valid UTF-8."""
+    blob = _write(tmp_path / "blob.bin", bytes(16))
+    mixed = _write(tmp_path / "mixed.txt", b"readable line\n\x00 then more\n")
+
+    assert read_content(blob).text is None
+    assert read_content(blob).sha256 == hashlib.sha256(bytes(16)).hexdigest()
+    assert read_content(mixed).text is None
+
+
+def test_read_content_other_control_characters_stay_text(tmp_path: Path) -> None:
+    """A BOM, tabs, CR LF and form feeds do not make a UTF-8 file binary."""
+    path = _write(tmp_path / "t.txt", b"\xef\xbb\xbfa\tb\r\nc\x0c\n")
+
+    content = read_content(path)
+
+    assert content.text == "a\tb\r\nc\x0c\n"
+    assert len(content.text) == 8
+
+
 def test_read_content_large_file_hashes_without_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -218,6 +238,76 @@ def test_read_content_large_file_hashes_without_text(
 
     assert content.text is None
     assert content.sha256 == hashlib.sha256(b"0123456789").hexdigest()
+
+
+def test_read_content_names_the_kind_of_each_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Text, binary, empty and too large files each get their own kind; an unread file has none."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
+    big = read_content(_write(tmp_path / "big.md", "0123456789ab"))
+
+    assert read_content(_write(tmp_path / "t.md", "héllo")).kind == "text"
+    assert read_content(_write(tmp_path / "p.pdf", b"%PDF\xff\xfe")).kind == "binary"
+    assert read_content(_write(tmp_path / "n.bin", bytes(4))).kind == "binary"
+    assert read_content(_write(tmp_path / "e.md", b"")).kind == "empty"
+    assert big.kind == "too large"
+    assert big.text is None
+    assert big.sha256 == hashlib.sha256(b"0123456789ab").hexdigest()
+    assert read_content(tmp_path / "missing.md").kind is None
+
+
+def test_read_content_flags_a_file_that_differs_from_the_scan(tmp_path: Path) -> None:
+    """A size or time other than the scanned one means the file changed during the check."""
+    path = _write(tmp_path / "t.md", "four")
+    stat = path.stat()
+    scanned = {"scanned_size": stat.st_size, "scanned_mtime_ns": stat.st_mtime_ns}
+
+    same = read_content(path, **scanned)
+    other_size = read_content(
+        path, scanned_size=stat.st_size + 1, scanned_mtime_ns=stat.st_mtime_ns
+    )
+    other_time = read_content(
+        path, scanned_size=stat.st_size, scanned_mtime_ns=stat.st_mtime_ns + 1
+    )
+
+    assert not same.changed_during_check
+    assert same.text == "four"
+    assert not read_content(path).changed_during_check  # callers without a scan are unaffected
+    for changed in (other_size, other_time):
+        assert changed.changed_during_check
+        assert (changed.sha256, changed.text, changed.kind, changed.error) == (None,) * 4
+
+
+def test_read_content_flags_a_file_that_changes_during_the_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file saved again while it is read is reported, not hashed as if it were stable."""
+    path = _write(tmp_path / "t.md", "first version\n")
+    stat = path.stat()
+    real_fstat = os.fstat
+    looks: list[int] = []
+
+    def fstat_then_save(fd: int) -> os.stat_result:
+        """Stat an open file, saving a new version first on every look after the first.
+
+        Args:
+            fd: File descriptor of the file being read.
+
+        Returns:
+            os.stat_result: What `os.fstat` returns for `fd`.
+        """
+        if looks:
+            _write(path, "second version, saved while the first was being read\n")
+        looks.append(fd)
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", fstat_then_save)
+
+    content = read_content(path, scanned_size=stat.st_size, scanned_mtime_ns=stat.st_mtime_ns)
+
+    assert content.changed_during_check
+    assert content.sha256 is None
 
 
 def _write(path: Path, content: str | bytes = "x") -> Path:
