@@ -46,3 +46,17 @@ The commit hook `.githooks/pre-commit` runs `ruff check`, `ruff format --check` 
 ## Vocabulary
 
 Use the terms of `docs/design.md` consistently: *plain file* (`name.ext`), *copy N* (`name (N).ext`), *group* (a plain file and its copies in one folder), *ladder* (the copy numbers present), *kept copy* (the highest-numbered copy), and *clear*, *warned*, *flagged* for a group with no yellow or red, yellow but no red, or any red result.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for `CamiloMartinezM/numbered-copies`, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels, each under its own name: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root, both created when first needed. Until then the Vocabulary table in `docs/design.md` is the glossary. See `docs/agents/domain.md`.
