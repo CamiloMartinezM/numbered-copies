@@ -42,7 +42,7 @@ __all__ = [
 
 RULES: dict[int, str] = {
     1: "Every group has the same highest copy number",
-    2: "Complete ladder: plain file and copies (1) to (max), no gaps",
+    2: "Complete ladder: plain file and copies (1) to (max), no gaps, all spelled alike",
     3: "(max) is the largest copy in bytes",
     4: "(max) has at least as many characters as the plain file",
     5: "(max) has at least as many characters as every other copy",
@@ -189,7 +189,7 @@ def evaluate_group(
         if unreadable:
             reasons.append(", ".join(copy_label(n) for n in unreadable) + " could not be read")
         if changed:
-            reasons.append(", ".join(copy_label(n) for n in changed) + " changed during the check")
+            reasons.append(_changed_during_check(changed))
         reason = "not evaluated: " + "; ".join(reasons)
         results += [RuleResult(rule, Status.NA, reason) for rule in (3, 4, 5, 6, 7, 8)]
     else:
@@ -395,8 +395,8 @@ def _ladder_rule(group: Group) -> RuleResult:
         listed = ", ".join(copy_label(n) for n in gaps)
         more = f" and {missing - shown:,} more" if missing > shown else ""
         problems.append(f"missing {listed}{more}")
-    if len(group.spellings) > 1:
-        problems.append("spellings differ: " + ", ".join(group.spellings))
+    if len(group.spelling_files) > 1:
+        problems.append("spellings differ: " + ", ".join(group.spelling_files))
     if problems:
         return RuleResult(2, Status.RED, "; ".join(problems))
     return RuleResult(2, Status.GREEN, f"plain file and copies (1) to ({group.max_number})")
@@ -425,9 +425,9 @@ def _size_rule(kept: int, sizes: dict[int, int]) -> RuleResult:
 def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     """Rule 4: the kept copy has at least as many characters as the plain file.
 
-    Only copies of kind text are compared. A change of kind, text to binary or binary to text, is
-    red; an empty copy or one too large to compare has no kind to differ in, so it never makes
-    this rule red.
+    Only copies of kind text are compared, and a change between the kinds text and binary, in
+    either direction, is red. An empty copy or one too large to compare is neither, so the rule
+    leaves it out and it never makes this rule red.
 
     Args:
         kept: The kept copy's number.
@@ -436,7 +436,7 @@ def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult
     Returns:
         RuleResult: Red when the plain file has more characters, or when the plain file and
             the kept copy differ in kind; n/a without a plain file or when there is no text to
-            compare, and then naming the copies that were too large.
+            compare, and then naming the copies that were empty or too large.
     """
     if 0 not in contents:
         return RuleResult(4, Status.NA, "no plain file")
@@ -447,8 +447,7 @@ def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult
     if contents[0].kind == "binary" and kept_text is not None:
         return RuleResult(4, Status.RED, f"plain is not UTF-8 text but ({kept}) is")
     if kept_text is None or plain_text is None:
-        skipped = _too_large({0: contents[0], kept: contents[kept]})
-        return RuleResult(4, Status.NA, skipped or "not UTF-8 text")
+        return RuleResult(4, Status.NA, _no_text({0: contents[0], kept: contents[kept]}))
     if len(kept_text) < len(plain_text):
         return RuleResult(
             4,
@@ -465,9 +464,9 @@ def _plain_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult
 def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     """Rule 5: the kept copy has at least as many characters as every other copy.
 
-    Only copies of kind text are compared. A change of kind, text to binary or binary to text, is
-    red; empty copies and copies too large to compare have no kind to differ in, so they never
-    make this rule red.
+    Only copies of kind text are compared, and a change between the kinds text and binary, in
+    either direction, is red. Empty copies and copies too large to compare are neither, so the
+    rule leaves them out and they never make this rule red.
 
     Args:
         kept: The kept copy's number.
@@ -476,7 +475,8 @@ def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     Returns:
         RuleResult: Red when another text copy has more characters, or when another copy
             differs in kind from the kept copy (naming those copies); n/a when no text copies
-            can be compared. Names the copies that were too large to compare.
+            can be compared, and then naming the copies that were empty or too large. Names
+            the copies that were too large to compare.
     """
     texts = _texts(contents)
     kept_text = texts.get(kept)
@@ -490,7 +490,7 @@ def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
         labels = ", ".join(copy_label(n) for n in binary_copies)
         return RuleResult(5, Status.RED, f"{labels} not UTF-8 text but ({kept}) is")
     if kept_text is None or not others:
-        return RuleResult(5, Status.NA, skipped or "not UTF-8 text")
+        return RuleResult(5, Status.NA, _no_text(contents))
     most = max(others, key=lambda n: (others[n], n))
     if others[most] > len(kept_text):
         return RuleResult(
@@ -593,15 +593,16 @@ def _lost_lines_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
 
     Returns:
         RuleResult: Yellow when lines of other copies are missing from the kept copy; n/a when
-            no text copies can be compared (empty and too-large copies are left out). Names the
-            copies that were too large to compare.
+            no text copies can be compared (empty and too-large copies are left out), and then
+            naming the copies that were empty or too large. Names the copies that were too
+            large to compare.
     """
     texts = _texts(contents)
     kept_text = texts.get(kept)
     others = {n: t for n, t in texts.items() if n != kept}
     skipped = _too_large(contents)
     if kept_text is None or not others:
-        return RuleResult(8, Status.NA, skipped or "not UTF-8 text")
+        return RuleResult(8, Status.NA, _no_text(contents))
     kept_lines = set(kept_text.splitlines())
     lost = {
         n: {line for line in text.splitlines() if line.strip() and line not in kept_lines}
@@ -613,9 +614,11 @@ def _lost_lines_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
             8, Status.GREEN, _with_note(f"every line of the other copies is in ({kept})", skipped)
         )
     count = len(lost_lines)
-    per_copy = ", ".join(f"{copy_label(n)}: {len(lines)}" for n, lines in lost.items() if lines)
-    lines = f"{count} line{'s' if count != 1 else ''}"
-    detail = f"{lines} of other copies not in ({kept}) ({per_copy})"
+    per_copy = ", ".join(
+        f"{copy_label(n)}: {len(missing)}" for n, missing in lost.items() if missing
+    )
+    total = f"{count} line{'s' if count != 1 else ''}"
+    detail = f"{total} of other copies not in ({kept}) ({per_copy})"
     return RuleResult(8, Status.YELLOW, _with_note(detail, skipped))
 
 
@@ -630,6 +633,25 @@ def _texts(contents: Mapping[int, FileContent]) -> dict[int, str]:
             too-large copies are left out.
     """
     return {n: c.text for n, c in contents.items() if c.kind == "text" and c.text is not None}
+
+
+def _no_text(contents: Mapping[int, FileContent]) -> str:
+    """Say why a text rule had no text to compare among `contents`.
+
+    Args:
+        contents: What reading each copy gave, keyed by copy number; only the copies the rule
+            looks at.
+
+    Returns:
+        str: The empty copies and the copies too large to compare, such as
+            ``"(1) empty; (2) too large to compare"``; ``"not UTF-8 text"`` when there are
+            none, because the copies are binary.
+    """
+    empty = ", ".join(copy_label(n) for n, c in contents.items() if c.kind == "empty")
+    reasons = [f"{empty} empty"] if empty else []
+    if too_large := _too_large(contents):
+        reasons.append(too_large)
+    return "; ".join(reasons) or "not UTF-8 text"
 
 
 def _too_large(contents: Mapping[int, FileContent]) -> str:
@@ -650,6 +672,18 @@ def _with_note(detail: str, note: str) -> str:
     return f"{detail}; {note}" if note else detail
 
 
+def _changed_during_check(changed: list[int]) -> str:
+    """Name the copies whose size or time differed from the scan, or changed while read.
+
+    Args:
+        changed: Their copy numbers.
+
+    Returns:
+        str: For example ``"plain, (2) changed during the check"``.
+    """
+    return ", ".join(copy_label(n) for n in changed) + " changed during the check"
+
+
 def _safety_rule(group: Group, unreadable: list[int], changed: list[int]) -> RuleResult:
     """Rule 9: copies readable and unchanged, (max) not empty, no nesting, no shared number.
 
@@ -665,7 +699,7 @@ def _safety_rule(group: Group, unreadable: list[int], changed: list[int]) -> Rul
     if unreadable:
         problems.append("could not read " + ", ".join(copy_label(n) for n in unreadable))
     if changed:
-        problems.append(", ".join(copy_label(n) for n in changed) + " changed during the check")
+        problems.append(_changed_during_check(changed))
     if group.kept.size == 0:
         problems.append(f"({group.max_number}) is empty")
     if group.nested:
@@ -678,7 +712,9 @@ def _safety_rule(group: Group, unreadable: list[int], changed: list[int]) -> Rul
         problems.append(f"two files for one copy number ({taken})")
     if problems:
         return RuleResult(9, Status.RED, "; ".join(problems))
-    return RuleResult(9, Status.GREEN, "readable, not empty, not nested")
+    return RuleResult(
+        9, Status.GREEN, "readable, unchanged, not empty, not nested, one file per copy number"
+    )
 
 
 def _fails_rule_9(results: list[RuleResult]) -> bool:
@@ -744,13 +780,15 @@ def _folders_rule(scan: ScanResult) -> RuleResult:
         scan: The scan.
 
     Returns:
-        RuleResult: Yellow when numbered folders exist (they are never cleaned) or folders
-            could not be listed (their files are missing from the report).
+        RuleResult: Yellow when numbered folders exist (the folders are never renamed or
+            merged, and the groups inside them are warned) or folders could not be listed
+            (their files are missing from the report).
     """
     problems = []
     if scan.numbered_dirs:
         count = len(scan.numbered_dirs)
-        problems.append(f"{count} numbered folder{'s' if count != 1 else ''}, not cleaned")
+        folders = f"{count} numbered folder{'s' if count != 1 else ''}"
+        problems.append(f"{folders}, never renamed or merged")
     if scan.unreadable_dirs:
         count = len(scan.unreadable_dirs)
         problems.append(f"{count} folder{'s' if count != 1 else ''} could not be listed")

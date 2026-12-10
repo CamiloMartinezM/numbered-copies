@@ -1,14 +1,14 @@
 
 Folder: <folder>
 14 files scanned, 5 groups, 13 files in groups (285.0 B)
-Numbered folders (1), never cleaned:
+Numbered folders (1), never renamed or merged; groups inside them are cleaned only with --include-warned:
   archive (1)
 Rules
 ┏━━━┳━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━━━┳━━━━━┳━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃   ┃  # ┃ Rule                                                                                            ┃ green ┃ yellow ┃ red ┃ n/a ┃ Folder                                                       ┃
 ┡━━━╇━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━╇━━━━━╇━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
 │ ● │  1 │ Every group has the same highest copy number                                                    │       │      1 │     │     │ highest copy (1) in 3 groups, (2) in 1 group, (3) in 1 group │
-│ ● │  2 │ Complete ladder: plain file and copies (1) to (max), no gaps                                    │     5 │        │     │     │                                                              │
+│ ● │  2 │ Complete ladder: plain file and copies (1) to (max), no gaps, all spelled alike                 │     5 │        │     │     │                                                              │
 │ ● │  3 │ (max) is the largest copy in bytes                                                              │     4 │        │   1 │     │                                                              │
 │ ● │  4 │ (max) has at least as many characters as the plain file                                         │     3 │        │   1 │   1 │                                                              │
 │ ● │  5 │ (max) has at least as many characters as every other copy                                       │     3 │        │   1 │   1 │                                                              │
@@ -17,7 +17,7 @@ Rules
 │ ● │  8 │ No line of another copy is missing from (max)                                                   │     2 │      2 │     │   1 │                                                              │
 │ ● │  9 │ Safe to act on: every copy readable and unchanged during the check, (max) not empty, no nested  │     5 │        │     │     │                                                              │
 │   │    │ copies, one file per copy number                                                                │       │        │     │     │                                                              │
-│ ● │ 10 │ Every folder was listed and none is a numbered copy                                             │       │      1 │     │     │ 1 numbered folder, not cleaned                               │
+│ ● │ 10 │ Every folder was listed and none is a numbered copy                                             │       │      1 │     │     │ 1 numbered folder, never renamed or merged                   │
 └───┴────┴─────────────────────────────────────────────────────────────────────────────────────────────────┴───────┴────────┴─────┴─────┴──────────────────────────────────────────────────────────────┘
 Flagged groups (1)
 ┏━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓

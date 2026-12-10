@@ -1,8 +1,9 @@
 """Parse numbered copy names, group copies per folder, and read their content.
 
-A *copy* is a file named like its *plain file* plus ``" (N)"`` before the last extension:
-``AGENTS (2).md`` is copy 2 of ``AGENTS.md``. A *group* is a plain name with its copies in
-one folder; number 0 stands for the plain file itself.
+A *copy* is a file named like its *plain file* plus ``" (N)"`` before the last extension, or
+before ``.tar.gz``, ``.tar.bz2``, ``.tar.xz`` or ``.tar.zst``: ``AGENTS (2).md`` is copy 2 of
+``AGENTS.md``, and ``archive (1).tar.gz`` is copy 1 of ``archive.tar.gz``. A *group* is a plain
+name with its copies in one folder; number 0 stands for the plain file itself.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import hashlib
 import os
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Literal
 
@@ -27,6 +28,7 @@ __all__ = [
     "FileContent",
     "Group",
     "ScanResult",
+    "group_key",
     "parse_copy_name",
     "read_content",
     "scan_folder",
@@ -92,9 +94,9 @@ class Group:
             name in the same folder, or the other way round, as in ``a.md``, ``a (1).md``,
             ``a (1) (1).md``. The file between them need not exist: ``a.md``, ``a (1).md``,
             ``a (2) (1).md`` and ``a (2) (2).md`` nest the groups of ``a.md`` and ``a (2).md``.
-        spellings: One file name for each spelling of the plain name that the files of `copies`
-            use, in ladder order, such as ``["a.md", "A (2).md"]``; more than one name means the
-            files do not all spell the plain name the same way.
+        spelling_files: The name of the first file for each distinct spelling of the plain name
+            among the files of `copies`, in ladder order, such as ``["a.md", "A (2).md"]``; more
+            than one name means the files do not all spell the plain name the same way.
         slot_collisions: For each copy number that several files claim, such as ``a (1).md`` and
             ``A (1).md`` on a case-sensitive file system, the names of all of those files,
             sorted.
@@ -104,8 +106,8 @@ class Group:
     plain_name: str
     copies: dict[int, CopyFile]
     nested: bool
-    spellings: list[str] = field(default_factory=list)
-    slot_collisions: dict[int, list[str]] = field(default_factory=dict)
+    spelling_files: list[str]
+    slot_collisions: dict[int, list[str]]
 
     @property
     def plain_path(self) -> Path:
@@ -212,6 +214,22 @@ def parse_copy_name(name: str) -> tuple[str, int] | None:
     if match is None:
         return None
     return match["stem"] + suffix, int(match["number"])
+
+
+def group_key(plain_name: str) -> str:
+    """Return the key that names a group: its plain name, casefolded.
+
+    Files whose plain names have the same key are one group on every file system, so
+    ``Notes.md`` and ``notes (1).md`` belong together. Code that matches a file name against a
+    group's plain name compares these keys, never the names themselves.
+
+    Args:
+        plain_name: A plain name such as ``"Notes.md"``.
+
+    Returns:
+        str: The key, such as ``"notes.md"``.
+    """
+    return plain_name.casefold()
 
 
 def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
@@ -366,23 +384,23 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
     numbered: dict[str, dict[int, list[str]]] = defaultdict(lambda: defaultdict(list))
     spelling_of_copy: dict[str, str] = {}
     for name in sorted(names):
-        plain_files[name.casefold()].append(name)
+        plain_files[group_key(name)].append(name)
         parsed = parse_copy_name(name)
         if parsed is not None:
             plain_name, number = parsed
-            numbered[plain_name.casefold()][number].append(name)
+            numbered[group_key(plain_name)][number].append(name)
             spelling_of_copy[name] = plain_name
     for key, members in numbered.items():
         if key in plain_files:
             members[0] = plain_files[key]
     # A lone numbered name, with neither a plain file nor another copy, is not a group:
     # "Paper (2001).md" or "Report (1).pdf" alone duplicates nothing.
-    lone: dict[str, int] = {}
+    lone_names: list[str] = []
     for key, members in list(numbered.items()):
-        if sum(len(files) for files in members.values()) == 1:
-            ((number, (name,)),) = members.items()
-            if number < _LONE_NUMBER_LIMIT:
-                lone[name] = number
+        files = [name for names_of_number in members.values() for name in names_of_number]
+        if len(files) == 1:
+            if max(members) < _LONE_NUMBER_LIMIT:  # the only number the group has
+                lone_names.append(files[0])
             del numbered[key]
 
     # The spelling of the plain file wins; without one, the kept copy's spelling does.
@@ -395,8 +413,8 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
     nested_keys: set[str] = set()
     for key, plain_name in plain_names.items():
         parsed = parse_copy_name(plain_name)
-        if parsed is not None and parsed[0].casefold() in numbered:
-            nested_keys |= {key, parsed[0].casefold()}
+        if parsed is not None and group_key(parsed[0]) in numbered:
+            nested_keys |= {key, group_key(parsed[0])}
 
     groups = []
     for key, members in numbered.items():
@@ -404,9 +422,10 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
             number: _stat_copy(folder / files[0], number)
             for number, files in sorted(members.items())
         }
-        spellings: dict[str, str] = {}
+        file_of_spelling: dict[str, str] = {}
         for number, files in sorted(members.items()):
-            spellings.setdefault(files[0] if number == 0 else spelling_of_copy[files[0]], files[0])
+            spelling = files[0] if number == 0 else spelling_of_copy[files[0]]
+            file_of_spelling.setdefault(spelling, files[0])
         collisions = {number: files for number, files in sorted(members.items()) if len(files) > 1}
         groups.append(
             Group(
@@ -414,7 +433,7 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
                 plain_names[key],
                 copies,
                 key in nested_keys,
-                list(spellings.values()),
+                list(file_of_spelling.values()),
                 collisions,
             )
         )
@@ -422,7 +441,7 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
     grouped = {
         name for members in numbered.values() for files in members.values() for name in files
     }
-    return groups, [folder / name for name in lone if name not in grouped]
+    return groups, [folder / name for name in lone_names if name not in grouped]
 
 
 def _stat_copy(path: Path, number: int) -> CopyFile:

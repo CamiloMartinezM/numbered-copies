@@ -352,20 +352,24 @@ def test_scan_and_check_print_no_lone_section_without_lone_files(
     assert "Lone numbered files" not in capsys.readouterr().out
 
 
-def test_check_json_lists_lone_files_with_relative_paths(root: Path, tmp_path: Path) -> None:
-    """`--json` has a top-level `lone_files` list; it is empty when there are none."""
+def test_check_json_lists_lone_files_with_the_paths_of_the_other_path_lists(
+    root: Path, tmp_path: Path
+) -> None:
+    """`lone_files` holds paths as walked, like `numbered_dirs`, and is empty without any."""
     (root / "sub").mkdir()
     (root / "sub" / "notes (1).md").write_text("x", encoding="utf-8")
+    (root / "Projects (1)").mkdir()
     with_lone = tmp_path / "with.json"
     without_lone = tmp_path / "without.json"
     other = tmp_path / "other"
     _ladder(other, "a.md", ["a\n", "a\nb\n"])
 
-    code = _run("check", root, "--json", with_lone)
+    _run("check", root, "--json", with_lone)
     _run("check", other, "--json", without_lone)
 
-    assert code == 0
-    assert json.loads(with_lone.read_text(encoding="utf-8"))["lone_files"] == ["sub/notes (1).md"]
+    report = json.loads(with_lone.read_text(encoding="utf-8"))
+    assert report["lone_files"] == [str(root / "sub" / "notes (1).md")]
+    assert report["numbered_dirs"] == [str(root / "Projects (1)")]
     assert json.loads(without_lone.read_text(encoding="utf-8"))["lone_files"] == []
 
 
@@ -576,6 +580,56 @@ def test_yellow_verdict_does_not_suggest_include_warned_for_accepted_groups(
     verdict = _verdict(capsys.readouterr().out)
     assert "YELLOW" in verdict
     assert "--include-warned" not in verdict
+
+
+def test_yellow_verdict_suggests_include_warned_for_an_accepted_group_in_a_numbered_folder(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Acceptance does not cover the numbered folder, so the option still changes the plan."""
+    _ladder(root / "Projects (1)", "a.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    capsys.readouterr()
+
+    assert _run("check", root, "--accept", flagged) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "plus --include-warned" in verdict
+
+
+def test_clean_leaves_an_accepted_group_in_a_numbered_folder_unless_included(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An accepted group inside a numbered folder is cleaned only with `--include-warned`."""
+    _ladder(root / "Projects (1)", "a.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    capsys.readouterr()
+
+    first = _run(
+        "clean", root, "--accept", flagged, "--apply", "--yes", "--backup-dir", tmp_path / "bk1"
+    )
+    left_alone = sorted(p.name for p in (root / "Projects (1)").iterdir())
+    out = " ".join(capsys.readouterr().out.split())
+    second = _run(
+        "clean",
+        root,
+        "--accept",
+        flagged,
+        "--include-warned",
+        "--apply",
+        "--yes",
+        "--backup-dir",
+        tmp_path / "bk2",
+    )
+
+    assert first == 0
+    assert "Nothing to clean." in out
+    assert left_alone == ["a (1).md", "a.md"]
+    assert second == 0
+    assert [p.name for p in (root / "Projects (1)").iterdir()] == ["a.md"]
 
 
 def test_red_verdict_suggests_accept_for_a_group_that_can_be_accepted(

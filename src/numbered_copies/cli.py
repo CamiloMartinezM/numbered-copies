@@ -32,6 +32,7 @@ from numbered_copies.cleanup import (
     apply_cleanup,
     check_backup_dir,
     default_backup_dir,
+    needs_include_warned,
     plan_cleanup,
 )
 from numbered_copies.copies import CopyFile, Group, ScanResult, scan_folder
@@ -68,7 +69,7 @@ _WORD = {
     Status.RED: "[bold red]● RED[/]",
 }
 _DIFF_LINES = 40
-# Most folder paths one section of the output lists before it ends with "and N more".
+# Most paths one list under the summary shows before it ends with "and N more".
 _PATH_LIST_LIMIT = 20
 
 _ExistingFolder = Annotated[
@@ -109,9 +110,7 @@ def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int
     root = Path(os.path.abspath(folder))
     result = scan_folder(root, exclude_dirs=exclude_dir or ())
     _print_scan_summary(result)
-    _print_numbered_dirs(result)
-    _print_unreadable_dirs(result)
-    _print_lone_files(result)
+    _print_scan_lists(result)
     table = Table(title=f"{len(result.groups)} groups", title_justify="left")
     table.add_column("Group")
     table.add_column("Copies (size, modified)")
@@ -154,7 +153,7 @@ def check(
 
     Returns:
         int: 0 for green, 1 for yellow, 2 for red (also when the accept file is malformed or
-            an output path cannot be written).
+            an output path is a folder or has no parent folder).
     """
     root = Path(os.path.abspath(folder))
     accepted = _read_accept(accept)
@@ -193,8 +192,9 @@ def clean(
 ) -> int:
     """Keep each group's highest-numbered copy under the plain name; a dry run unless --apply.
 
-    Clear and accepted groups are cleaned; warned groups only with --include-warned. Any
-    flagged (red) group stops the cleanup unless --skip-flagged leaves flagged groups out.
+    Clear and accepted groups are cleaned; warned groups, and accepted groups inside numbered
+    folders, only with --include-warned. Any flagged (red) group stops the cleanup unless
+    --skip-flagged leaves flagged groups out.
     Every copy is first copied into the backup folder, which also receives a manifest of all
     actions with their SHA-256 hashes.
 
@@ -205,7 +205,8 @@ def clean(
         accept: Accept file from --write-flagged with the entries of reviewed groups
             uncommented; those groups are cleaned despite red results for rules 2 to 7.
         skip_flagged: Clean the groups that are not flagged and leave flagged ones untouched.
-        include_warned: Also clean warned (yellow) groups that were not accepted.
+        include_warned: Also clean warned (yellow) groups that were not accepted, and accepted
+            groups inside numbered folders.
         apply: Actually back up, delete, and rename files.
         yes: Do not ask for confirmation before applying.
         backup_dir: Empty folder outside FOLDER for backups and the manifest; defaults to
@@ -318,7 +319,11 @@ def _read_accept(accept: Path | None) -> dict[str, str] | None:
 
 
 def _output_paths_ok(paths: dict[str, Path | None]) -> bool:
-    """Check that each output file can be written, printing why not, before any scan.
+    """Check that no output path is a folder and each one's parent folder exists, before any scan.
+
+    Only those two mistakes are caught, so that a typo costs no check; whether the file can
+    be written, for example with the permissions of its folder, shows when it is written.
+    The reason is printed for every path that fails.
 
     Args:
         paths: Option name mapped to the path given for it, or None when not given.
@@ -404,38 +409,30 @@ def _print_scan_summary(result: ScanResult) -> None:
     )
 
 
-def _print_numbered_dirs(result: ScanResult) -> None:
-    """Print the numbered folders of a scan, which are reported but never cleaned.
+def _print_scan_lists(result: ScanResult) -> None:
+    """Print what a scan found besides its groups, each list only when it has paths.
+
+    The numbered folders are never renamed or merged, and the groups inside them are warned, so
+    `clean` takes them only with ``--include-warned``. The folders that could not be listed
+    have files missing from the groups. A lone numbered file has no plain file and no other
+    copy, so it is in no group; that list is for information, it never changes the verdict,
+    and `clean` never touches those files.
 
     Args:
         result: The scan.
     """
-    _print_path_list("Numbered folders", "never cleaned", result.numbered_dirs, result.root)
-
-
-def _print_unreadable_dirs(result: ScanResult) -> None:
-    """Print the folders a scan could not list, whose files are missing from its groups.
-
-    Args:
-        result: The scan.
-    """
+    _print_path_list(
+        "Numbered folders",
+        "never renamed or merged; groups inside them are cleaned only with --include-warned",
+        result.numbered_dirs,
+        result.root,
+    )
     _print_path_list(
         "Folders that could not be listed",
         "so their files are missing",
         result.unreadable_dirs,
         result.root,
     )
-
-
-def _print_lone_files(result: ScanResult) -> None:
-    """Print the lone numbered files, when there are any.
-
-    A lone numbered file has no plain file and no other copy, so it is in no group. The list
-    is for information: it never changes the verdict, and `clean` never touches these files.
-
-    Args:
-        result: The scan.
-    """
     _print_path_list(
         "Lone numbered files",
         "no plain file and no other copy; listed for information, never cleaned",
@@ -475,9 +472,7 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
     """
     root = report.scan.root
     _print_scan_summary(report.scan)
-    _print_numbered_dirs(report.scan)
-    _print_unreadable_dirs(report.scan)
-    _print_lone_files(report.scan)
+    _print_scan_lists(report.scan)
 
     counts = report.rule_counts()
     folder_details = {r.rule: r.detail for r in report.global_results}
@@ -539,7 +534,7 @@ def _yellow_message(report: FolderReport, counted: str, *, include_warned: bool)
     """Explain a yellow verdict: where the warnings are and what `clean` does about them.
 
     `--include-warned` is mentioned only for warned groups that a cleanup would otherwise leave
-    out, so not for accepted groups, which are always cleaned.
+    out (`needs_include_warned`), so not for accepted groups outside numbered folders.
 
     Args:
         report: The folder report.
@@ -558,7 +553,7 @@ def _yellow_message(report: FolderReport, counted: str, *, include_warned: bool)
     warnings = f"warnings only ({counted})" + (
         f" and about the folder ({rules})" if folder_rules else ""
     )
-    if all(g.accepted for g in warned):
+    if not any(needs_include_warned(g) for g in warned):
         return f"{warnings}; {acts_on}"
     if include_warned:
         return f"{warnings}; {acts_on} and, as asked, on warned ones"
@@ -720,7 +715,7 @@ def _report_json(report: FolderReport) -> dict[str, object]:
         ],
         "numbered_dirs": [str(p) for p in report.scan.numbered_dirs],
         "unreadable_dirs": [str(p) for p in report.scan.unreadable_dirs],
-        "lone_files": [p.relative_to(root).as_posix() for p in report.scan.lone_files],
+        "lone_files": [str(p) for p in report.scan.lone_files],
         "groups": [
             {
                 "group": g.group.relative_to(root),

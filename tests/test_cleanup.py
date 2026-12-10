@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 from collections.abc import Callable, Mapping
@@ -133,6 +134,25 @@ def test_plan_leaves_groups_inside_numbered_folders_out_unless_included(root: Pa
     ]
 
 
+def test_plan_leaves_accepted_groups_inside_numbered_folders_out_unless_included(
+    root: Path,
+) -> None:
+    """Accepting covers red results, not the warning about where the group is."""
+    _ladder(root / "Projects (1)", "f.md", ["longer text", "short"])
+    _ladder(root, "reviewed.md", ["longer text", "short"])
+    accepted = {**_accept(root, "Projects (1)/f.md"), **_accept(root, "reviewed.md")}
+    report = _check(root, accepted=accepted)
+
+    default, _ = plan_cleanup(report, skip_flagged=False)
+    included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
+
+    assert [p.report.group.relative_to(root) for p in default] == ["reviewed.md"]
+    assert sorted(p.report.group.relative_to(root) for p in included) == [
+        "Projects (1)/f.md",
+        "reviewed.md",
+    ]
+
+
 def test_plan_cleans_the_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> None:
     """When the numbered folder is the scanned folder, its groups are not warned for that."""
     scanned = tmp_path / "Projects (1)"
@@ -239,18 +259,9 @@ def test_manifest_exists_while_the_first_group_is_being_handled(
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     seen: list[bool] = []
-    real_remove = os.remove
-
-    def remove_after_looking_for_the_manifest(path: str | os.PathLike[str]) -> None:
-        """Note whether the manifest exists at the first deletion, then delete for real.
-
-        Args:
-            path: File to delete.
-        """
-        seen.append((backup / "manifest.json").is_file())
-        real_remove(path)
-
-    monkeypatch.setattr(os, "remove", remove_after_looking_for_the_manifest)
+    _after_deleting(
+        monkeypatch, root / "a.md", lambda: seen.append((backup / "manifest.json").is_file())
+    )
 
     apply_cleanup(planned, root=root, backup_dir=backup)
 
@@ -283,6 +294,159 @@ def test_apply_skips_group_changed_since_check(root: Path, tmp_path: Path) -> No
     assert [o.status for o in outcomes] == ["skipped", "done"]
     assert all(p.exists() for p in changed)
     assert not (root / "b (1).md").exists()
+
+
+def test_backup_that_cannot_be_copied_skips_its_group_and_the_run_continues(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An error while copying a backup, with nothing deleted yet, skips the group, not the run."""
+    paths = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_copy = shutil.copy2
+
+    def copy_unless_it_is_copy_1(src: Path, dst: Path) -> object:
+        """Copy for real, except that the backup of copy 1 fails.
+
+        Args:
+            src: File to copy.
+            dst: Where the copy goes.
+
+        Returns:
+            object: What `shutil.copy2` returns.
+
+        Raises:
+            PermissionError: For `a (1).md`.
+        """
+        if src.name == "a (1).md":
+            raise PermissionError(13, "Permission denied", str(src))
+        return real_copy(src, dst)
+
+    monkeypatch.setattr(shutil, "copy2", copy_unless_it_is_copy_1)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert "Permission denied" in outcomes[0].detail
+    assert all(p.exists() for p in paths)
+    # The kept copy was backed up before the failure, and the manifest says so.
+    assert [a["action"] for a in outcomes[0].actions] == ["backup"]
+    manifest = json.loads((tmp_path / "backup" / "manifest.json").read_text(encoding="utf-8"))
+    assert [g["status"] for g in manifest["groups"]] == ["skipped", "done"]
+    assert [a["action"] for a in manifest["groups"][0]["actions"]] == ["backup"]
+
+
+def test_backup_that_differs_skips_its_group_before_any_deletion(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backup whose hash differs skips the group, and the run goes on with the next one."""
+    paths = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_copy = shutil.copy2
+
+    def copy_garbling_copy_1(src: Path, dst: Path) -> object:
+        """Copy for real, then damage the backup of copy 1.
+
+        Args:
+            src: File to copy.
+            dst: Where the copy goes.
+
+        Returns:
+            object: What `shutil.copy2` returns.
+        """
+        result = real_copy(src, dst)
+        if src.name == "a (1).md":
+            Path(dst).write_bytes(b"garbled")
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", copy_garbling_copy_1)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert outcomes[0].detail == "backup of a (1).md differs; nothing deleted"
+    assert all(p.exists() for p in paths)
+    assert [a["action"] for a in outcomes[0].actions] == ["backup"]
+
+
+def test_copy_changed_before_the_first_deletion_skips_its_group(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The re-check right before the first deletion skips the group when nothing is deleted yet."""
+    paths = _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_copy = shutil.copy2
+
+    def copy_then_edit_the_first_file_to_delete(src: Path, dst: Path) -> object:
+        """Copy for real; once the last backup is made, edit copy 1, which is deleted first.
+
+        Args:
+            src: File to copy.
+            dst: Where the copy goes.
+
+        Returns:
+            object: What `shutil.copy2` returns.
+        """
+        result = real_copy(src, dst)
+        if src == paths[0]:
+            paths[1].write_text("edited while the backups were made", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", copy_then_edit_the_first_file_to_delete)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert outcomes[0].detail == "a (1).md changed before its deletion; nothing deleted"
+    assert all(p.exists() for p in paths)
+    assert [a["action"] for a in outcomes[0].actions] == ["backup"] * 3
+
+
+@pytest.mark.parametrize(
+    ("failing", "statuses", "remaining"),
+    [
+        ("a (1).md", ["skipped", "done"], ["a (1).md", "a (2).md", "a.md"]),
+        ("a.md", ["stopped"], ["a (2).md", "a.md"]),
+    ],
+    ids=["first deletion fails, so nothing is deleted", "second deletion fails, so one is"],
+)
+def test_a_failing_deletion_stops_the_run_only_once_something_is_deleted(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+    statuses: list[str],
+    remaining: list[str],
+) -> None:
+    """Before its first deletion a group is only skipped; after it, the run stops."""
+    _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_remove = os.remove
+
+    def remove_unless_locked(path: str | os.PathLike[str]) -> None:
+        """Delete for real, except one file that cannot be deleted.
+
+        Args:
+            path: File to delete.
+
+        Raises:
+            PermissionError: For the file named by `failing`.
+        """
+        if Path(path).name == failing:
+            raise PermissionError(13, "Permission denied", str(path))
+        real_remove(path)
+
+    monkeypatch.setattr(os, "remove", remove_unless_locked)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == statuses
+    assert "Permission denied" in outcomes[0].detail
+    assert sorted(p.name for p in root.glob("a*.md")) == remaining
+    assert [a["action"] for a in outcomes[0].actions].count("backup") == 3
 
 
 @windows_only
@@ -477,22 +641,10 @@ def test_search_skips_a_candidate_that_fails_while_it_is_read(
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
     kept_sha = _sha(kept)
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    real_remove = os.remove
     real_open: Callable[..., IO[Any]] = Path.open
-    deletions_done = False
-
-    def remove_and_note_the_last(path: str | os.PathLike[str]) -> None:
-        """Delete for real; the plain file is the last copy to go.
-
-        Args:
-            path: File to delete.
-        """
-        nonlocal deletions_done
-        real_remove(path)
-        deletions_done = Path(path) == plain
 
     def open_after_the_client_moved_the_file(self: Path, *args: Any, **kwargs: Any) -> IO[Any]:
-        """Once the deletions are done, let the sync client move the kept copy under the search.
+        """Let the sync client move the kept copy under the search that has just found it.
 
         The kept copy is renamed to the plain name after the search saw it, and reading its old
         path then fails.
@@ -506,20 +658,23 @@ def test_search_skips_a_candidate_that_fails_while_it_is_read(
             IO[Any]: The opened file.
 
         Raises:
-            OSError: The first time the kept copy's old path is opened after the deletions.
+            OSError: When the kept copy's old path is opened.
         """
-        nonlocal deletions_done
-        if deletions_done and self == kept:
-            deletions_done = False
+        if self == kept:
             os.rename(kept, plain)
             raise error(f"{self} is gone")
         return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(os, "remove", remove_and_note_the_last)
-    monkeypatch.setattr(Path, "open", open_after_the_client_moved_the_file)
+    # The plain file is the last copy to go; from then on the search runs.
+    after_plain_deleted = _after_deleting(
+        monkeypatch,
+        plain,
+        lambda: monkeypatch.setattr(Path, "open", open_after_the_client_moved_the_file),
+    )
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
+    assert after_plain_deleted
     assert outcome.status == "done"
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
     assert _sha(plain) == kept_sha
@@ -532,22 +687,11 @@ def test_group_stops_when_no_candidate_holds_the_kept_copy(
     """The group stops with "no longer found" only when no candidate holds the kept copy."""
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    real_remove = os.remove
-
-    def remove_and_lose_the_kept_copy(path: str | os.PathLike[str]) -> None:
-        """Delete for real; with the last deletion, the kept copy disappears as well.
-
-        Args:
-            path: File to delete.
-        """
-        real_remove(path)
-        if Path(path) == plain:
-            real_remove(kept)
-
-    monkeypatch.setattr(os, "remove", remove_and_lose_the_kept_copy)
+    after_plain_deleted = _after_deleting(monkeypatch, plain, lambda: os.remove(kept))
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
+    assert after_plain_deleted
     assert outcome.status == "stopped"
     assert outcome.detail == "the kept copy is no longer found"
 

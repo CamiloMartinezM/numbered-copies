@@ -12,7 +12,7 @@
     },
     {
       "rule": 2,
-      "title": "Complete ladder: plain file and copies (1) to (max), no gaps",
+      "title": "Complete ladder: plain file and copies (1) to (max), no gaps, all spelled alike",
       "counts": {
         "green": 5
       }
@@ -91,7 +91,7 @@
     {
       "rule": 10,
       "status": "yellow",
-      "detail": "1 numbered folder, not cleaned"
+      "detail": "1 numbered folder, never renamed or merged"
     }
   ],
   "numbered_dirs": [
@@ -179,7 +179,7 @@
         {
           "rule": 9,
           "status": "green",
-          "detail": "readable, not empty, not nested"
+          "detail": "readable, unchanged, not empty, not nested, one file per copy number"
         }
       ]
     },
@@ -251,7 +251,7 @@
         {
           "rule": 9,
           "status": "green",
-          "detail": "readable, not empty, not nested"
+          "detail": "readable, unchanged, not empty, not nested, one file per copy number"
         }
       ]
     },
@@ -345,7 +345,7 @@
         {
           "rule": 9,
           "status": "green",
-          "detail": "readable, not empty, not nested"
+          "detail": "readable, unchanged, not empty, not nested, one file per copy number"
         }
       ]
     },
@@ -417,7 +417,7 @@
         {
           "rule": 9,
           "status": "green",
-          "detail": "readable, not empty, not nested"
+          "detail": "readable, unchanged, not empty, not nested, one file per copy number"
         }
       ]
     },
@@ -489,7 +489,7 @@
         {
           "rule": 9,
           "status": "green",
-          "detail": "readable, not empty, not nested"
+          "detail": "readable, unchanged, not empty, not nested, one file per copy number"
         }
       ]
     }

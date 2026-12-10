@@ -273,8 +273,8 @@ def test_text_plain_file_and_kept_copy_with_nul_byte_is_red(tmp_path: Path) -> N
     assert _status(report, 5) is Status.RED
 
 
-def test_empty_older_copy_is_not_a_kind_for_rules_4_and_5(tmp_path: Path) -> None:
-    """An empty plain file next to a binary kept copy is a difference in size, not in content."""
+def test_empty_older_copy_is_left_out_of_rules_4_and_5(tmp_path: Path) -> None:
+    """Rules 4 and 5 compare only text and binary copies, so an empty plain file is left out."""
     _ladder(tmp_path, "Paper.pdf", {0: (b"", 0), 1: (b"%PDF\xff\x00 real bytes", 10)})
 
     report = _evaluate(_group(tmp_path, "Paper.pdf"))
@@ -284,7 +284,7 @@ def test_empty_older_copy_is_not_a_kind_for_rules_4_and_5(tmp_path: Path) -> Non
     assert report.verdict is Status.GREEN
 
 
-def test_empty_kept_copy_is_red_for_rule_9_but_not_a_kind_for_rules_4_and_5(
+def test_empty_kept_copy_is_red_for_rule_9_but_left_out_of_rules_4_and_5(
     tmp_path: Path,
 ) -> None:
     """An empty kept copy next to a binary plain file only fails rule 9."""
@@ -304,8 +304,19 @@ def test_empty_kept_copy_next_to_text_is_left_out_of_rules_4_5_and_8(tmp_path: P
     report = _evaluate(_group(tmp_path))
 
     assert [_status(report, rule) for rule in (4, 5, 8)] == [Status.NA] * 3
+    assert [_detail(report, rule) for rule in (4, 5, 8)] == ["(1) empty"] * 3
     assert _status(report, 3) is Status.RED
     assert _status(report, 9) is Status.RED
+
+
+def test_empty_plain_file_next_to_text_is_named_in_the_na_details(tmp_path: Path) -> None:
+    """With nothing to compare because the plain file is empty, the detail says so."""
+    _ladder(tmp_path, "a.md", {0: ("", 0), 1: ("hello\n", 10)})
+
+    report = _evaluate(_group(tmp_path))
+
+    assert [_status(report, rule) for rule in (4, 5, 8)] == [Status.NA] * 3
+    assert [_detail(report, rule) for rule in (4, 5, 8)] == ["plain empty"] * 3
 
 
 def test_too_large_kept_copy_is_not_binary_for_rules_4_5_and_8(
@@ -689,7 +700,7 @@ def test_binary_plain_file_replaced_by_text_kept_copy_is_red(tmp_path: Path) -> 
 
 
 def test_kind_change_in_rule_5_names_only_copies_of_the_other_kind(tmp_path: Path) -> None:
-    """Empty copies are no kind: only the binary copy is named when the kept copy is text."""
+    """Rule 5 compares only text and binary copies, so only the binary copy is named."""
     _ladder(
         tmp_path, "d.pdf", {0: (b"%PDF\xff\x00", 0), 1: (b"", 5), 2: (b"text of the new page", 10)}
     )

@@ -1,6 +1,6 @@
 Folder: <folder>
 14 files scanned, 5 groups, 13 files in groups (285.0 B)
-Numbered folders (1), never cleaned:
+Numbered folders (1), never renamed or merged; groups inside them are cleaned only with --include-warned:
   archive (1)
 5 groups
 ┏━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┓
