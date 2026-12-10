@@ -1,0 +1,301 @@
+"""Parse numbered copy names, group copies per folder, and read their content.
+
+A *copy* is a file named like its *plain file* plus ``" (N)"`` before the last extension:
+``AGENTS (2).md`` is copy 2 of ``AGENTS.md``. A *group* is a plain name with its copies in
+one folder; number 0 stands for the plain file itself.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path, PurePath
+from typing import TYPE_CHECKING
+
+from numbered_copies.files import find_dirs, find_files
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+__all__ = [
+    "TEXT_SIZE_LIMIT",
+    "CopyFile",
+    "FileContent",
+    "Group",
+    "ScanResult",
+    "parse_copy_name",
+    "read_content",
+    "scan_folder",
+]
+
+# Files larger than this are hashed but not decoded, so text rules treat them as binary.
+TEXT_SIZE_LIMIT = 64 * 1024 * 1024
+
+# A stem ending in " (N)" with N a positive integer without leading zeros.
+_COPY_STEM = re.compile(r"^(?P<stem>.+) \((?P<number>[1-9][0-9]*)\)$")
+
+_HASH_CHUNK = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class CopyFile:
+    """One file of a group, with the metadata read during the scan.
+
+    Attributes:
+        path: Path of the file as walked from the scanned folder.
+        number: Copy number; 0 for the plain file.
+        size: Size in bytes, or None if the file could not be stat'ed.
+        mtime_ns: Modification time in nanoseconds, or None if the file could not be stat'ed.
+    """
+
+    path: Path
+    number: int
+    size: int | None
+    mtime_ns: int | None
+
+
+@dataclass(frozen=True)
+class Group:
+    """A plain name and its numbered copies in one folder.
+
+    Attributes:
+        folder: Folder holding the group.
+        plain_name: File name of the plain file, whether or not it exists.
+        copies: Files of the group keyed by copy number, ascending; 0 is the plain file.
+        nested: True when a file of this group also belongs to another group, as in
+            ``a.md``, ``a (1).md``, ``a (1) (1).md``.
+    """
+
+    folder: Path
+    plain_name: str
+    copies: dict[int, CopyFile]
+    nested: bool
+
+    @property
+    def plain_path(self) -> Path:
+        """Path of the plain file (it may not exist)."""
+        return self.folder / self.plain_name
+
+    @property
+    def max_number(self) -> int:
+        """Highest copy number in the group."""
+        return max(self.copies)
+
+    @property
+    def kept(self) -> CopyFile:
+        """The highest-numbered copy, the one a cleanup keeps."""
+        return self.copies[self.max_number]
+
+    def relative_to(self, root: Path) -> str:
+        """Return the plain file's path relative to `root`, with forward slashes.
+
+        Args:
+            root: The scanned folder.
+
+        Returns:
+            str: For example ``"docs/notes.md"``.
+        """
+        return self.plain_path.relative_to(root).as_posix()
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    """Everything one scan of a folder found.
+
+    Attributes:
+        root: The scanned folder as given.
+        files_scanned: Number of files seen.
+        groups: Groups sorted by their relative path.
+        numbered_dirs: Folders whose names look like numbered copies (reported, not grouped).
+        unreadable_dirs: Folders that could not be listed, so their files are missing.
+    """
+
+    root: Path
+    files_scanned: int
+    groups: list[Group]
+    numbered_dirs: list[Path]
+    unreadable_dirs: list[Path]
+
+
+@dataclass(frozen=True)
+class FileContent:
+    """What reading one file gave.
+
+    Attributes:
+        sha256: Hex digest of the bytes, or None if the file could not be read.
+        text: The content decoded as UTF-8 (a leading BOM removed), or None for binary files,
+            files larger than `TEXT_SIZE_LIMIT`, and unreadable files.
+        error: Why the file could not be read, or None.
+    """
+
+    sha256: str | None
+    text: str | None
+    error: str | None
+
+
+def parse_copy_name(name: str) -> tuple[str, int] | None:
+    """Split a copy name into its plain name and copy number.
+
+    The number sits before the last extension, as `pathlib` defines it, so a leading-dot
+    name such as ``.gitignore (1)`` has no extension.
+
+    Args:
+        name: A file or folder name.
+
+    Returns:
+        tuple[str, int] | None: ``(plain_name, number)``, or None when `name` is not a copy.
+
+    Examples:
+        >>> parse_copy_name("archive.tar (1).gz")
+        ('archive.tar.gz', 1)
+        >>> parse_copy_name("Report (final).md") is None
+        True
+    """
+    suffix = PurePath(name).suffix
+    stem = name[: len(name) - len(suffix)]
+    match = _COPY_STEM.match(stem)
+    if match is None:
+        return None
+    return match["stem"] + suffix, int(match["number"])
+
+
+def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
+    """Find every group of numbered copies below `root`, reading metadata only.
+
+    A group needs at least two files: the plain file and a copy, or two copies. Symlinked
+    folders and Windows junctions are not followed, and paths stay as walked from `root`.
+
+    Args:
+        root: Folder to scan.
+        exclude_dirs: Glob patterns for folder names to skip with everything below them.
+
+    Returns:
+        ScanResult: The groups, numbered folders, and folders that could not be listed.
+
+    Raises:
+        NotADirectoryError: If `root` is not an existing folder.
+    """
+    if not root.is_dir():
+        raise NotADirectoryError(f"Not a folder: {root}")
+
+    unreadable: set[Path] = set()
+
+    def note_unreadable(error: OSError) -> None:
+        """Remember a folder the walk could not list.
+
+        Args:
+            error: The error `os.walk` reported; its `filename` is the folder.
+        """
+        unreadable.add(Path(error.filename) if error.filename else root)
+
+    files = find_files(
+        root,
+        name_patterns="*",
+        followlinks=False,
+        as_path=True,
+        resolve=False,
+        exclude_dirs=exclude_dirs,
+        onerror=note_unreadable,
+    )
+    dirs = find_dirs(
+        root,
+        followlinks=False,
+        resolve=False,
+        exclude_dirs=exclude_dirs,
+        onerror=note_unreadable,
+    )
+
+    names_by_folder: dict[Path, set[str]] = defaultdict(set)
+    for file in files:
+        names_by_folder[file.parent].add(file.name)
+
+    groups: list[Group] = []
+    for folder, names in names_by_folder.items():
+        # Copy numbers per plain name, then the plain file where it exists.
+        numbered: dict[str, dict[int, str]] = defaultdict(dict)
+        for name in names:
+            parsed = parse_copy_name(name)
+            if parsed is not None:
+                plain_name, number = parsed
+                numbered[plain_name][number] = name
+        for plain_name, members in numbered.items():
+            if plain_name in names:
+                members[0] = plain_name
+        # A lone numbered name, with neither a plain file nor another copy, is not a group:
+        # "Paper (2001).md" or "Report (1).pdf" alone duplicates nothing.
+        numbered = {plain: members for plain, members in numbered.items() if len(members) > 1}
+
+        # A file listed in two groups (a copy in one, the plain file of the other) nests both.
+        membership: dict[str, int] = defaultdict(int)
+        for members in numbered.values():
+            for name in members.values():
+                membership[name] += 1
+
+        for plain_name, members in numbered.items():
+            copies = {
+                number: _stat_copy(folder / members[number], number) for number in sorted(members)
+            }
+            nested = any(membership[name] > 1 for name in members.values())
+            groups.append(Group(folder, plain_name, copies, nested))
+
+    groups.sort(key=lambda group: group.relative_to(root))
+    numbered_dirs = [d for d in dirs if parse_copy_name(d.name) is not None]
+    return ScanResult(
+        root=root,
+        files_scanned=len(files),
+        groups=groups,
+        numbered_dirs=numbered_dirs,
+        unreadable_dirs=sorted(unreadable),
+    )
+
+
+def read_content(path: Path) -> FileContent:
+    """Hash a file and decode it as UTF-8 text when possible.
+
+    Args:
+        path: File to read.
+
+    Returns:
+        FileContent: The SHA-256 digest, the text (None for binary or very large files),
+            or the error that stopped the read.
+    """
+    digest = hashlib.sha256()
+    data: bytes | None = None  # stays None for files above the text-size limit
+    try:
+        with path.open("rb") as handle:
+            if os.fstat(handle.fileno()).st_size <= TEXT_SIZE_LIMIT:
+                data = handle.read()
+                digest.update(data)
+            else:
+                while chunk := handle.read(_HASH_CHUNK):
+                    digest.update(chunk)
+    except OSError as error:
+        return FileContent(sha256=None, text=None, error=f"{type(error).__name__}: {error}")
+
+    text: str | None = None
+    if data is not None:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = None
+    return FileContent(sha256=digest.hexdigest(), text=text, error=None)
+
+
+def _stat_copy(path: Path, number: int) -> CopyFile:
+    """Stat one file of a group.
+
+    Args:
+        path: The file.
+        number: Its copy number (0 for the plain file).
+
+    Returns:
+        CopyFile: Size and modification time, both None if the file cannot be stat'ed.
+    """
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return CopyFile(path, number, None, None)
+    return CopyFile(path, number, stat.st_size, stat.st_mtime_ns)

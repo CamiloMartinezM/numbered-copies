@@ -1,0 +1,103 @@
+[project]
+name = "numbered-copies"
+version = "0.1.0"
+description = "Find and safely clean up numbered copies (name (1).ext, name (2).ext, ...) left by sync clients."
+readme = "README.md"
+authors = [
+    { name = "CamiloMartinezM" }
+]
+keywords = ["duplicates", "sync", "cleanup", "cli", "google-drive"]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "cyclopts>=5.5.3",
+    "rich>=15.0.0",
+]
+
+[project.urls]
+Repository = "https://github.com/CamiloMartinezM/numbered-copies"
+Issues = "https://github.com/CamiloMartinezM/numbered-copies/issues"
+
+[project.scripts]
+numbered-copies = "numbered_copies.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12.21,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 99
+target-version = "py312"
+
+[tool.ruff.lint]
+select = [
+    "ALL", # include all the rules, including new ones
+]
+ignore = [
+    "D203",
+    "D213",
+    "D413",
+    "TRY003",  # Avoid specifying long messages outside the exception class
+    "EM102",   # Exception must not use an f-string literal, assign to variable first
+    "SIM108",  # Use ternary operator instead of `if`-`else`-block
+    "PLR5501", # Use `elif` instead of `else` then `if`, to reduce indentation
+    "ERA001",  # Found commented-out code
+    "T201",    # `print` found
+    "BLE001",  # Do not catch blind exception: `Exception`
+    "C901",    # Function is too complex
+    "PLR0912", # Too many branches
+    "UP031",   # Use format specifiers instead of percent format
+    "S101",    # Use of `assert` detected
+    "EM101",   # Exception must not use a string literal, assign to variable first
+    "PLR0913", # Too many arguments in function definition
+    "PLR0917", # Too many positional arguments
+    "PLR0915", # Too many statements
+    "TRY301",  # Abstract `raise` to an inner function
+    "PT009",   # Use a regular `assert` instead of unittest-style `assertAlmostEqual`
+    "PTH207",  # Replace `glob` with `Path.glob` or `Path.rglob`
+    "PTH103",  # `os.makedirs()` should be replaced by `Path.mkdir(parents=True)`
+    "PT027",   # Use `pytest.raises` instead of unittest-style `assertRaises`
+    "G004",    # Logging statement uses f-string
+    "PLR2004", # Magic values in comparisons
+    "B006",    # Do not use mutable data structures for argument defaults
+    "PLR0911", # Too many return statements
+    "ANN401",  # Dynamically typed expressions (typing.Any) are disallowed
+    # Ruff warns that COM812 conflicts with the formatter: the two can disagree about trailing
+    # commas on the same line. `ruff format` already manages them (skip-magic-trailing-comma
+    # is false), so the lint rule is redundant here.
+    "COM812",  # Trailing comma missing
+    # This project carries no per-file copyright headers.
+    "CPY001",  # Missing copyright notice at top of file
+    # `os.walk`, `os.stat` and `os.remove` are used on purpose: the walk controls symlink
+    # following, and the cleanup works on the exact walked paths.
+    "PTH",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests inspect private state, and their fixtures and stubs take arguments fixed by the caller.
+"tests/**" = ["SLF001", "ARG001", "ARG002", "PLC2701"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+
+[tool.mypy]
+strict = true
+# The commit hook passes single files; these let mypy name `src/numbered_copies/*.py` and
+# `tests/*.py` as the modules they are.
+mypy_path = "src"
+explicit_package_bases = true

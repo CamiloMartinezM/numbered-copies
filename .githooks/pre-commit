@@ -1,0 +1,17 @@
+#!/bin/sh
+# Block a commit whose staged Python files fail ruff or mypy.
+# Enable once per clone with: git config core.hooksPath .githooks
+# shortcut: checks each staged file as it is on disk, so unstaged edits to a partially staged
+# file are checked too; stash them first if that blocks a commit.
+
+files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
+[ -n "$files" ] || exit 0
+
+# Split the file list on newlines only, so paths with spaces stay whole.
+IFS='
+'
+status=0
+uv run ruff check $files || status=1
+uv run ruff format --check $files || status=1
+uv run mypy $files || status=1
+exit $status

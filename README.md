@@ -1,0 +1,128 @@
+# numbered-copies
+
+Find the numbered copies that sync clients leave behind, such as `notes.md`, `notes (1).md`, `notes (2).md`, check whether the highest-numbered copy is clearly the version to keep, and clean up safely: keep that copy under the plain name and remove the rest, with backups.
+
+It works on any folder: a synced drive, a notes folder, a downloads folder.
+
+## Where numbered copies come from
+
+Some cloud storage services, Google Drive among them, allow several files with the same name in one folder. A sync client that uploads a new file on every change, instead of updating the existing one, therefore piles up same-name files, and a desktop sync client shows them on your computer as `name.ext`, `name (1).ext`, `name (2).ext`: the cloud names stay identical, the numbers are added locally. Browsers and file managers produce the same pattern for repeated downloads or copies.
+
+Usually the highest number is the latest version, but not always: a copy can be newer and smaller because text was deleted, and two numbered files can be unrelated documents that merely share a name. The tool therefore checks before it changes anything.
+
+## Install
+
+With [uv](https://docs.astral.sh/uv/), as a command available everywhere:
+
+```sh
+uv tool install git+https://github.com/CamiloMartinezM/numbered-copies
+numbered-copies --help
+```
+
+Or from a clone, for development:
+
+```sh
+git clone https://github.com/CamiloMartinezM/numbered-copies
+cd numbered-copies
+uv sync                       # creates .venv with Python 3.12, cyclopts and rich
+uv run numbered-copies --help
+```
+
+## Usage
+
+```sh
+# List the groups from file metadata only (no file is read)
+numbered-copies scan ~/Sync
+
+# Read every copy and check the rules; exit code 0 green, 1 yellow, 2 red
+numbered-copies check ~/Sync --json report.json --write-flagged flagged.txt
+
+# Show what changed between the copies of warned and flagged groups
+numbered-copies check ~/Sync --diff
+
+# Dry run of the cleanup: prints the plan, changes nothing
+numbered-copies clean ~/Sync --skip-flagged
+
+# Clean the clear groups: back up every copy, delete the older ones, give the kept copy its plain name
+numbered-copies clean ~/Sync --skip-flagged --apply
+
+# Also clean the warned groups
+numbered-copies clean ~/Sync --skip-flagged --include-warned --apply
+```
+
+Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"`. From a clone, prefix the commands with `uv run`.
+
+`--exclude-dir NAME` (repeatable, glob patterns such as `.git` or `.*`) skips folders with everything below them. Symlinked folders and Windows junctions are never followed.
+
+## Groups and copies
+
+| Term | Meaning |
+|---|---|
+| Plain file | `name.ext` |
+| Copy N | `name (N).ext`: one space, then a positive number without leading zeros in parentheses, before the last extension (`archive.tar (1).gz`, `README (1)`, `.gitignore (1)`) |
+| Group | A plain name and its copies in one folder; at least two files, so a lone `Paper (2001).md` or `Report (1).pdf` is not a group |
+| Ladder | The copy numbers present in a group |
+| Kept copy | The highest-numbered copy, `(max)` |
+
+A group is **clear** with no yellow or red result, **warned** with yellow but no red, and **flagged** with any red.
+
+## Rules
+
+| # | Rule | Fails as |
+|---|---|---|
+| 1 | Every group has the same highest copy number | yellow (describes the folder, not a group) |
+| 2 | The ladder is complete: plain file and copies 1 to max, no gaps | red |
+| 3 | `(max)` is the largest copy in bytes (ties allowed) | red |
+| 4 | `(max)` has at least as many characters as the plain file | red |
+| 5 | `(max)` has at least as many characters as every other copy | red |
+| 6 | `(max)` is the newest copy | red; yellow when it shares its time with a copy of different content |
+| 7 | The newest copy is the largest | red; yellow when copies with different content share the newest time |
+| 8 | No line of another copy is missing from `(max)` | yellow |
+| 9 | Safe to act on: every copy readable, `(max)` not empty, no nested copies (`a (1) (1).md`) | red, never acceptable |
+| 10 | Every folder was listed and none is named like a numbered copy | yellow (numbered folders are reported, never cleaned) |
+
+Rules 4, 5 and 8 apply only to files that decode as UTF-8 text (up to 64 MiB) and show n/a otherwise, for example for PDFs; when other copies are text but `(max)` is not, rules 4 and 5 are red. Characters are Unicode code points; lines are compared exactly, ignoring blank lines, so an edited line counts as missing.
+
+The verdict is red when any group is flagged, yellow when a group is warned or rule 1 or 10 fails, and green otherwise.
+
+## Reviewing flagged groups
+
+A red result means "look before deleting". To clean a flagged group after you have checked it:
+
+1. `check --write-flagged flagged.txt` writes every flagged group as a commented-out entry, `# <fingerprint>  <relative path>`, after a comment with its red results. The fingerprint identifies the exact copies you are looking at.
+2. Look at the groups (`check --diff` shows the line differences) and remove the `# ` in front of the entries you accept. Be careful with groups without a plain file: numbered names without a plain file are often distinct documents.
+3. `clean --accept flagged.txt` treats the accepted groups' red results for rules 2 to 7 as yellow and cleans them. Rule 9 stays red. If a group's files changed after you reviewed it, its fingerprint no longer matches, the acceptance lapses, and the tool says so.
+
+The kept copy is always `(max)`; to keep a different copy, handle that group by hand.
+
+## Cleanup
+
+`clean` changes nothing without `--apply`, refuses while any group is flagged (unless accepted, or left out with `--skip-flagged`), and asks for confirmation unless `--yes`. It cleans clear and accepted groups; warned groups only with `--include-warned`. For each group it:
+
+1. checks that every copy still has the size, modification time and SHA-256 the check recorded, and that none of the copies to delete is read-only, and skips the group untouched otherwise;
+2. copies every copy, the kept one too, into the backup folder, keeping relative paths, and verifies each backup's hash;
+3. deletes the other copies from the highest number down to the plain file, verifying each one right before deleting it;
+4. gives the kept copy the plain name, finding it by hash if the sync client already renamed or renumbered it;
+5. verifies that the plain name now holds the kept copy, and rewrites `manifest.json` in the backup folder with every action and hash.
+
+The backup folder defaults to `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`, must lie outside the scanned folder, and must be empty. A run stops at the first group where a file no longer matches what it expects; an interrupted run (Ctrl+C) still records the current group's actions in the manifest.
+
+Exit codes of `clean`: 0 done or dry run, 1 cancelled or a group skipped, 2 refused, 3 stopped part-way.
+
+### Synced folders
+
+- Stop the sync client that created the copies before cleaning, or new copies keep appearing.
+- Deleting in a synced folder deletes in the cloud too (most services keep deleted files in a trash for a while), so the backups are a second safety net.
+- A desktop sync client may renumber the remaining siblings after a deletion. The cleanup deletes from the highest number down, verifies every file by hash before touching it, and finds the kept copy by hash before renaming it.
+
+## Development
+
+```sh
+uv run pytest
+uv run ruff check src tests
+uv run ruff format --check src tests
+uv run mypy src tests
+git config core.hooksPath .githooks   # once per clone: lint and type gate on commit
+```
+
+`docs/design.md` explains why the tool works the way it does; `AGENTS.md` and `CODING_STANDARDS.md` hold the working rules for contributors and coding agents.

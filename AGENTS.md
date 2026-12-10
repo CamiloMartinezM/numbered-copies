@@ -1,0 +1,48 @@
+# AGENTS.md
+
+Instructions for anyone, human or coding agent, who changes this repository.
+
+## What this repository is
+
+`numbered-copies` is a small command-line tool that finds numbered copies such as `name.ext`, `name (1).ext`, `name (2).ext` in any folder tree, checks whether the highest-numbered copy is clearly the one to keep, and can clean up the rest with backups. `README.md` describes the commands, the rules, and the cleanup procedure; `docs/design.md` explains why the tool works the way it does.
+
+- `src/numbered_copies/files.py`: folder walking (`find_files`, `find_dirs`, `format_size_bytes`).
+- `src/numbered_copies/copies.py`: copy-name parsing, groups, and file content.
+- `src/numbered_copies/rules.py`: the ten rules, group and folder reports, accept files.
+- `src/numbered_copies/cleanup.py`: cleanup plan, backups, manifest.
+- `src/numbered_copies/cli.py`: the `scan`, `check`, and `clean` commands (cyclopts and rich).
+
+## Safety
+
+- `scan` and `check` are read-only and may run on any folder.
+- `clean --apply` deletes and renames files. Run it only on throwaway folders, or on a real folder whose owner has approved that exact folder and those options. In a synced folder every deletion also reaches the cloud copy.
+- Tests build their folders in `tmp_path`; never point a test at a real folder.
+
+## Environment
+
+- Run Python and pytest through uv from the repository root, for example `uv run pytest tests/test_rules.py`; `uv run` builds `.venv` from `uv.lock` on first use. Change dependencies with `uv add` or `uv remove`, which update `pyproject.toml` and `uv.lock` together.
+- Run the tool itself with `uv run numbered-copies <command> <folder>`.
+- Every user-visible change gets an entry under `## Unreleased` in `CHANGELOG.md`.
+
+## Coding standards
+
+Read `CODING_STANDARDS.md` before writing or reviewing code or tests.
+
+## Validation
+
+After a change, review the diff against `CODING_STANDARDS.md`, then run:
+
+- the tests that cover the changed behavior, and the whole suite before finishing (`uv run pytest`);
+- `uv run ruff check src tests`, `uv run ruff format --check src tests`, and `uv run mypy src tests`;
+- a read-only `check` on a sample folder when output or rules changed.
+
+The commit hook `.githooks/pre-commit` runs `ruff check`, `ruff format --check` and `mypy` on staged Python files and blocks the commit on failure; enable it once per clone with `git config core.hooksPath .githooks`.
+
+## Git workflow
+
+- Work on a `feature/<topic>` or `fix/<topic>` branch cut from `main`, and merge it back with `git merge --no-ff <branch>` or a pull request.
+- Reference the issue a change fixes in the commit message or pull request.
+
+## Vocabulary
+
+Use the terms of `docs/design.md` consistently: *plain file* (`name.ext`), *copy N* (`name (N).ext`), *group* (a plain file and its copies in one folder), *ladder* (the copy numbers present), *kept copy* (the highest-numbered copy), and *clear*, *warned*, *flagged* for a group with no yellow or red, yellow but no red, or any red result.

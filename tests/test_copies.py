@@ -1,0 +1,238 @@
+"""Tests for copy-name parsing, grouping, and content reading."""
+
+import hashlib
+import os
+from pathlib import Path
+
+import pytest
+
+from numbered_copies import copies
+from numbered_copies.copies import parse_copy_name, read_content, scan_folder
+
+EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
+
+
+def _write(path: Path, content: str | bytes = "x") -> Path:
+    """Create `path` (and its parents) with the given content.
+
+    Args:
+        path: File to create.
+        content: Text (written as UTF-8 with line endings kept as given) or raw bytes.
+
+    Returns:
+        Path: The created file.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8", newline="")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("AGENTS (2).md", ("AGENTS.md", 2)),
+        ("AGENTS (1).md", ("AGENTS.md", 1)),
+        (f"Q1{EN_DASH}Q2 report (1).md", (f"Q1{EN_DASH}Q2 report.md", 1)),
+        ("archive.tar (1).gz", ("archive.tar.gz", 1)),
+        ("README (1)", ("README", 1)),
+        (".gitignore (1)", (".gitignore", 1)),
+        ("f(x) (1).md", ("f(x).md", 1)),
+        ("a (1) (1).md", ("a (1).md", 1)),
+        ("Report (12).pdf", ("Report.pdf", 12)),
+        ("AGENTS.md", None),
+        ("Report (final).md", None),
+        ("x (01).md", None),
+        ("x (0).md", None),
+        ("name(1).md", None),
+        ("(1).md", None),
+        (" (1).md", None),
+        ("x (1) .md", None),
+    ],
+)
+def test_parse_copy_name_cases(name: str, expected: tuple[str, int] | None) -> None:
+    """Only `stem (N).ext` with N >= 1, no leading zero, and one space counts as a copy."""
+    assert parse_copy_name(name) == expected
+
+
+def test_scan_groups_ladder_and_plain_file(tmp_path: Path) -> None:
+    """Copies group with their plain file per folder; unrelated files stay out."""
+    _write(tmp_path / "a.md", "a0")
+    _write(tmp_path / "a (1).md", "a1")
+    _write(tmp_path / "a (2).md", "a22")
+    _write(tmp_path / "b.txt")
+    _write(tmp_path / "sub" / "c.md")
+    _write(tmp_path / "sub" / "c (1).md")
+
+    scan = scan_folder(tmp_path)
+
+    assert scan.files_scanned == 6
+    assert [g.relative_to(tmp_path) for g in scan.groups] == ["a.md", "sub/c.md"]
+    group_a = scan.groups[0]
+    assert sorted(group_a.copies) == [0, 1, 2]
+    assert group_a.max_number == 2
+    assert group_a.kept.path == tmp_path / "a (2).md"
+    assert group_a.plain_path == tmp_path / "a.md"
+    assert group_a.kept.size == 3
+    assert group_a.kept.mtime_ns == os.stat(tmp_path / "a (2).md").st_mtime_ns
+    assert not group_a.nested
+
+
+def test_scan_ignores_lone_plain_files(tmp_path: Path) -> None:
+    """A folder without numbered copies has no groups."""
+    _write(tmp_path / "a.md")
+    _write(tmp_path / "Report (final).md")
+
+    assert scan_folder(tmp_path).groups == []
+
+
+def test_scan_lone_copy_forms_group_without_plain_file(tmp_path: Path) -> None:
+    """Copies whose plain file is missing still form a group, without number 0."""
+    _write(tmp_path / "x (1).md")
+    _write(tmp_path / "x (2).md")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "x.md"
+    assert sorted(group.copies) == [1, 2]
+
+
+def test_scan_ignores_lone_numbered_file_without_siblings(tmp_path: Path) -> None:
+    """A single numbered name with no plain file and no other copy is not a group."""
+    _write(tmp_path / "Report (1).pdf")
+    _write(tmp_path / "Holiday (2001).md")
+
+    assert scan_folder(tmp_path).groups == []
+
+
+def test_year_like_names_do_not_nest_real_copies(tmp_path: Path) -> None:
+    """A duplicate of a year-titled note is a normal group, not nested with a phantom group."""
+    _write(tmp_path / "Budget (2019).md", "v1")
+    _write(tmp_path / "Budget (2019) (1).md", "v2")
+
+    (group,) = scan_folder(tmp_path).groups
+
+    assert group.plain_name == "Budget (2019).md"
+    assert not group.nested
+
+
+def test_scan_marks_nested_groups(tmp_path: Path) -> None:
+    """A file that is a copy in one group and the plain file of another nests both groups."""
+    _write(tmp_path / "a.md")
+    _write(tmp_path / "a (1).md")
+    _write(tmp_path / "a (1) (1).md")
+    _write(tmp_path / "b.md")
+    _write(tmp_path / "b (1).md")
+
+    groups = {g.relative_to(tmp_path): g for g in scan_folder(tmp_path).groups}
+
+    assert sorted(groups) == ["a (1).md", "a.md", "b.md"]
+    assert groups["a.md"].nested
+    assert groups["a (1).md"].nested
+    assert not groups["b.md"].nested
+
+
+def test_scan_reports_numbered_dirs(tmp_path: Path) -> None:
+    """Numbered folders are reported, and files inside them are still scanned."""
+    _write(tmp_path / "Folder" / "f.md")
+    _write(tmp_path / "Folder (1)" / "f.md")
+    _write(tmp_path / "Folder (1)" / "f (1).md")
+
+    scan = scan_folder(tmp_path)
+
+    assert scan.numbered_dirs == [tmp_path / "Folder (1)"]
+    assert [g.relative_to(tmp_path) for g in scan.groups] == ["Folder (1)/f.md"]
+
+
+def test_scan_skips_excluded_dirs(tmp_path: Path) -> None:
+    """Excluded folder names hide their groups."""
+    _write(tmp_path / ".git" / "x.md")
+    _write(tmp_path / ".git" / "x (1).md")
+
+    assert scan_folder(tmp_path, exclude_dirs=[".git"]).groups == []
+    assert len(scan_folder(tmp_path).groups) == 1
+
+
+def test_unlistable_folder_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A folder the walk cannot list is reported instead of silently missing."""
+    _write(tmp_path / "ok" / "a.md")
+    locked = tmp_path / "locked"
+    _write(locked / "b.md")
+    real_scandir = os.scandir
+
+    def fake_scandir(path: str) -> object:
+        """Refuse to list `locked`, list everything else for real.
+
+        Args:
+            path: Folder `os.walk` wants to list.
+
+        Returns:
+            object: The real `os.scandir` iterator for other folders.
+
+        Raises:
+            PermissionError: For the locked folder.
+        """
+        if Path(path) == locked:
+            raise PermissionError(13, "Access is denied", path)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+    scan = scan_folder(tmp_path)
+
+    assert scan.unreadable_dirs == [locked]
+
+
+def test_scan_requires_existing_folder(tmp_path: Path) -> None:
+    """Scanning a folder that does not exist is an error, not an empty result."""
+    with pytest.raises(NotADirectoryError):
+        scan_folder(tmp_path / "missing")
+
+
+def test_scan_is_deterministic(tmp_path: Path) -> None:
+    """Scanning the same folder twice gives equal results."""
+    for name in ["z.md", "z (1).md", "a.md", "a (1).md", "m (1).md", "m (2).md"]:
+        _write(tmp_path / name)
+
+    first = scan_folder(tmp_path)
+    second = scan_folder(tmp_path)
+
+    assert first == second
+    assert [g.plain_name for g in first.groups] == ["a.md", "m.md", "z.md"]
+
+
+def test_read_content_text_binary_bom_and_error(tmp_path: Path) -> None:
+    """UTF-8 (with or without BOM) is text; other bytes are binary; unreadable gives an error."""
+    text_file = _write(tmp_path / "t.md", "héllo\nwörld\n")
+    bom_file = _write(tmp_path / "b.md", b"\xef\xbb\xbfabc")
+    binary_file = _write(tmp_path / "p.pdf", b"%PDF\xff\xfe\x00\x01")
+
+    text = read_content(text_file)
+    bom = read_content(bom_file)
+    binary = read_content(binary_file)
+    missing = read_content(tmp_path / "missing.md")
+
+    assert text.text == "héllo\nwörld\n"
+    assert text.sha256 == hashlib.sha256(text_file.read_bytes()).hexdigest()
+    assert text.error is None
+    assert bom.text == "abc"
+    assert binary.text is None
+    assert binary.sha256 == hashlib.sha256(b"%PDF\xff\xfe\x00\x01").hexdigest()
+    assert missing.sha256 is None
+    assert missing.text is None
+    assert missing.error is not None
+
+
+def test_read_content_large_file_hashes_without_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Files above the text-size limit are hashed but not decoded."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 4)
+    big = _write(tmp_path / "big.md", "0123456789")
+
+    content = read_content(big)
+
+    assert content.text is None
+    assert content.sha256 == hashlib.sha256(b"0123456789").hexdigest()

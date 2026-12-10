@@ -1,0 +1,611 @@
+"""Command line: ``numbered-copies scan | check | clean <folder>``.
+
+`scan` lists the groups from metadata alone. `check` reads every copy, evaluates the ten
+rules, and exits with 0, 1, or 2 for a green, yellow, or red folder. `clean` runs the same
+check, prints what it would do, and changes files only with ``--apply``.
+"""
+
+from __future__ import annotations
+
+import difflib
+import io
+import json
+import os
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated
+
+from cyclopts import App, Parameter, validators
+from rich.console import Console
+from rich.markup import escape
+from rich.progress import Progress
+from rich.prompt import Confirm
+from rich.table import Table
+from rich.text import Text
+
+from numbered_copies import __version__
+from numbered_copies.cleanup import (
+    CleanupRefusedError,
+    GroupOutcome,
+    PlannedGroup,
+    apply_cleanup,
+    default_backup_dir,
+    plan_cleanup,
+)
+from numbered_copies.copies import CopyFile, ScanResult, scan_folder
+from numbered_copies.files import format_size_bytes
+from numbered_copies.rules import (
+    RULES,
+    FolderReport,
+    GroupReport,
+    Status,
+    check_folder,
+    copy_label,
+    format_time,
+    read_accept_file,
+    write_flagged,
+)
+
+if TYPE_CHECKING:
+    from rich.console import JustifyMethod
+
+__all__ = ["app", "main"]
+
+# How a status shows in tables and in the verdict line.
+_MARK = {
+    Status.GREEN: "[green]●[/]",
+    Status.YELLOW: "[yellow]●[/]",
+    Status.RED: "[red]●[/]",
+    Status.NA: "[dim]-[/]",
+}
+_WORD = {
+    Status.GREEN: "[bold green]● GREEN[/]",
+    Status.YELLOW: "[bold yellow]● YELLOW[/]",
+    Status.RED: "[bold red]● RED[/]",
+}
+_DIFF_LINES = 40
+
+ExistingFolder = Annotated[
+    Path, Parameter(validator=validators.Path(exists=True, file_okay=False, dir_okay=True))
+]
+# One value per flag, so a folder argument after the option is never taken as a pattern.
+ExcludeDirs = Annotated[list[str] | None, Parameter(name="--exclude-dir", consume_multiple=False)]
+AcceptFile = Annotated[
+    Path | None, Parameter(validator=validators.Path(exists=True, dir_okay=False))
+]
+
+console = Console(highlight=False)
+
+app = App(
+    name="numbered-copies",
+    help=(
+        "Find numbered copies such as 'name (1).ext' left by sync clients, check whether the "
+        "highest-numbered copy is clearly the one to keep, and clean up safely."
+    ),
+    version=__version__,
+    default_parameter=Parameter(negative=()),
+)
+
+
+@app.command
+def scan(folder: ExistingFolder, /, *, exclude_dir: ExcludeDirs = None) -> int:
+    """List the groups of numbered copies from file metadata, without reading any file.
+
+    Args:
+        folder: Folder to scan.
+        exclude_dir: Folder name or glob pattern to skip with everything below it; repeat it
+            for more.
+
+    Returns:
+        int: Always 0.
+    """
+    root = Path(os.path.abspath(folder))
+    result = scan_folder(root, exclude_dirs=exclude_dir or ())
+    _print_scan_summary(result)
+    table = Table(title=f"{len(result.groups)} groups", title_justify="left")
+    table.add_column("Group")
+    table.add_column("Copies (size, modified)")
+    table.add_column("Newest", justify="center")
+    for group in result.groups:
+        lines = [
+            _copy_line(copy, kept=copy.number == group.max_number)
+            for copy in group.copies.values()
+        ]
+        times = {n: c.mtime_ns for n, c in group.copies.items() if c.mtime_ns is not None}
+        newest = copy_label(max(times, key=lambda n: (times[n], n))) if times else "?"
+        table.add_row(escape(group.relative_to(root)), "\n".join(lines), newest)
+    console.print(table)
+    return 0
+
+
+@app.command
+def check(
+    folder: ExistingFolder,
+    /,
+    *,
+    exclude_dir: ExcludeDirs = None,
+    accept: AcceptFile = None,
+    json_path: Annotated[Path | None, Parameter(name="--json")] = None,
+    write_flagged_to: Annotated[Path | None, Parameter(name="--write-flagged")] = None,
+    diff: bool = False,
+) -> int:
+    """Read every copy, check the ten rules, and show each as green, yellow, or red.
+
+    Args:
+        folder: Folder to check.
+        exclude_dir: Folder name or glob pattern to skip with everything below it; repeat it
+            for more.
+        accept: Accept file from --write-flagged with the entries of reviewed groups
+            uncommented; their red results for rules 2 to 7 count as yellow while their copies
+            are unchanged.
+        json_path: Write the full report, with every copy's size, time, and SHA-256, as JSON.
+        write_flagged_to: Write the flagged groups as commented-out accept entries, each after
+            a comment saying why.
+        diff: Show line differences between the kept copy and the others for warned and
+            flagged text groups.
+
+    Returns:
+        int: 0 for green, 1 for yellow, 2 for red (also when the accept file is malformed).
+    """
+    root = Path(os.path.abspath(folder))
+    accepted = _read_accept(accept)
+    if accepted is None:
+        return 2
+    report = _check(root, exclude_dir, accepted)
+    _print_report(report, diff=diff, include_warned=False)
+    if json_path is not None:
+        json_path.write_text(
+            json.dumps(_report_json(report), indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        console.print(f"Report written to {escape(str(json_path))}")
+    if write_flagged_to is not None:
+        count = write_flagged(report, write_flagged_to)
+        console.print(f"{count} flagged group(s) written to {escape(str(write_flagged_to))}")
+    return int(report.verdict)
+
+
+@app.command
+def clean(
+    folder: ExistingFolder,
+    /,
+    *,
+    exclude_dir: ExcludeDirs = None,
+    accept: AcceptFile = None,
+    skip_flagged: bool = False,
+    include_warned: bool = False,
+    apply: bool = False,
+    yes: bool = False,
+    backup_dir: Path | None = None,
+) -> int:
+    """Keep each group's highest-numbered copy under the plain name; a dry run unless --apply.
+
+    Clear and accepted groups are cleaned; warned groups only with --include-warned. Any
+    flagged (red) group stops the cleanup unless --skip-flagged leaves flagged groups out.
+    Every copy is first copied into the backup folder, which also receives a manifest of all
+    actions with their SHA-256 hashes.
+
+    Args:
+        folder: Folder to clean.
+        exclude_dir: Folder name or glob pattern to skip with everything below it; repeat it
+            for more.
+        accept: Accept file from --write-flagged with the entries of reviewed groups
+            uncommented; those groups are cleaned despite red results for rules 2 to 7.
+        skip_flagged: Clean the groups that are not flagged and leave flagged ones untouched.
+        include_warned: Also clean warned (yellow) groups that were not accepted.
+        apply: Actually back up, delete, and rename files.
+        yes: Do not ask for confirmation before applying.
+        backup_dir: Empty folder outside FOLDER for backups and the manifest; defaults to
+            ~/numbered-copies-backups/<folder name>-<time>.
+
+    Returns:
+        int: 0 when done (or a dry run), 1 when cancelled or a group was skipped, 2 when
+            refused, 3 when the run stopped part-way.
+    """
+    root = Path(os.path.abspath(folder))
+    accepted = _read_accept(accept)
+    if accepted is None:
+        return 2
+    report = _check(root, exclude_dir, accepted)
+    _print_report(report, diff=False, include_warned=include_warned)
+    try:
+        planned, flagged = plan_cleanup(
+            report, skip_flagged=skip_flagged, include_warned=include_warned
+        )
+    except CleanupRefusedError as error:
+        console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
+        return 2
+    planned_names = {p.report.group.relative_to(root) for p in planned}
+    warned_left = [
+        g
+        for g in report.groups
+        if g.verdict is Status.YELLOW and g.group.relative_to(root) not in planned_names
+    ]
+    _print_plan(planned, flagged, warned_left, root)
+    if not planned:
+        console.print("Nothing to clean.")
+        return 0
+    if not apply:
+        console.print("[bold]Dry run:[/] nothing was changed. Add --apply to clean these groups.")
+        return 0
+
+    backup = (
+        Path(os.path.abspath(backup_dir))
+        if backup_dir is not None
+        else default_backup_dir(root, datetime.now(tz=UTC).astimezone())
+    )
+    deletions = sum(len(p.delete) for p in planned)
+    question = (
+        f"Back up every copy, delete {deletions} files in {len(planned)} groups, and rename "
+        f"the kept copies? Backups go to {escape(str(backup))}"
+    )
+    if not yes and not Confirm.ask(question, console=console, default=False):
+        console.print("Cancelled; nothing was changed.")
+        return 1
+    try:
+        with Progress(console=console, transient=True) as progress:
+            task = progress.add_task("Cleaning", total=len(planned))
+            outcomes = apply_cleanup(
+                planned,
+                root=root,
+                backup_dir=backup,
+                on_group=lambda _outcome: progress.advance(task),
+            )
+    except CleanupRefusedError as error:
+        console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
+        return 2
+    _print_outcomes(outcomes, backup)
+    statuses = {o.status for o in outcomes}
+    if "stopped" in statuses:
+        return 3
+    if "skipped" in statuses:
+        return 1
+    return 0
+
+
+def _read_accept(accept: Path | None) -> dict[str, str] | None:
+    """Read the accept file, printing why when it is malformed.
+
+    Args:
+        accept: The accept file, or None.
+
+    Returns:
+        dict[str, str] | None: Accepted groups (empty without a file), or None when the file
+            is malformed.
+    """
+    if accept is None:
+        return {}
+    try:
+        return read_accept_file(accept)
+    except ValueError as error:
+        console.print(f"[bold red]Cannot use the accept file:[/] {escape(str(error))}")
+        return None
+
+
+def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) -> FolderReport:
+    """Scan `root`, read every copy with a progress bar, and evaluate the rules.
+
+    Accepted paths that match no group, and accepted groups whose copies changed since the
+    review, are reported.
+
+    Args:
+        root: Absolute folder to check.
+        exclude_dir: Folder-name patterns to skip.
+        accepted: Accepted groups, relative path mapped to the reviewed fingerprint.
+
+    Returns:
+        FolderReport: The report.
+    """
+    result = scan_folder(root, exclude_dirs=exclude_dir or ())
+    with Progress(console=console, transient=True) as progress:
+        task = progress.add_task("Reading copies", total=len(result.groups))
+        report = check_folder(
+            result, accepted=accepted, on_group=lambda _report: progress.advance(task)
+        )
+    groups = {g.group.relative_to(root): g for g in report.groups}
+    unknown = sorted(path for path in accepted if path not in groups)
+    stale = sorted(path for path in accepted if path in groups and not groups[path].accepted)
+    if unknown:
+        console.print(
+            f"[yellow]{len(unknown)} accepted path(s) match no group:[/] "
+            + ", ".join(escape(path) for path in unknown)
+        )
+    if stale:
+        console.print(
+            f"[yellow]{len(stale)} accepted group(s) changed since the review and are not "
+            "accepted:[/] " + ", ".join(escape(path) for path in stale)
+        )
+    return report
+
+
+def _print_scan_summary(result: ScanResult) -> None:
+    """Print the scanned folder and its file, group, and copy counts.
+
+    Args:
+        result: The scan.
+    """
+    copies = [c for g in result.groups for c in g.copies.values()]
+    size = sum(c.size for c in copies if c.size is not None)
+    console.print(f"[bold]Folder:[/] {escape(str(result.root))}")
+    console.print(
+        f"{result.files_scanned:,} files scanned, {len(result.groups):,} groups, "
+        f"{len(copies):,} files in groups ({format_size_bytes(size)})"
+    )
+
+
+def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> None:
+    """Print the rules table, the flagged and warned groups, optional diffs, and the verdict.
+
+    Args:
+        report: The folder report.
+        diff: Whether to print line differences for warned and flagged text groups.
+        include_warned: Whether a cleanup would include warned groups, for the verdict line.
+    """
+    root = report.scan.root
+    _print_scan_summary(report.scan)
+
+    counts = report.rule_counts()
+    folder_details = {r.rule: r.detail for r in report.global_results}
+    table = Table(title="Rules", title_justify="left")
+    columns: list[tuple[str, JustifyMethod]] = [
+        ("", "center"),
+        ("#", "right"),
+        ("Rule", "left"),
+        ("green", "right"),
+        ("yellow", "right"),
+        ("red", "right"),
+        ("n/a", "right"),
+        ("Folder", "left"),
+    ]
+    for name, justify in columns:
+        table.add_column(name, justify=justify)
+    for rule, title in RULES.items():
+        rule_counts = counts[rule]
+        worst = max(rule_counts, default=Status.NA)
+        table.add_row(
+            _MARK[worst],
+            str(rule),
+            escape(title),
+            *(str(rule_counts.get(s, "")) for s in (Status.GREEN, Status.YELLOW, Status.RED)),
+            str(rule_counts.get(Status.NA, "")),
+            escape(folder_details.get(rule, "")),
+        )
+    console.print(table)
+
+    flagged = [g for g in report.groups if g.verdict is Status.RED]
+    warned = [g for g in report.groups if g.verdict is Status.YELLOW]
+    if flagged:
+        console.print(_group_table(f"Flagged groups ({len(flagged)})", flagged, root))
+    if warned:
+        console.print(_group_table(f"Warned groups ({len(warned)})", warned, root))
+    if diff:
+        for group_report in flagged + warned:
+            _print_diffs(group_report, root)
+
+    clear = len(report.groups) - len(flagged) - len(warned)
+    counted = f"{len(flagged)} flagged, {len(warned)} warned, {clear} clear groups"
+    if report.verdict is Status.GREEN:
+        message = f"every rule passed; clean would keep (max) in all {clear} groups"
+    elif report.verdict is Status.YELLOW:
+        message = f"warnings only ({counted}); clean acts on clear and accepted groups" + (
+            " and, as asked, on warned ones" if include_warned else ", plus --include-warned"
+        )
+    else:
+        message = (
+            f"{counted}. Review the flagged ones (--diff), accept reviewed groups with "
+            "--accept, or leave them out with --skip-flagged"
+        )
+    console.print(f"Verdict: {_WORD[report.verdict]}: {message}")
+
+
+def _group_table(title: str, reports: list[GroupReport], root: Path) -> Table:
+    """Build a table of groups with their copies and their yellow and red results.
+
+    Args:
+        title: Table title.
+        reports: Group reports to show.
+        root: The scanned folder, for relative paths.
+
+    Returns:
+        Table: The table.
+    """
+    table = Table(title=title, title_justify="left", show_lines=True)
+    table.add_column("Group")
+    table.add_column("Copies (size, modified, characters)")
+    table.add_column("Rules")
+    for report in reports:
+        group = report.group
+        copies = []
+        for number, copy in group.copies.items():
+            text = report.contents[number].text
+            chars = f", {len(text):,} chars" if text is not None else ""
+            copies.append(_copy_line(copy, kept=number == group.max_number, extra=chars))
+        results = [
+            f"{_MARK[r.status]} {r.rule}: {escape(r.detail)}"
+            for r in report.results
+            if r.status >= Status.YELLOW
+        ]
+        name = escape(group.relative_to(root)) + (" [dim](accepted)[/]" if report.accepted else "")
+        table.add_row(name, "\n".join(copies), "\n".join(results))
+    return table
+
+
+def _print_diffs(report: GroupReport, root: Path) -> None:
+    """Print a unified diff from each other copy to the kept copy, for text groups.
+
+    Lines are printed as plain text, never parsed as markup, so backslashes and brackets
+    (LaTeX line breaks, Markdown links) show exactly as they are in the files.
+
+    Args:
+        report: The group report.
+        root: The scanned folder, for the heading.
+    """
+    group = report.group
+    kept_text = report.contents[group.max_number].text
+    if kept_text is None:
+        return
+    console.rule(Text(group.relative_to(root)))
+    for number, content in report.contents.items():
+        if number == group.max_number or content.text is None:
+            continue
+        lines = list(
+            difflib.unified_diff(
+                content.text.splitlines(),
+                kept_text.splitlines(),
+                fromfile=copy_label(number),
+                tofile=copy_label(group.max_number),
+                lineterm="",
+                n=1,
+            )
+        )
+        for line in lines[:_DIFF_LINES]:
+            style = {"+": "green", "-": "red", "@": "cyan"}.get(line[:1], "")
+            console.print(Text(line, style=style))
+        if len(lines) > _DIFF_LINES:
+            console.print(f"[dim]... {len(lines) - _DIFF_LINES} more diff lines[/]")
+
+
+def _print_plan(
+    planned: list[PlannedGroup],
+    flagged: list[GroupReport],
+    warned_left: list[GroupReport],
+    root: Path,
+) -> None:
+    """Print which groups a cleanup would change, and which groups it leaves alone.
+
+    Args:
+        planned: Groups to clean.
+        flagged: Flagged groups left out.
+        warned_left: Warned groups left out because --include-warned was not given.
+        root: The scanned folder, for relative paths.
+    """
+    deletions = sum(len(p.delete) for p in planned)
+    console.print(
+        f"[bold]Plan:[/] clean {len(planned)} groups: back up every copy, delete {deletions} "
+        f"files, then give each kept copy its plain name. Left alone: {len(flagged)} flagged "
+        f"and {len(warned_left)} warned groups"
+        + (" (add --include-warned to clean those)." if warned_left else ".")
+    )
+    if not planned:
+        return
+    table = Table(title_justify="left")
+    table.add_column("Group")
+    table.add_column("Keep", justify="center")
+    table.add_column("Delete")
+    for plan in planned:
+        table.add_row(
+            escape(plan.report.group.relative_to(root)),
+            copy_label(plan.keep.number),
+            ", ".join(copy_label(c.number) for c in plan.delete),
+        )
+    console.print(table)
+
+
+def _print_outcomes(outcomes: list[GroupOutcome], backup: Path) -> None:
+    """Print how the cleanup went and where the backups are.
+
+    Args:
+        outcomes: One outcome per handled group.
+        backup: The backup folder.
+    """
+    done = [o for o in outcomes if o.status == "done"]
+    others = [o for o in outcomes if o.status != "done"]
+    console.print(f"[bold green]{len(done)} groups cleaned.[/]")
+    if others:
+        table = Table(title="Not cleaned", title_justify="left")
+        table.add_column("Group")
+        table.add_column("Status")
+        table.add_column("Why")
+        for outcome in others:
+            table.add_row(escape(outcome.group), outcome.status, escape(outcome.detail))
+        console.print(table)
+    console.print(f"Backups and manifest: {escape(str(backup))}")
+
+
+def _report_json(report: FolderReport) -> dict[str, object]:
+    """Turn a folder report into JSON-ready data.
+
+    Args:
+        report: The folder report.
+
+    Returns:
+        dict[str, object]: The report with every rule count, group, copy, and hash.
+    """
+    root = report.scan.root
+    counts = report.rule_counts()
+    return {
+        "tool": f"numbered-copies {__version__}",
+        "folder": str(root),
+        "checked_at": datetime.now(tz=UTC).astimezone().isoformat(timespec="seconds"),
+        "verdict": report.verdict.name.lower(),
+        "files_scanned": report.scan.files_scanned,
+        "rules": [
+            {
+                "rule": rule,
+                "title": title,
+                "counts": {s.name.lower(): n for s, n in sorted(counts[rule].items())},
+            }
+            for rule, title in RULES.items()
+        ],
+        "folder_results": [
+            {"rule": r.rule, "status": r.status.name.lower(), "detail": r.detail}
+            for r in report.global_results
+        ],
+        "numbered_dirs": [str(p) for p in report.scan.numbered_dirs],
+        "unreadable_dirs": [str(p) for p in report.scan.unreadable_dirs],
+        "groups": [
+            {
+                "group": g.group.relative_to(root),
+                "verdict": g.verdict.name.lower(),
+                "accepted": g.accepted,
+                "kept": g.group.max_number,
+                "copies": [
+                    {
+                        "number": number,
+                        "name": copy.path.name,
+                        "size": copy.size,
+                        "mtime_ns": copy.mtime_ns,
+                        "sha256": g.contents[number].sha256,
+                        "characters": (
+                            len(text) if (text := g.contents[number].text) is not None else None
+                        ),
+                        "error": g.contents[number].error,
+                    }
+                    for number, copy in g.group.copies.items()
+                ],
+                "results": [
+                    {"rule": r.rule, "status": r.status.name.lower(), "detail": r.detail}
+                    for r in g.results
+                ],
+            }
+            for g in report.groups
+        ],
+    }
+
+
+def _copy_line(copy: CopyFile, *, kept: bool, extra: str = "") -> str:
+    """Describe one copy on one line: label, size, modification time, and extras.
+
+    Args:
+        copy: The copy.
+        kept: Whether it is the kept copy, which gets a marker.
+        extra: Text appended after the time, such as a character count.
+
+    Returns:
+        str: Rich markup for the line.
+    """
+    # Exact bytes: copies often differ by a few bytes, which rounded units would hide.
+    size = f"{copy.size:,} B" if copy.size is not None else "?"
+    when = format_time(copy.mtime_ns)[:16] if copy.mtime_ns is not None else "?"
+    line = f"{copy_label(copy.number)} {size}, {when}{extra}"
+    return f"[bold]{line}  <- kept[/]" if kept else line
+
+
+def main() -> None:
+    """Run the command line and exit with the command's exit code."""
+    # Windows consoles and pipes may default to a legacy code page without "●" or non-ASCII
+    # file names.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    app(result_action="sys_exit")
