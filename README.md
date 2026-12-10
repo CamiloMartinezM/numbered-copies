@@ -56,7 +56,7 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 
 `--exclude-dir NAME` (repeatable, glob patterns such as `.git` or `.*`) skips folders with everything below them. Symlinked folders and Windows junctions are never followed.
 
-`scan` and `check` name two kinds of folder under the summary, relative to the scanned folder, up to 20 of each followed by "and N more" (`check --json` keeps the full lists): numbered folders such as `Projects (1)`, which are never renamed or merged (the groups inside them are cleaned only with `--include-warned`), and folders that could not be listed, whose files are missing from the result. Exit codes of `scan`: 0, or 1 when a folder could not be listed, because groups may then be missing from its list; numbered folders alone leave it at 0.
+`scan` and `check` name two kinds of folder under the summary, relative to the scanned folder, up to 20 of each followed by "and N more" (`check --json` keeps the full lists, as `numbered_dirs`, `unreadable_dirs` and `lone_files`, all with absolute paths as walked): numbered folders such as `Projects (1)`, which are never renamed or merged (the groups inside them are cleaned only with `--include-warned`), and folders that could not be listed, whose files are missing from the result. Exit codes of `scan`: 0, or 1 when a folder could not be listed, because groups may then be missing from its list; numbered folders alone leave it at 0.
 
 `check` looks at the `--json` and `--write-flagged` paths before it reads anything: a path that is a folder, or whose parent folder does not exist, is named in a message and ends the command with exit code 2, so a typo costs no check. An existing file is overwritten.
 
@@ -73,7 +73,7 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 
 A group is **clear** with no yellow or red result, **warned** with yellow but no red, and **flagged** with any red.
 
-`scan` and `check` list lone numbered files under "Lone numbered files" after the summary, and `check --json` has them as `lone_files`, because one can be what is left after a sync client deleted its siblings. The list is for information: it never changes the verdict or the exit code, and `clean` never touches these files.
+`scan` and `check` list lone numbered files under "Lone numbered files" after the summary, and `check --json` has them as `lone_files`, with absolute paths like `numbered_dirs`, because one can be what is left after a sync client deleted its siblings. The list is for information: it never changes the verdict or the exit code, and `clean` never touches these files.
 
 ## Rules
 

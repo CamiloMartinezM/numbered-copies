@@ -730,7 +730,7 @@ def _report_json(report: FolderReport) -> dict[str, object]:
         ],
         "numbered_dirs": [str(p) for p in report.scan.numbered_dirs],
         "unreadable_dirs": [str(p) for p in report.scan.unreadable_dirs],
-        "lone_files": [p.relative_to(root).as_posix() for p in report.scan.lone_files],
+        "lone_files": [str(p) for p in report.scan.lone_files],
         "groups": [
             {
                 "group": g.group.relative_to(root),
