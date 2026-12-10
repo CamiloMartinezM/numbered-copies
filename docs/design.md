@@ -42,7 +42,7 @@ A group needs two files because a lone numbered name, such as `Holiday (2001).md
 | 4 | `(max)` has at least as many characters as the plain file | red | The same check in characters, which UTF-8 byte counts can hide |
 | 5 | `(max)` has at least as many characters as every other copy | red | As rule 4, against every copy |
 | 6 | `(max)` is the newest copy | red; yellow on a tie with different content | The kept copy should be the latest version |
-| 7 | The newest copy is the largest | red; yellow on an ambiguous newest | The latest version should not be smaller than an older one |
+| 7 | The newest copy is the largest | red; on a tie for the newest time between copies with different content, red when every tied copy is smaller than the largest copy, yellow otherwise | The latest version should not be smaller than an older one. A tie leaves it open which copy is the newest, so it only warns when the choice decides the outcome: when every tied copy is smaller than the largest copy, any choice gives a smaller newest version |
 | 8 | No line of another copy is missing from `(max)` | yellow | Lines that only older copies have would be gone after the cleanup; edits look the same, so this warns rather than blocks |
 | 9 | Every copy is readable, `(max)` is not empty, and no file belongs to two groups | red, never acceptable | Without these, no decision is safe |
 | 10 | Every folder was listed and none is named like a copy | yellow | An unlistable folder makes the report incomplete; numbered folders are out of scope |

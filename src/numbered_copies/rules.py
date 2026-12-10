@@ -481,18 +481,27 @@ def _newest_largest_rule(
         hashes: SHA-256 per copy number.
 
     Returns:
-        RuleResult: Red when the newest copy is smaller than another; yellow when copies with
-            different content share the newest time.
+        RuleResult: Red when the newest copy is smaller than another. When copies with
+            different content share the newest time, red if every one of them is smaller than
+            the largest copy (whichever is chosen, the newest version is smaller), yellow if
+            one is as large as the largest copy, so the tie decides the outcome.
     """
     newest_time = max(mtimes.values())
     newest = [n for n, t in mtimes.items() if t == newest_time]
+    largest = max(sizes, key=lambda n: (sizes[n], n))
     if len({hashes[n] for n in newest}) > 1:
         labels = ", ".join(copy_label(n) for n in newest)
+        if all(sizes[n] < sizes[largest] for n in newest):
+            return RuleResult(
+                7,
+                Status.RED,
+                f"{labels} share the newest time with different content and are all smaller "
+                f"than the largest copy, {copy_label(largest)} with {sizes[largest]:,} B",
+            )
         return RuleResult(
             7, Status.YELLOW, f"{labels} share the newest time with different content"
         )
     newest_number = max(newest)
-    largest = max(sizes, key=lambda n: (sizes[n], n))
     if sizes[largest] > sizes[newest_number]:
         return RuleResult(
             7,

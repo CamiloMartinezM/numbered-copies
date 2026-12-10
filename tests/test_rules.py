@@ -104,6 +104,54 @@ def test_rule7_newest_not_largest_red(tmp_path: Path) -> None:
     assert _status(report, 7) is Status.RED
 
 
+def test_rule7_tie_where_every_tied_copy_is_smaller_red(tmp_path: Path) -> None:
+    """Whichever tied copy is chosen as the newest, it is smaller than the largest copy."""
+    _ladder(
+        tmp_path,
+        "r.md",
+        {0: ("a much longer older text", 0), 1: ("tiny1", 20), 2: ("tiny2", 20)},
+    )
+
+    report = _evaluate(_group(tmp_path, "r.md"))
+
+    detail = next(r.detail for r in report.results if r.rule == 7)
+    assert _status(report, 7) is Status.RED
+    assert "(1), (2)" in detail
+    assert "24 B" in detail
+
+
+def test_rule7_tie_with_a_tied_copy_as_large_as_the_largest_yellow(tmp_path: Path) -> None:
+    """When the tie decides whether the newest copy is the largest, it is only a warning."""
+    _ladder(tmp_path, "a.md", {0: ("aaaa", 0), 1: ("bbbb", 20), 2: ("cc", 20)})
+    _ladder(tmp_path, "b.md", {0: ("ab", 0), 1: ("a", 20), 2: ("abc", 20)})
+
+    equal = _evaluate(_group(tmp_path, "a.md"))  # (1) is as large as plain
+    largest = _evaluate(_group(tmp_path, "b.md"))  # (2) is the largest copy
+
+    assert _status(equal, 7) is Status.YELLOW
+    assert _status(largest, 7) is Status.YELLOW
+
+
+def test_rule7_tie_with_identical_content_is_judged_as_without_a_tie(tmp_path: Path) -> None:
+    """Tied copies with the same content count as one newest copy, smaller than the plain file."""
+    _ladder(tmp_path, "a.md", {0: ("a longer older text", 0), 1: ("tiny", 20), 2: ("tiny", 20)})
+
+    detail = next(r.detail for r in _evaluate(_group(tmp_path)).results if r.rule == 7)
+
+    assert detail.startswith("newest (2) has 4 B")
+
+
+def test_rule7_tie_stays_acceptable(tmp_path: Path) -> None:
+    """A reviewed group with a red rule 7 on a tie counts as yellow."""
+    _ladder(tmp_path, "r.md", {0: ("a much longer older text", 0), 1: ("t1", 20), 2: ("t2", 20)})
+
+    report = _evaluate(_group(tmp_path, "r.md"), accepted=True)
+
+    detail = next(r.detail for r in report.results if r.rule == 7)
+    assert _status(report, 7) is Status.YELLOW
+    assert detail.startswith("accepted after review")
+
+
 def test_rule8_lost_lines_yellow(tmp_path: Path) -> None:
     """A line found only in an older copy is a warning."""
     _ladder(tmp_path, "a.md", {0: ("a\nb\n", 0), 1: ("a\nc\nd\n", 10)})
