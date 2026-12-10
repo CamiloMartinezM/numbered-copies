@@ -5,6 +5,9 @@ depth limit, excluded folder names, and a callback for folders that cannot be li
 return paths exactly as walked, and when links are not followed it skips Windows junctions
 as well as symlinks, which `os.walk` alone does not. `find_dirs` lists folders with the same
 walk, and `format_size_bytes` turns a byte count into a readable size.
+
+The scan uses only some of these options. The rest are kept on purpose, with a test each,
+because planned features will use them beyond the scan.
 """
 
 from __future__ import annotations
@@ -143,8 +146,8 @@ def find_files(
             passes_ext_filter = not ext_set or file_suffix_to_check in ext_set
 
             passes_name_filter = not pattern_list or any(
-                # Use pathlib's match for glob patterns
-                Path(file_name_to_check).match(p)
+                # `fnmatchcase`, like `find_dirs`, so `case_sensitive` means the same everywhere
+                fnmatch.fnmatchcase(file_name_to_check, p)
                 for p in pattern_list
             )
 
@@ -226,7 +229,8 @@ def format_size_bytes(
         size_bytes (float): Number of bytes.
         style (Literal["auto", "detailed", "bytes_and_gib"]): Output format.
 
-            * ``"auto"`` (default) -- picks the best single unit, e.g. ``"1.23 MB"``.
+            * ``"auto"`` (default) -- picks the best single unit up to TB, e.g. ``"1.23 MB"``;
+              larger sizes stay in TB, e.g. ``"1024.0 TB"`` for 1 PiB.
             * ``"detailed"`` -- always shows both MB and GB, e.g.``"1,234.5678 MB (1.2056 GB)"``.
             * ``"bytes_and_gib"`` -- raw byte count plus GiB, e.g. ``"123456 bytes (0.0011 GiB)"``.
 
@@ -251,7 +255,7 @@ def format_size_bytes(
     if size_bytes_int == 0:
         return "0B"
     size_name = ("B", "KB", "MB", "GB", "TB")
-    i = math.floor(math.log(size_bytes_int, 1024))
+    i = min(math.floor(math.log(size_bytes_int, 1024)), len(size_name) - 1)
     p = math.pow(1024, i)
     s = round(size_bytes_int / p, 2)
     return f"{s} {size_name[i]}"
