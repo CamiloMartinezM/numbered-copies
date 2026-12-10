@@ -52,6 +52,8 @@ if TYPE_CHECKING:
 
 __all__ = ["app", "main"]
 
+_console = Console(highlight=False)
+
 # How a status shows in tables and in the verdict line.
 _MARK = {
     Status.GREEN: "[green]●[/]",
@@ -66,16 +68,14 @@ _WORD = {
 }
 _DIFF_LINES = 40
 
-ExistingFolder = Annotated[
+_ExistingFolder = Annotated[
     Path, Parameter(validator=validators.Path(exists=True, file_okay=False, dir_okay=True))
 ]
 # One value per flag, so a folder argument after the option is never taken as a pattern.
-ExcludeDirs = Annotated[list[str] | None, Parameter(name="--exclude-dir", consume_multiple=False)]
-AcceptFile = Annotated[
+_ExcludeDirs = Annotated[list[str] | None, Parameter(name="--exclude-dir", consume_multiple=False)]
+_AcceptFile = Annotated[
     Path | None, Parameter(validator=validators.Path(exists=True, dir_okay=False))
 ]
-
-console = Console(highlight=False)
 
 app = App(
     name="numbered-copies",
@@ -89,7 +89,7 @@ app = App(
 
 
 @app.command
-def scan(folder: ExistingFolder, /, *, exclude_dir: ExcludeDirs = None) -> int:
+def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int:
     """List the groups of numbered copies from file metadata, without reading any file.
 
     Args:
@@ -115,17 +115,17 @@ def scan(folder: ExistingFolder, /, *, exclude_dir: ExcludeDirs = None) -> int:
         times = {n: c.mtime_ns for n, c in group.copies.items() if c.mtime_ns is not None}
         newest = copy_label(max(times, key=lambda n: (times[n], n))) if times else "?"
         table.add_row(escape(group.relative_to(root)), "\n".join(lines), newest)
-    console.print(table)
+    _console.print(table)
     return 0
 
 
 @app.command
 def check(
-    folder: ExistingFolder,
+    folder: _ExistingFolder,
     /,
     *,
-    exclude_dir: ExcludeDirs = None,
-    accept: AcceptFile = None,
+    exclude_dir: _ExcludeDirs = None,
+    accept: _AcceptFile = None,
     json_path: Annotated[Path | None, Parameter(name="--json")] = None,
     write_flagged_to: Annotated[Path | None, Parameter(name="--write-flagged")] = None,
     diff: bool = False,
@@ -158,20 +158,20 @@ def check(
         json_path.write_text(
             json.dumps(_report_json(report), indent=2, ensure_ascii=False), encoding="utf-8"
         )
-        console.print(f"Report written to {escape(str(json_path))}")
+        _console.print(f"Report written to {escape(str(json_path))}")
     if write_flagged_to is not None:
         count = write_flagged(report, write_flagged_to)
-        console.print(f"{count} flagged group(s) written to {escape(str(write_flagged_to))}")
+        _console.print(f"{count} flagged group(s) written to {escape(str(write_flagged_to))}")
     return int(report.verdict)
 
 
 @app.command
 def clean(
-    folder: ExistingFolder,
+    folder: _ExistingFolder,
     /,
     *,
-    exclude_dir: ExcludeDirs = None,
-    accept: AcceptFile = None,
+    exclude_dir: _ExcludeDirs = None,
+    accept: _AcceptFile = None,
     skip_flagged: bool = False,
     include_warned: bool = False,
     apply: bool = False,
@@ -213,7 +213,7 @@ def clean(
             report, skip_flagged=skip_flagged, include_warned=include_warned
         )
     except CleanupRefusedError as error:
-        console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
+        _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
         return 2
     planned_names = {p.report.group.relative_to(root) for p in planned}
     warned_left = [
@@ -223,10 +223,10 @@ def clean(
     ]
     _print_plan(planned, flagged, warned_left, root)
     if not planned:
-        console.print("Nothing to clean.")
+        _console.print("Nothing to clean.")
         return 0
     if not apply:
-        console.print("[bold]Dry run:[/] nothing was changed. Add --apply to clean these groups.")
+        _console.print("[bold]Dry run:[/] nothing was changed. Add --apply to clean these groups.")
         return 0
 
     backup = (
@@ -239,11 +239,11 @@ def clean(
         f"Back up every copy, delete {deletions} files in {len(planned)} groups, and rename "
         f"the kept copies? Backups go to {escape(str(backup))}"
     )
-    if not yes and not Confirm.ask(question, console=console, default=False):
-        console.print("Cancelled; nothing was changed.")
+    if not yes and not Confirm.ask(question, console=_console, default=False):
+        _console.print("Cancelled; nothing was changed.")
         return 1
     try:
-        with Progress(console=console, transient=True) as progress:
+        with Progress(console=_console, transient=True) as progress:
             task = progress.add_task("Cleaning", total=len(planned))
             outcomes = apply_cleanup(
                 planned,
@@ -252,7 +252,7 @@ def clean(
                 on_group=lambda _outcome: progress.advance(task),
             )
     except CleanupRefusedError as error:
-        console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
+        _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
         return 2
     _print_outcomes(outcomes, backup)
     statuses = {o.status for o in outcomes}
@@ -278,7 +278,7 @@ def _read_accept(accept: Path | None) -> dict[str, str] | None:
     try:
         return read_accept_file(accept)
     except ValueError as error:
-        console.print(f"[bold red]Cannot use the accept file:[/] {escape(str(error))}")
+        _console.print(f"[bold red]Cannot use the accept file:[/] {escape(str(error))}")
         return None
 
 
@@ -297,7 +297,7 @@ def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) 
         FolderReport: The report.
     """
     result = scan_folder(root, exclude_dirs=exclude_dir or ())
-    with Progress(console=console, transient=True) as progress:
+    with Progress(console=_console, transient=True) as progress:
         task = progress.add_task("Reading copies", total=len(result.groups))
         report = check_folder(
             result, accepted=accepted, on_group=lambda _report: progress.advance(task)
@@ -306,12 +306,12 @@ def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) 
     unknown = sorted(path for path in accepted if path not in groups)
     stale = sorted(path for path in accepted if path in groups and not groups[path].accepted)
     if unknown:
-        console.print(
+        _console.print(
             f"[yellow]{len(unknown)} accepted path(s) match no group:[/] "
             + ", ".join(escape(path) for path in unknown)
         )
     if stale:
-        console.print(
+        _console.print(
             f"[yellow]{len(stale)} accepted group(s) changed since the review and are not "
             "accepted:[/] " + ", ".join(escape(path) for path in stale)
         )
@@ -326,8 +326,8 @@ def _print_scan_summary(result: ScanResult) -> None:
     """
     copies = [c for g in result.groups for c in g.copies.values()]
     size = sum(c.size for c in copies if c.size is not None)
-    console.print(f"[bold]Folder:[/] {escape(str(result.root))}")
-    console.print(
+    _console.print(f"[bold]Folder:[/] {escape(str(result.root))}")
+    _console.print(
         f"{result.files_scanned:,} files scanned, {len(result.groups):,} groups, "
         f"{len(copies):,} files in groups ({format_size_bytes(size)})"
     )
@@ -370,14 +370,14 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
             str(rule_counts.get(Status.NA, "")),
             escape(folder_details.get(rule, "")),
         )
-    console.print(table)
+    _console.print(table)
 
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     warned = [g for g in report.groups if g.verdict is Status.YELLOW]
     if flagged:
-        console.print(_group_table(f"Flagged groups ({len(flagged)})", flagged, root))
+        _console.print(_group_table(f"Flagged groups ({len(flagged)})", flagged, root))
     if warned:
-        console.print(_group_table(f"Warned groups ({len(warned)})", warned, root))
+        _console.print(_group_table(f"Warned groups ({len(warned)})", warned, root))
     if diff:
         for group_report in flagged + warned:
             _print_diffs(group_report, root)
@@ -395,7 +395,7 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
             f"{counted}. Review the flagged ones (--diff), accept reviewed groups with "
             "--accept, or leave them out with --skip-flagged"
         )
-    console.print(f"Verdict: {_WORD[report.verdict]}: {message}")
+    _console.print(f"Verdict: {_WORD[report.verdict]}: {message}")
 
 
 def _group_table(title: str, reports: list[GroupReport], root: Path) -> Table:
@@ -444,7 +444,7 @@ def _print_diffs(report: GroupReport, root: Path) -> None:
     kept_text = report.contents[group.max_number].text
     if kept_text is None:
         return
-    console.rule(Text(group.relative_to(root)))
+    _console.rule(Text(group.relative_to(root)))
     for number, content in report.contents.items():
         if number == group.max_number or content.text is None:
             continue
@@ -460,9 +460,9 @@ def _print_diffs(report: GroupReport, root: Path) -> None:
         )
         for line in lines[:_DIFF_LINES]:
             style = {"+": "green", "-": "red", "@": "cyan"}.get(line[:1], "")
-            console.print(Text(line, style=style))
+            _console.print(Text(line, style=style))
         if len(lines) > _DIFF_LINES:
-            console.print(f"[dim]... {len(lines) - _DIFF_LINES} more diff lines[/]")
+            _console.print(f"[dim]... {len(lines) - _DIFF_LINES} more diff lines[/]")
 
 
 def _print_plan(
@@ -480,7 +480,7 @@ def _print_plan(
         root: The scanned folder, for relative paths.
     """
     deletions = sum(len(p.delete) for p in planned)
-    console.print(
+    _console.print(
         f"[bold]Plan:[/] clean {len(planned)} groups: back up every copy, delete {deletions} "
         f"files, then give each kept copy its plain name. Left alone: {len(flagged)} flagged "
         f"and {len(warned_left)} warned groups"
@@ -498,7 +498,7 @@ def _print_plan(
             copy_label(plan.keep.number),
             ", ".join(copy_label(c.number) for c in plan.delete),
         )
-    console.print(table)
+    _console.print(table)
 
 
 def _print_outcomes(outcomes: list[GroupOutcome], backup: Path) -> None:
@@ -510,7 +510,7 @@ def _print_outcomes(outcomes: list[GroupOutcome], backup: Path) -> None:
     """
     done = [o for o in outcomes if o.status == "done"]
     others = [o for o in outcomes if o.status != "done"]
-    console.print(f"[bold green]{len(done)} groups cleaned.[/]")
+    _console.print(f"[bold green]{len(done)} groups cleaned.[/]")
     if others:
         table = Table(title="Not cleaned", title_justify="left")
         table.add_column("Group")
@@ -518,8 +518,8 @@ def _print_outcomes(outcomes: list[GroupOutcome], backup: Path) -> None:
         table.add_column("Why")
         for outcome in others:
             table.add_row(escape(outcome.group), outcome.status, escape(outcome.detail))
-        console.print(table)
-    console.print(f"Backups and manifest: {escape(str(backup))}")
+        _console.print(table)
+    _console.print(f"Backups and manifest: {escape(str(backup))}")
 
 
 def _report_json(report: FolderReport) -> dict[str, object]:
