@@ -165,6 +165,10 @@ def apply_cleanup(
 
     Raises:
         CleanupRefusedError: If `backup_dir` overlaps `root` or holds files already.
+        KeyboardInterrupt: If the run is interrupted, for example with Ctrl+C. The group in
+            progress is first recorded in the manifest as ``"stopped"`` with the detail
+            ``"interrupted"``. Any other exception that is not an ``OSError`` is recorded and
+            re-raised the same way.
     """
     root_abs, backup_abs = root.resolve(), backup_dir.resolve()
     if backup_abs.is_relative_to(root_abs) or root_abs.is_relative_to(backup_abs):
@@ -173,15 +177,14 @@ def apply_cleanup(
         raise CleanupRefusedError(f"The backup folder must be empty: {backup_dir}")
     backup_dir.mkdir(parents=True, exist_ok=True)
 
+    recorded: list[dict[str, object]] = []
     manifest: dict[str, object] = {
         "tool": f"numbered-copies {__version__}",
         "root": str(root),
         "backup_dir": str(backup_dir),
         "started": datetime.now(tz=UTC).astimezone().isoformat(timespec="seconds"),
-        "groups": [],
+        "groups": recorded,
     }
-    recorded: list[dict[str, object]] = []
-    manifest["groups"] = recorded
     outcomes = []
     for planned in plan:
         name = planned.report.group.relative_to(root)
@@ -231,7 +234,7 @@ def _clean_group(
 
     # 1. Every copy must still be exactly what the check saw, and deletable where needed.
     for number, copy in group.copies.items():
-        if not _matches(copy, copy.path, hashes[number]):
+        if not _matches(copy, hashes[number]):
             label = "plain file" if number == 0 else f"({number})"
             return GroupOutcome(name, "skipped", f"{label} changed after the check; untouched")
     for copy in planned.delete:
@@ -258,7 +261,7 @@ def _clean_group(
 
     # 3. Delete from the highest number down, each verified right before it goes.
     for copy in planned.delete:
-        if not _matches(copy, copy.path, hashes[copy.number]):
+        if not _matches(copy, hashes[copy.number]):
             return GroupOutcome(
                 name, "stopped", f"{copy.path.name} changed before its deletion", actions
             )
@@ -304,24 +307,23 @@ def _clean_group(
     return GroupOutcome(name, "done", f"kept ({planned.keep.number})", actions)
 
 
-def _matches(copy: CopyFile, path: Path, sha256: str | None) -> bool:
-    """Return True if `path` has the size, modification time, and hash the check recorded.
+def _matches(copy: CopyFile, sha256: str | None) -> bool:
+    """Return True if the copy's file has the size, modification time, and hash the check recorded.
 
     Args:
-        copy: The copy as scanned (size and modification time).
-        path: Path to verify.
+        copy: The copy as scanned: its path, size, and modification time.
         sha256: The hash recorded by the check.
 
     Returns:
         bool: False when the file is missing or differs in any of the three.
     """
     try:
-        stat = os.stat(path)
+        stat = os.stat(copy.path)
     except FileNotFoundError:
         return False
     if stat.st_size != copy.size or stat.st_mtime_ns != copy.mtime_ns:
         return False
-    return _sha256(path) == sha256
+    return _sha256(copy.path) == sha256
 
 
 def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
