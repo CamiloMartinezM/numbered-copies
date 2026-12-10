@@ -472,7 +472,7 @@ def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
     Returns:
         list[Path]: The kept copy's own path, the plain name, then every file in the group's
             folder whose name parses as a copy of the group's plain name, under any number, in
-            number order. Plain names are compared with `str.casefold`, as grouping does.
+            number order. Plain names are compared with `str.casefold`.
     """
     group = planned.report.group
     plain_key = group.plain_name.casefold()
