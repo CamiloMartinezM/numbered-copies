@@ -61,7 +61,7 @@ A red group needs a person to look at it. `check --write-flagged FILE` writes ev
 
 ## Cleanup
 
-`clean` runs the same check, prints the plan, and changes nothing without `--apply`. It cleans clear and accepted groups by default; warned groups need `--include-warned`, because a warning should be acknowledged. A flagged group stops the whole cleanup unless `--skip-flagged` leaves flagged groups out.
+`clean` runs the same check, prints the plan, and changes nothing without `--apply`. It cleans clear and accepted groups by default; warned groups need `--include-warned`, because a warning should be acknowledged. A folder warning (rule 1 or 10) is no group to include, so the yellow verdict line suggests the option only when warned groups exist that the cleanup would leave out, and otherwise says the warning is about the folder. A flagged group stops the whole cleanup unless `--skip-flagged` leaves flagged groups out.
 
 For each group:
 

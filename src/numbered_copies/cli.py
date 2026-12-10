@@ -465,15 +465,43 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
     if report.verdict is Status.GREEN:
         message = f"every rule passed; clean would keep (max) in all {clear} groups"
     elif report.verdict is Status.YELLOW:
-        message = f"warnings only ({counted}); clean acts on clear and accepted groups" + (
-            " and, as asked, on warned ones" if include_warned else ", plus --include-warned"
-        )
+        message = _yellow_message(report, counted, include_warned=include_warned)
     else:
         message = (
             f"{counted}. Review the flagged ones (--diff), accept reviewed groups with "
             "--accept, or leave them out with --skip-flagged"
         )
     _console.print(f"Verdict: {_WORD[report.verdict]}: {message}")
+
+
+def _yellow_message(report: FolderReport, counted: str, *, include_warned: bool) -> str:
+    """Explain a yellow verdict: where the warnings are and what `clean` does about them.
+
+    `--include-warned` is mentioned only for warned groups that a cleanup would otherwise leave
+    out, so not for accepted groups, which are always cleaned.
+
+    Args:
+        report: The folder report.
+        counted: The counts of flagged, warned and clear groups, as the verdict line shows them.
+        include_warned: Whether a cleanup would include warned groups.
+
+    Returns:
+        str: The text after the verdict word.
+    """
+    warned = [g for g in report.groups if g.verdict is Status.YELLOW]
+    folder_rules = [r.rule for r in report.global_results if r.status is Status.YELLOW]
+    rules = f"rule{'s' if len(folder_rules) > 1 else ''} " + " and ".join(map(str, folder_rules))
+    acts_on = "clean acts on clear and accepted groups"
+    if not warned:
+        return f"warnings about the folder only ({rules}); {acts_on}"
+    warnings = f"warnings only ({counted})" + (
+        f" and about the folder ({rules})" if folder_rules else ""
+    )
+    if all(g.accepted for g in warned):
+        return f"{warnings}; {acts_on}"
+    if include_warned:
+        return f"{warnings}; {acts_on} and, as asked, on warned ones"
+    return f"{warnings}; {acts_on}, plus --include-warned"
 
 
 def _group_table(title: str, reports: list[GroupReport], root: Path) -> Table:

@@ -356,6 +356,92 @@ def test_clean_leaves_warned_groups_unless_included(root: Path, tmp_path: Path) 
     assert sorted(p.name for p in root.iterdir()) == ["c.md", "w.md"]
 
 
+def test_yellow_verdict_about_the_folder_only_does_not_suggest_include_warned(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """With no warned group, the verdict names the folder rule and leaves out the option."""
+    (root / "Projects (1)").mkdir()
+
+    assert _run("check", root) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "YELLOW" in verdict
+    assert "warnings about the folder only (rule 10)" in verdict
+    assert "--include-warned" not in verdict
+
+
+def test_yellow_verdict_names_rule_1_when_only_that_folder_rule_is_yellow(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Rule 1 alone, with every group clear, is a folder warning too."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    _ladder(root, "b.md", ["a\n", "a\nb\n", "a\nb\nc\n"])
+
+    assert _run("check", root) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "warnings about the folder only (rule 1)" in verdict
+    assert "--include-warned" not in verdict
+
+
+def test_yellow_verdict_with_a_warned_group_suggests_include_warned(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """A warned group gets the suggestion, and the folder is not blamed."""
+    _ladder(root, "w.md", ["a\nb\n", "a\nc\nd\n"])
+
+    assert _run("check", root) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "clean acts on clear and accepted groups, plus --include-warned" in verdict
+    assert "folder" not in verdict
+
+
+def test_yellow_verdict_with_folder_and_group_warnings_names_both(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """With a warned group and a numbered folder, the line has the option and the folder rule."""
+    _ladder(root, "w.md", ["a\nb\n", "a\nc\nd\n"])
+    (root / "Projects (1)").mkdir()
+
+    assert _run("check", root) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "1 warned" in verdict
+    assert "about the folder (rule 10)" in verdict
+    assert "plus --include-warned" in verdict
+
+
+def test_clean_include_warned_keeps_the_as_asked_wording(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """With `--include-warned` the verdict says warned groups are cleaned as asked."""
+    _ladder(root, "w.md", ["a\nb\n", "a\nc\nd\n"])
+
+    assert _run("clean", root, "--include-warned") == 0
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "and, as asked, on warned ones" in verdict
+    assert "plus --include-warned" not in verdict
+
+
+def test_yellow_verdict_does_not_suggest_include_warned_for_accepted_groups(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """An accepted group is cleaned anyway, so the option would change nothing."""
+    _ladder(root, "a.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    capsys.readouterr()
+
+    assert _run("check", root, "--accept", flagged) == 1
+
+    verdict = _verdict(capsys.readouterr().out)
+    assert "YELLOW" in verdict
+    assert "--include-warned" not in verdict
+
+
 def test_diff_keeps_latex_backslashes(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """`--diff` prints lines literally, including LaTeX line breaks ending in two backslashes."""
     _ladder(root, "m.md", ["x\ny \\\\\n", "x\nz \\\\\n"])
@@ -546,6 +632,19 @@ def _section(out: str, heading: str) -> list[str]:
             break
         section.append(line.strip())
     return section
+
+
+def _verdict(out: str) -> str:
+    """Find the verdict line of a `check` or `clean` output.
+
+    Args:
+        out: What the command printed, on a console wide enough that no line wraps.
+
+    Returns:
+        str: The line that starts with ``Verdict:``.
+    """
+    (line,) = (line for line in out.splitlines() if line.startswith("Verdict:"))
+    return line
 
 
 def _uncomment_all(path: Path) -> None:

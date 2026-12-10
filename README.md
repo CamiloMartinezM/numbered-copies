@@ -89,7 +89,7 @@ A group is **clear** with no yellow or red result, **warned** with yellow but no
 
 Rules 4, 5 and 8 apply only to files that decode as UTF-8 text (up to 64 MiB) and show n/a otherwise, for example for PDFs; when other copies are text but `(max)` is not, rules 4 and 5 are red. Characters are Unicode code points; lines are compared exactly, ignoring blank lines, so an edited line counts as missing.
 
-The verdict is red when any group is flagged, yellow when a group is warned or rule 1 or 10 fails, and green otherwise.
+The verdict is red when any group is flagged, yellow when a group is warned or rule 1 or 10 fails, and green otherwise. A yellow verdict line suggests `--include-warned` only when warned groups exist that the cleanup would leave out; when only rule 1 or 10 is yellow, it says the warning is about the folder and names the rule.
 
 ## Reviewing flagged groups
 
