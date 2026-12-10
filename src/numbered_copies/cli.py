@@ -596,7 +596,7 @@ def _copy_line(copy: CopyFile, *, kept: bool, extra: str = "") -> str:
     """
     # Exact bytes: copies often differ by a few bytes, which rounded units would hide.
     size = f"{copy.size:,} B" if copy.size is not None else "?"
-    when = format_time(copy.mtime_ns)[:16] if copy.mtime_ns is not None else "?"
+    when = format_time(copy.mtime_ns) if copy.mtime_ns is not None else "?"
     line = f"{copy_label(copy.number)} {size}, {when}{extra}"
     return f"[bold]{line}  <- kept[/]" if kept else line
 

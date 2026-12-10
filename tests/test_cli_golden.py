@@ -23,8 +23,8 @@ REWRITE_SWITCH = "UPDATE_GOLDEN"
 # Rich's default and does not change the output.
 RENDER_SIZE = ConsoleDimensions(width=200, height=25)
 FOLDER_PLACEHOLDER = "<folder>"
-# A local-time stamp as `format_time` writes it, with or without seconds, and what replaces it.
-TIME_STAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?")
+# A local-time stamp as `format_time` writes it, and what replaces it (the same length).
+TIME_STAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
 TIME_PLACEHOLDER = "YYYY-MM-DD HH:MM:SS"
 # Color codes, which the console writes when it detected a color terminal as it was created.
 COLOR_CODE = re.compile(r"\x1b\[[0-9;]*m")
@@ -171,9 +171,9 @@ def _transcript(capsys: pytest.CaptureFixture[str], code: int, folder: Path) -> 
     """Turn what a command printed and its exit code into text that is the same on any machine.
 
     The scanned folder's path and the local-time stamps are replaced by placeholders. A stamp
-    keeps its length, so the tables stay aligned. Color codes are removed, and so are the
-    trailing spaces Rich pads table titles with, so no expected file carries invisible
-    whitespace.
+    and its placeholder have the same length, so the tables stay aligned. Color codes are
+    removed, and so are the trailing spaces Rich pads table titles with, so no expected file
+    carries invisible whitespace.
 
     Args:
         capsys: Pytest's capture fixture, holding the command's output.
@@ -217,12 +217,12 @@ def _mask_times(text: str) -> str:
     """Replace every local-time stamp in `text` by a placeholder of the same length.
 
     Args:
-        text: Text with stamps such as ``"2023-11-14 23:13"`` or ``"2023-11-14 23:13:20"``.
+        text: Text with stamps such as ``"2023-11-14 23:13:20"``.
 
     Returns:
-        str: The text with ``"YYYY-MM-DD HH:MM"`` or ``"YYYY-MM-DD HH:MM:SS"`` in their place.
+        str: The text with ``"YYYY-MM-DD HH:MM:SS"`` in their place.
     """
-    return TIME_STAMP.sub(lambda stamp: TIME_PLACEHOLDER[: len(stamp[0])], text)
+    return TIME_STAMP.sub(TIME_PLACEHOLDER, text)
 
 
 def _check_golden(name: str, actual: str) -> None:

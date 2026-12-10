@@ -7,11 +7,15 @@ from pathlib import Path
 
 import pytest
 from cyclopts import CycloptsError
+from rich.console import Console, ConsoleDimensions
 from rich.prompt import Confirm
 
 from numbered_copies.cli import app
+from numbered_copies.rules import format_time
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
+# Local time to the minute; the seconds are exact in every time zone (offsets are whole minutes).
+MINUTE_STAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
 
 
 @pytest.fixture
@@ -20,6 +24,16 @@ def root(tmp_path: Path) -> Path:
     folder = tmp_path / "synced"
     folder.mkdir()
     return folder
+
+
+@pytest.fixture
+def wide_console(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the console so wide that no printed line or table cell wraps.
+
+    Args:
+        monkeypatch: Pytest's monkeypatch fixture.
+    """
+    monkeypatch.setattr(Console, "size", property(lambda _self: ConsoleDimensions(400, 25)))
 
 
 def test_scan_lists_groups_without_reading_content(
@@ -44,6 +58,48 @@ def test_scan_lists_groups_without_reading_content(
 
     assert _run("scan", root) == 0
     assert "a.md" in capsys.readouterr().out
+
+
+def test_scan_shows_the_full_time_of_each_copy(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """`scan` shows seconds: the times of `_ladder` end in :20 and :30 in every time zone."""
+    _ladder(root, "a.md", ["a", "ab"])
+
+    assert _run("scan", root) == 0
+
+    out = capsys.readouterr().out
+    assert re.search(rf"plain 1 B, {MINUTE_STAMP}:20 ", out)
+    assert re.search(rf"\(1\) 2 B, {MINUTE_STAMP}:30 ", out)
+
+
+def test_check_group_tables_show_the_full_time_of_each_copy(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """The warned group table of `check` shows seconds too."""
+    _ladder(root, "w.md", ["a\nb\n", "a\nc\nd\n"])
+
+    assert _run("check", root) == 1
+
+    out = capsys.readouterr().out
+    assert re.search(rf"plain 4 B, {MINUTE_STAMP}:20, ", out)
+    assert re.search(rf"\(1\) 6 B, {MINUTE_STAMP}:30, ", out)
+
+
+def test_scan_shows_times_before_1970_and_out_of_range_times_in_full(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """A time before 1970 keeps its UTC marker and an unrepresentable one its whole fallback."""
+    before = _ladder(root, "old.md", ["a", "ab"])[0]
+    beyond = _ladder(root, "far.md", ["a", "ab"])[1]
+    _set_mtime(before, -10 * 86_400 * 10**9)
+    _set_mtime(beyond, 3 * 10**20)  # past the year 9999
+
+    assert _run("scan", root) == 0
+
+    out = capsys.readouterr().out
+    assert f"plain 1 B, {format_time(before.stat().st_mtime_ns)} " in out
+    assert f"(1) 2 B, {beyond.stat().st_mtime_ns} ns since 1970" in out
 
 
 def test_check_exit_codes_green_yellow_red(
@@ -248,6 +304,19 @@ def _ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
         os.utime(path, ns=(mtime, mtime))
         paths.append(path)
     return paths
+
+
+def _set_mtime(path: Path, mtime_ns: int) -> None:
+    """Give a file a modification time, skipping the test where the file system cannot hold it.
+
+    Args:
+        path: The file.
+        mtime_ns: Modification time in nanoseconds since 1970.
+    """
+    try:
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+    except (OSError, OverflowError):
+        pytest.skip(f"this file system cannot store the time {mtime_ns}")
 
 
 def _uncomment_all(path: Path) -> None:
