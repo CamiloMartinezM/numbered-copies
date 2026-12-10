@@ -259,18 +259,9 @@ def test_manifest_exists_while_the_first_group_is_being_handled(
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     seen: list[bool] = []
-    real_remove = os.remove
-
-    def remove_after_looking_for_the_manifest(path: str | os.PathLike[str]) -> None:
-        """Note whether the manifest exists at the first deletion, then delete for real.
-
-        Args:
-            path: File to delete.
-        """
-        seen.append((backup / "manifest.json").is_file())
-        real_remove(path)
-
-    monkeypatch.setattr(os, "remove", remove_after_looking_for_the_manifest)
+    _after_deleting(
+        monkeypatch, root / "a.md", lambda: seen.append((backup / "manifest.json").is_file())
+    )
 
     apply_cleanup(planned, root=root, backup_dir=backup)
 
@@ -650,22 +641,10 @@ def test_search_skips_a_candidate_that_fails_while_it_is_read(
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
     kept_sha = _sha(kept)
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    real_remove = os.remove
     real_open: Callable[..., IO[Any]] = Path.open
-    deletions_done = False
-
-    def remove_and_note_the_last(path: str | os.PathLike[str]) -> None:
-        """Delete for real; the plain file is the last copy to go.
-
-        Args:
-            path: File to delete.
-        """
-        nonlocal deletions_done
-        real_remove(path)
-        deletions_done = Path(path) == plain
 
     def open_after_the_client_moved_the_file(self: Path, *args: Any, **kwargs: Any) -> IO[Any]:
-        """Once the deletions are done, let the sync client move the kept copy under the search.
+        """Let the sync client move the kept copy under the search that has just found it.
 
         The kept copy is renamed to the plain name after the search saw it, and reading its old
         path then fails.
@@ -679,20 +658,23 @@ def test_search_skips_a_candidate_that_fails_while_it_is_read(
             IO[Any]: The opened file.
 
         Raises:
-            OSError: The first time the kept copy's old path is opened after the deletions.
+            OSError: When the kept copy's old path is opened.
         """
-        nonlocal deletions_done
-        if deletions_done and self == kept:
-            deletions_done = False
+        if self == kept:
             os.rename(kept, plain)
             raise error(f"{self} is gone")
         return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(os, "remove", remove_and_note_the_last)
-    monkeypatch.setattr(Path, "open", open_after_the_client_moved_the_file)
+    # The plain file is the last copy to go; from then on the search runs.
+    after_plain_deleted = _after_deleting(
+        monkeypatch,
+        plain,
+        lambda: monkeypatch.setattr(Path, "open", open_after_the_client_moved_the_file),
+    )
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
+    assert after_plain_deleted
     assert outcome.status == "done"
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
     assert _sha(plain) == kept_sha
@@ -705,22 +687,11 @@ def test_group_stops_when_no_candidate_holds_the_kept_copy(
     """The group stops with "no longer found" only when no candidate holds the kept copy."""
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    real_remove = os.remove
-
-    def remove_and_lose_the_kept_copy(path: str | os.PathLike[str]) -> None:
-        """Delete for real; with the last deletion, the kept copy disappears as well.
-
-        Args:
-            path: File to delete.
-        """
-        real_remove(path)
-        if Path(path) == plain:
-            real_remove(kept)
-
-    monkeypatch.setattr(os, "remove", remove_and_lose_the_kept_copy)
+    after_plain_deleted = _after_deleting(monkeypatch, plain, lambda: os.remove(kept))
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
+    assert after_plain_deleted
     assert outcome.status == "stopped"
     assert outcome.detail == "the kept copy is no longer found"
 
