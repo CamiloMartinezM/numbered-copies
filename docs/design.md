@@ -81,6 +81,6 @@ The walk never follows symlinks or Windows junctions, which Python's `os.walk` e
 
 ## Implementation
 
-- Python 3.12, managed with uv; `cyclopts` for the command line and `rich` for output.
+- Python 3.12 or later, managed with uv; `cyclopts` for the command line and `rich` for output.
 - `src/numbered_copies/`: `files.py` (folder walking), `copies.py` (name parsing, groups, file content), `rules.py` (rules, reports, accept files), `cleanup.py` (plan, backups, manifest), `cli.py` (commands).
 - Tests build their folders in `tmp_path` and never touch real folders; `ruff`, `ruff format`, and strict `mypy` gate every change.

@@ -26,7 +26,7 @@ Or from a clone, for development:
 ```sh
 git clone https://github.com/CamiloMartinezM/numbered-copies
 cd numbered-copies
-uv sync                       # creates .venv with Python 3.12, cyclopts and rich
+uv sync                       # creates .venv with Python 3.12 or later, cyclopts and rich
 uv run numbered-copies --help
 ```
 
