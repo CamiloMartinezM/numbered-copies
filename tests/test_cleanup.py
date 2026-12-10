@@ -135,6 +135,48 @@ def test_backup_dir_not_empty_is_refused(root: Path, tmp_path: Path) -> None:
         apply_cleanup(planned, root=root, backup_dir=backup)
 
 
+def test_empty_plan_leaves_a_backup_folder_with_an_empty_manifest(
+    root: Path, tmp_path: Path
+) -> None:
+    """The manifest is written before the first group, so a backup folder never lacks one."""
+    backup = tmp_path / "backup"
+
+    outcomes = apply_cleanup([], root=root, backup_dir=backup)
+
+    assert outcomes == []
+    assert [p.name for p in backup.iterdir()] == ["manifest.json"]
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["groups"] == []
+    assert manifest["root"] == str(root)
+    assert manifest["backup_dir"] == str(backup)
+
+
+def test_manifest_exists_while_the_first_group_is_being_handled(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that dies in its first group still leaves a manifest next to the backups."""
+    _ladder(root, "a.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    seen: list[bool] = []
+    real_remove = os.remove
+
+    def remove_after_looking_for_the_manifest(path: str | os.PathLike[str]) -> None:
+        """Note whether the manifest exists at the first deletion, then delete for real.
+
+        Args:
+            path: File to delete.
+        """
+        seen.append((backup / "manifest.json").is_file())
+        real_remove(path)
+
+    monkeypatch.setattr(os, "remove", remove_after_looking_for_the_manifest)
+
+    apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert seen == [True]
+
+
 def test_apply_skips_group_changed_since_check(root: Path, tmp_path: Path) -> None:
     """A group edited after the check is skipped untouched; other groups still run."""
     changed = _ladder(root, "a.md", _growing(2))

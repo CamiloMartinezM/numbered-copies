@@ -69,7 +69,7 @@ For each group:
 2. Every copy, the kept one too, is copied into the backup folder, keeping its relative path, and each backup's hash is verified. Backing up the kept copy means no race between the check and a deletion can lose it.
 3. The other copies are deleted from the highest number down to the plain file, each verified again right before it is deleted.
 4. The kept copy takes the plain name. It is first located by hash under its own name, the plain name, or another copy name, because a sync client may already have renamed or renumbered it.
-5. The plain name must then hold the kept copy's hash. Every action and the group's outcome go into `manifest.json` in the backup folder, which is rewritten after each group and also when a run is interrupted.
+5. The plain name must then hold the kept copy's hash. Every action and the group's outcome go into `manifest.json` in the backup folder, which is written as soon as the folder exists, rewritten after each group, and also written when a run is interrupted.
 
 The backup folder must lie outside the scanned folder and be empty, so backups never mix between runs. A run stops at the first group where something no longer matches; a group that changed before anything was touched is skipped and the run continues.
 

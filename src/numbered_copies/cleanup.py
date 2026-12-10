@@ -150,8 +150,9 @@ def apply_cleanup(
     For each group: verify every copy against the check and that the copies to delete are not
     read-only, back up every copy (the kept one too) and verify the backups, delete the others
     from the highest number down (verifying each right before deleting it), give the kept
-    copy the plain name, and verify the result. The manifest is rewritten after each group,
-    and the run ends at the first ``"stopped"`` group. A file-system error stops the run like
+    copy the plain name, and verify the result. The manifest is written as soon as the backup
+    folder exists and rewritten after each group, and the run ends at the first ``"stopped"``
+    group. A file-system error stops the run like
     any other problem; an interruption such as Ctrl+C is recorded and then re-raised.
 
     Args:
@@ -185,6 +186,7 @@ def apply_cleanup(
         "started": datetime.now(tz=UTC).astimezone().isoformat(timespec="seconds"),
         "groups": recorded,
     }
+    _write_manifest(backup_dir, manifest)
     outcomes = []
     for planned in plan:
         name = planned.report.group.relative_to(root)
