@@ -10,6 +10,9 @@ files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
 # Split the file list on newlines only, so paths with spaces stay whole.
 IFS='
 '
+# Do not let the shell expand glob characters in file names, so a staged `[a].py` reaches ruff
+# and mypy as `[a].py` and not as an unstaged `a.py`.
+set -f
 status=0
 uv run ruff check $files || status=1
 uv run ruff format --check $files || status=1
