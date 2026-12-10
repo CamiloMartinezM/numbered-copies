@@ -514,6 +514,22 @@ def test_format_size_bytes_auto_exact_unit_boundary_picks_the_higher_unit(
 @pytest.mark.parametrize(
     ("size_bytes", "expected"),
     [
+        (1024**2 - 1, "1.0 MB"),
+        (1024**3 - 1, "1.0 GB"),
+        (1024**4 - 1, "1.0 TB"),
+        (1024**2 - 1024, "1023.0 KB"),
+    ],
+)
+def test_format_size_bytes_auto_moves_up_when_rounding_reaches_1024(
+    size_bytes: int, expected: str
+) -> None:
+    """A size that rounds to 1024 of a unit is shown in the next unit up."""
+    assert format_size_bytes(size_bytes) == expected
+
+
+@pytest.mark.parametrize(
+    ("size_bytes", "expected"),
+    [
         (0, "0.0000 MB (0.0000 GB)"),
         (5 * 1024**2, "5.0000 MB (0.0049 GB)"),
         (3 * 1024**3, "3,072.0000 MB (3.0000 GB)"),

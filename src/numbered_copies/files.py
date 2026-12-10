@@ -261,6 +261,10 @@ def format_size_bytes(
     i = min(math.floor(math.log(size_bytes_int, 1024)), len(size_name) - 1)
     p = math.pow(1024, i)
     s = round(size_bytes_int / p, 2)
+    if s >= 1024 and i < len(size_name) - 1:
+        # Rounding reached 1024 of this unit, so show it in the next unit up.
+        i += 1
+        s = round(size_bytes_int / math.pow(1024, i), 2)
     return f"{s} {size_name[i]}"
 
 
