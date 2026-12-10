@@ -6,3 +6,4 @@
 - `scan`, `check`, and `clean` no longer crash when the copies in groups add up to 1 PiB or more (sparse files, for example): the total size is shown in TB, for example `1024.0 TB`.
 - The group tables of `scan`, `check`, and `clean` show each copy's full modification time, seconds included, instead of cutting it to the first 16 characters. A time before 1970 keeps its ` UTC` marker, and a time that cannot be represented shows its whole `... ns since 1970` text.
 - `scan`'s Newest column lists every copy that has the newest modification time, for example `(1), (2)` or `plain, (2)`, instead of showing only the highest-numbered one of a tie.
+- `check` rejects a `--json` or `--write-flagged` path that is a folder or whose parent folder does not exist before it reads any copy: it names the option and the path and exits 2, instead of ending in a traceback after the whole check.

@@ -56,6 +56,8 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 
 `--exclude-dir NAME` (repeatable, glob patterns such as `.git` or `.*`) skips folders with everything below them. Symlinked folders and Windows junctions are never followed.
 
+`check` looks at the `--json` and `--write-flagged` paths before it reads anything: a path that is a folder, or whose parent folder does not exist, is named in a message and ends the command with exit code 2, so a typo costs no check. An existing file is overwritten.
+
 ## Groups and copies
 
 | Term | Meaning |

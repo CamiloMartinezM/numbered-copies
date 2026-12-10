@@ -144,11 +144,14 @@ def check(
             flagged text groups.
 
     Returns:
-        int: 0 for green, 1 for yellow, 2 for red (also when the accept file is malformed).
+        int: 0 for green, 1 for yellow, 2 for red (also when the accept file is malformed or
+            an output path cannot be written).
     """
     root = Path(os.path.abspath(folder))
     accepted = _read_accept(accept)
     if accepted is None:
+        return 2
+    if not _output_paths_ok({"--json": json_path, "--write-flagged": write_flagged_to}):
         return 2
     report = _check(root, exclude_dir, accepted)
     _print_report(report, diff=diff, include_warned=False)
@@ -278,6 +281,30 @@ def _read_accept(accept: Path | None) -> dict[str, str] | None:
     except ValueError as error:
         _console.print(f"[bold red]Cannot use the accept file:[/] {escape(str(error))}")
         return None
+
+
+def _output_paths_ok(paths: dict[str, Path | None]) -> bool:
+    """Check that each output file can be written, printing why not, before any scan.
+
+    Args:
+        paths: Option name mapped to the path given for it, or None when not given.
+
+    Returns:
+        bool: False when a path is an existing folder or its parent folder does not exist.
+    """
+    ok = True
+    for option, path in paths.items():
+        if path is None:
+            continue
+        if path.is_dir():
+            problem = "is a folder, not a file"
+        elif not path.parent.is_dir():
+            problem = "cannot be written: its parent folder does not exist"
+        else:
+            continue
+        _console.print(f"[bold red]Cannot use {option}:[/] {escape(str(path))} {problem}")
+        ok = False
+    return ok
 
 
 def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) -> FolderReport:

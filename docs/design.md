@@ -49,7 +49,7 @@ A group needs two files because a lone numbered name, such as `Holiday (2001).md
 
 Rules 4, 5 and 8 compare UTF-8 text (up to 64 MiB) and are n/a otherwise. If other copies are text but `(max)` is not, rules 4 and 5 are red: a readable note replaced by unreadable bytes must not pass. When a copy cannot be read, rules 3 to 8 are n/a for that group and rule 9 explains why, so no comparison rests on missing data.
 
-The folder verdict is the worst result. `check` exits with 0, 1, or 2 for green, yellow, or red, so scripts can stop on red.
+The folder verdict is the worst result. `check` exits with 0, 1, or 2 for green, yellow, or red, so scripts can stop on red. Reading every copy can take minutes on a streaming drive, so `check` also exits 2 before reading anything when an output path (`--json`, `--write-flagged`) is a folder or has no parent folder: a typo should not cost a whole check.
 
 ## Review and acceptance
 

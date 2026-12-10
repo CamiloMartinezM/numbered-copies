@@ -10,6 +10,7 @@ from cyclopts import CycloptsError
 from rich.console import Console, ConsoleDimensions
 from rich.prompt import Confirm
 
+from numbered_copies import cli
 from numbered_copies.cli import app
 from numbered_copies.rules import format_time
 
@@ -156,6 +157,77 @@ def test_check_json_report_fields(root: Path, tmp_path: Path) -> None:
     assert [c["number"] for c in group["copies"]] == [0, 1]
     assert all(len(c["sha256"]) == 64 for c in group["copies"])
     assert {r["rule"] for r in group["results"]} == set(range(2, 10))
+
+
+@pytest.mark.parametrize("option", ["--json", "--write-flagged"])
+@pytest.mark.parametrize("problem", ["missing parent folder", "existing folder"])
+def test_check_rejects_an_unusable_output_path_before_scanning(
+    option: str,
+    problem: str,
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+) -> None:
+    """A path that cannot be written ends `check` with exit 2 and a message, before any scan."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    if problem == "missing parent folder":
+        path = tmp_path / "missing-folder" / "report.txt"
+    else:
+        path = tmp_path / "reports"
+        path.mkdir()
+
+    def refuse_scan(*args: object, **kwargs: object) -> None:
+        """Fail the test if the check starts scanning.
+
+        Args:
+            *args: Ignored.
+            **kwargs: Ignored.
+
+        Raises:
+            AssertionError: Always.
+        """
+        raise AssertionError("the check scanned the folder")
+
+    monkeypatch.setattr(cli, "scan_folder", refuse_scan)
+
+    assert _run("check", root, option, path) == 2
+
+    out = capsys.readouterr().out
+    assert option in out
+    assert str(path) in out
+    assert "Verdict" not in out
+
+
+def test_check_names_every_unusable_output_path(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """With both output paths unusable, `check` names both options."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    missing = tmp_path / "missing-folder" / "report.json"
+
+    code = _run("check", root, "--json", missing, "--write-flagged", tmp_path)
+
+    assert code == 2
+    out = capsys.readouterr().out
+    assert f"--json: {missing} " in out
+    assert f"--write-flagged: {tmp_path} " in out
+
+
+def test_check_overwrites_existing_output_files(root: Path, tmp_path: Path) -> None:
+    """An output path that is an existing file is overwritten, as before."""
+    _ladder(root, "a.md", ["longer text", "short"])
+    report_path = tmp_path / "report.json"
+    flagged_path = tmp_path / "flagged.txt"
+    report_path.write_text("old", encoding="utf-8")
+    flagged_path.write_text("old", encoding="utf-8")
+
+    code = _run("check", root, "--json", report_path, "--write-flagged", flagged_path)
+
+    assert code == 2
+    assert json.loads(report_path.read_text(encoding="utf-8"))["verdict"] == "red"
+    assert "a.md" in flagged_path.read_text(encoding="utf-8")
 
 
 def test_check_write_flagged_then_clean_accept(root: Path, tmp_path: Path) -> None:
