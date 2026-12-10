@@ -245,7 +245,7 @@ def clean(
         f"Back up every copy, delete {deletions} files in {len(planned)} groups, and rename "
         f"the kept copies? Backups go to {escape(str(backup))}"
     )
-    if not yes and not Confirm.ask(question, console=_console, default=False):
+    if not yes and not _confirm(question):
         _console.print("Cancelled; nothing was changed.")
         return 1
     try:
@@ -267,6 +267,23 @@ def clean(
     if "skipped" in statuses:
         return 1
     return 0
+
+
+def _confirm(question: str) -> bool:
+    """Ask a yes/no question, counting the end of input as "no".
+
+    Args:
+        question: The question, as rich markup.
+
+    Returns:
+        bool: True only when the user answers yes; False for no, and when standard input is
+            closed or redirected from an empty source.
+    """
+    try:
+        return Confirm.ask(question, console=_console, default=False)
+    except EOFError:
+        _console.print()  # the prompt is still on its line
+        return False
 
 
 def _read_accept(accept: Path | None) -> dict[str, str] | None:

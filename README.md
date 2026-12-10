@@ -99,7 +99,7 @@ The kept copy is always `(max)`; to keep a different copy, handle that group by 
 
 ## Cleanup
 
-`clean` changes nothing without `--apply`, refuses while any group is flagged (unless accepted, or left out with `--skip-flagged`), and asks for confirmation unless `--yes`. It cleans clear and accepted groups; warned groups only with `--include-warned`. For each group it:
+`clean` changes nothing without `--apply`, refuses while any group is flagged (unless accepted, or left out with `--skip-flagged`), and asks for confirmation unless `--yes` (end of input at the question counts as "no": it prints "Cancelled; nothing was changed." and exits 1). It cleans clear and accepted groups; warned groups only with `--include-warned`. For each group it:
 
 1. checks that every copy still has the size, modification time and SHA-256 the check recorded, and that none of the copies to delete is read-only, and skips the group untouched otherwise;
 2. copies every copy, the kept one too, into the backup folder, keeping relative paths, and verifies each backup's hash;

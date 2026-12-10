@@ -61,7 +61,7 @@ A red group needs a person to look at it. `check --write-flagged FILE` writes ev
 
 ## Cleanup
 
-`clean` runs the same check, prints the plan, and changes nothing without `--apply`. It cleans clear and accepted groups by default; warned groups need `--include-warned`, because a warning should be acknowledged. A flagged group stops the whole cleanup unless `--skip-flagged` leaves flagged groups out.
+`clean` runs the same check, prints the plan, and changes nothing without `--apply`. It cleans clear and accepted groups by default; warned groups need `--include-warned`, because a warning should be acknowledged. A flagged group stops the whole cleanup unless `--skip-flagged` leaves flagged groups out. When standard input is closed or empty, the confirmation question gets the answer "no" rather than a crash, so a script that forgets `--yes` changes nothing.
 
 For each group:
 

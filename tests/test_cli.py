@@ -1,5 +1,6 @@
 """Tests for the command line, run through the real cyclopts app."""
 
+import io
 import json
 import os
 import re
@@ -181,6 +182,38 @@ def test_clean_apply_requires_confirmation_or_yes(
 
     accepted = _run("clean", root, "--apply", "--yes", "--backup-dir", tmp_path / "bk2")
     assert accepted == 0
+    assert sorted(p.name for p in root.iterdir()) == ["a.md"]
+
+
+def test_clean_counts_end_of_input_at_the_question_as_no(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """With standard input closed, `--apply` cancels instead of crashing, and changes nothing."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    code = _run("clean", root, "--apply", "--backup-dir", backup)
+
+    assert code == 1
+    assert "Cancelled; nothing was changed." in capsys.readouterr().out
+    assert all(p.exists() for p in paths)
+    assert not backup.exists()
+
+
+def test_clean_proceeds_when_the_answer_is_typed(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real question still works: "y" and a newline clean the folder."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
+
+    code = _run("clean", root, "--apply", "--backup-dir", tmp_path / "bk")
+
+    assert code == 0
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
 
 
