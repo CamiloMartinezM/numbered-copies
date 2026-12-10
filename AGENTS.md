@@ -36,6 +36,8 @@ After a change, review the diff against `CODING_STANDARDS.md`, then run:
 - `uv run ruff check src tests`, `uv run ruff format --check src tests`, and `uv run mypy src tests`;
 - a read-only `check` on a sample folder when output or rules changed.
 
+`tests/test_cli_golden.py` compares what `scan`, `check` and `clean` print with the expected files in `tests/golden`. When an output change is intended, rewrite those files by running that test once with the environment variable `UPDATE_GOLDEN=1` (`UPDATE_GOLDEN=1 uv run pytest tests/test_cli_golden.py`; in PowerShell set `$env:UPDATE_GOLDEN = "1"` first and remove it afterwards), then review their diff like any other change.
+
 The commit hook `.githooks/pre-commit` runs `ruff check`, `ruff format --check` and `mypy` on staged Python files and blocks the commit on failure; enable it once per clone with `git config core.hooksPath .githooks`.
 
 ## Git workflow
