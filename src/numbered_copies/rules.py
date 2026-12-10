@@ -614,9 +614,11 @@ def _lost_lines_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
             8, Status.GREEN, _with_note(f"every line of the other copies is in ({kept})", skipped)
         )
     count = len(lost_lines)
-    per_copy = ", ".join(f"{copy_label(n)}: {len(lines)}" for n, lines in lost.items() if lines)
-    lines = f"{count} line{'s' if count != 1 else ''}"
-    detail = f"{lines} of other copies not in ({kept}) ({per_copy})"
+    per_copy = ", ".join(
+        f"{copy_label(n)}: {len(missing)}" for n, missing in lost.items() if missing
+    )
+    total = f"{count} line{'s' if count != 1 else ''}"
+    detail = f"{total} of other copies not in ({kept}) ({per_copy})"
     return RuleResult(8, Status.YELLOW, _with_note(detail, skipped))
 
 

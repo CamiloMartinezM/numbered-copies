@@ -394,12 +394,12 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
             members[0] = plain_files[key]
     # A lone numbered name, with neither a plain file nor another copy, is not a group:
     # "Paper (2001).md" or "Report (1).pdf" alone duplicates nothing.
-    lone: dict[str, int] = {}
+    lone_names: list[str] = []
     for key, members in list(numbered.items()):
-        if sum(len(files) for files in members.values()) == 1:
-            ((number, (name,)),) = members.items()
-            if number < _LONE_NUMBER_LIMIT:
-                lone[name] = number
+        files = [name for names_of_number in members.values() for name in names_of_number]
+        if len(files) == 1:
+            if max(members) < _LONE_NUMBER_LIMIT:  # the only number the group has
+                lone_names.append(files[0])
             del numbered[key]
 
     # The spelling of the plain file wins; without one, the kept copy's spelling does.
@@ -440,7 +440,7 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
     grouped = {
         name for members in numbered.values() for files in members.values() for name in files
     }
-    return groups, [folder / name for name in lone if name not in grouped]
+    return groups, [folder / name for name in lone_names if name not in grouped]
 
 
 def _stat_copy(path: Path, number: int) -> CopyFile:
