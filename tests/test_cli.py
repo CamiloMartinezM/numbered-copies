@@ -1,5 +1,6 @@
 """Tests for the command line, run through the real cyclopts app."""
 
+import io
 import json
 import os
 import re
@@ -582,6 +583,98 @@ def test_clean_apply_requires_confirmation_or_yes(
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
 
 
+def test_clean_counts_end_of_input_at_the_question_as_no(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """With standard input closed, `--apply` cancels instead of crashing, and changes nothing."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    code = _run("clean", root, "--apply", "--backup-dir", backup)
+
+    assert code == 1
+    assert "Cancelled; nothing was changed." in capsys.readouterr().out
+    assert all(p.exists() for p in paths)
+    assert not backup.exists()
+
+
+def test_clean_proceeds_when_the_answer_is_typed(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real question still works: "y" and a newline clean the folder."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
+
+    code = _run("clean", root, "--apply", "--backup-dir", tmp_path / "bk")
+
+    assert code == 0
+    assert sorted(p.name for p in root.iterdir()) == ["a.md"]
+
+
+def test_clean_refuses_a_backup_path_that_is_a_file(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A `--backup-dir` naming a file exits 2 with the reason, and nothing changes."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    not_a_folder = tmp_path / "some-file.txt"
+    not_a_folder.write_text("x", encoding="utf-8")
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", not_a_folder)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "Notcleaning:" in out
+    assert "some-file.txt" in out
+    assert all(p.exists() for p in paths)
+    assert not_a_folder.read_text(encoding="utf-8") == "x"
+
+
+@pytest.mark.parametrize("kind", ["inside", "not empty"])
+def test_clean_refuses_a_bad_backup_folder_before_asking(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """A backup folder inside the scanned folder, or with files in it, is refused unasked."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    if kind == "inside":
+        backup = root / "inside"
+    else:
+        backup = tmp_path / "old-backup"
+        backup.mkdir()
+        (backup / "old.txt").write_text("x", encoding="utf-8")
+    questions = _record_confirmations(monkeypatch, answer=True)
+
+    code = _run("clean", root, "--apply", "--backup-dir", backup)
+
+    assert code == 2
+    assert questions == []
+    assert all(p.exists() for p in paths)
+    assert sorted(p.name for p in root.iterdir()) == ["a (1).md", "a.md"]
+    assert not (backup / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty"])
+def test_clean_asks_and_cleans_with_a_usable_backup_folder(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """A missing or empty backup folder outside the scanned folder gets the question."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    if kind == "empty":
+        backup.mkdir()
+    questions = _record_confirmations(monkeypatch, answer=True)
+
+    code = _run("clean", root, "--apply", "--backup-dir", backup)
+
+    assert code == 0
+    assert len(questions) == 1
+    assert sorted(p.name for p in root.iterdir()) == ["a.md"]
+    assert (backup / "manifest.json").is_file()
+
+
 def test_clean_refuses_red_exit_2(root: Path, tmp_path: Path) -> None:
     """A flagged group stops `clean --apply` before anything changes."""
     paths = _ladder(root, "a.md", ["longer text", "short"])
@@ -609,6 +702,35 @@ def test_folder_must_exist(tmp_path: Path) -> None:
     """A folder that does not exist is a usage error."""
     with pytest.raises(CycloptsError):
         _run("check", tmp_path / "missing")
+
+
+def _record_confirmations(monkeypatch: pytest.MonkeyPatch, *, answer: bool) -> list[object]:
+    """Replace the confirmation prompt with a stand-in that records its questions.
+
+    Args:
+        monkeypatch: Fixture that replaces `Confirm.ask` for the test.
+        answer: What the stand-in answers every question.
+
+    Returns:
+        list[object]: Gets every question asked, in order.
+    """
+    questions: list[object] = []
+
+    def ask(question: object, **options: object) -> bool:
+        """Record the question and answer it.
+
+        Args:
+            question: The question shown to the user.
+            **options: Prompt options such as the console.
+
+        Returns:
+            bool: The configured answer.
+        """
+        questions.append(question)
+        return answer
+
+    monkeypatch.setattr(Confirm, "ask", ask)
+    return questions
 
 
 def _run(*tokens: str | Path) -> int:
