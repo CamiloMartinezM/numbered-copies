@@ -90,20 +90,28 @@ def test_check_group_tables_show_the_full_time_of_each_copy(
     assert re.search(rf"\(1\) 6 B, {MINUTE_STAMP}:30, ", out)
 
 
-def test_scan_shows_times_before_1970_and_out_of_range_times_in_full(
+def test_scan_shows_a_time_before_1970_with_its_utc_marker(
     root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
 ) -> None:
-    """A time before 1970 keeps its UTC marker and an unrepresentable one its whole fallback."""
+    """A time before 1970 is shown in full, with its UTC marker."""
     before = _ladder(root, "old.md", ["a", "ab"])[0]
-    beyond = _ladder(root, "far.md", ["a", "ab"])[1]
     _set_mtime(before, -10 * 86_400 * 10**9)
-    _set_mtime(beyond, 3 * 10**20)  # past the year 9999
 
     assert _run("scan", root) == 0
 
-    out = capsys.readouterr().out
-    assert f"plain 1 B, {format_time(before.stat().st_mtime_ns)} " in out
-    assert f"(1) 2 B, {beyond.stat().st_mtime_ns} ns since 1970" in out
+    assert f"plain 1 B, {format_time(before.stat().st_mtime_ns)} " in capsys.readouterr().out
+
+
+def test_scan_shows_an_unrepresentable_time_as_its_whole_fallback(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """A time past the year 9999 is shown as its whole ``... ns since 1970`` text."""
+    beyond = _ladder(root, "far.md", ["a", "ab"])[1]
+    _set_mtime(beyond, 3 * 10**20)
+
+    assert _run("scan", root) == 0
+
+    assert f"(1) 2 B, {3 * 10**20} ns since 1970" in capsys.readouterr().out
 
 
 def test_scan_newest_column_lists_every_copy_with_the_newest_time(
@@ -980,6 +988,9 @@ def _ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
 def _set_mtime(path: Path, mtime_ns: int) -> None:
     """Give a file a modification time, skipping the test where the file system cannot hold it.
 
+    A file system refuses such a time or, as ext4 and APFS do past their range, stores the
+    nearest time it can.
+
     Args:
         path: The file.
         mtime_ns: Modification time in nanoseconds since 1970.
@@ -988,6 +999,8 @@ def _set_mtime(path: Path, mtime_ns: int) -> None:
         os.utime(path, ns=(mtime_ns, mtime_ns))
     except (OSError, OverflowError):
         pytest.skip(f"this file system cannot store the time {mtime_ns}")
+    if path.stat().st_mtime_ns != mtime_ns:
+        pytest.skip(f"this file system stores {path.stat().st_mtime_ns} for the time {mtime_ns}")
 
 
 def _table_column(out: str, index: int) -> dict[str, str]:
