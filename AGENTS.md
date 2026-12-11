@@ -11,6 +11,8 @@ Instructions for anyone, human or coding agent, who changes this repository.
 - `src/numbered_copies/rules.py`: the ten rules, group and folder reports, accept files.
 - `src/numbered_copies/cleanup.py`: cleanup plan, backups, manifest.
 - `src/numbered_copies/cli.py`: the `scan`, `check`, and `clean` commands (cyclopts and rich).
+- `scripts/make_demo_gif.py`: draws `docs/demo.gif`, the animation at the top of README.md, from what `check` and `clean` print for a demo folder.
+- `.github/workflows/ci.yml`: lint, types and the tests on Linux, macOS and Windows under Python 3.12 to 3.14, with combined coverage and the badges.
 
 ## Safety
 
@@ -33,10 +35,14 @@ Read `CODING_STANDARDS.md` before writing or reviewing code or tests.
 After a change, review the diff against `CODING_STANDARDS.md`, then run:
 
 - the tests that cover the changed behavior, and the whole suite before finishing (`uv run pytest`);
-- `uv run ruff check src tests`, `uv run ruff format --check src tests`, and `uv run mypy src tests`;
+- `uv run ruff check src tests scripts`, `uv run ruff format --check src tests scripts`, and `uv run mypy src tests scripts`;
 - a read-only `check` on a sample folder when output or rules changed.
 
 `tests/test_cli_golden.py` compares what `scan`, `check` and `clean` print with the expected files in `tests/golden`. When an output change is intended, rewrite those files by running that test once with the environment variable `UPDATE_GOLDEN=1` (`UPDATE_GOLDEN=1 uv run pytest tests/test_cli_golden.py`; in PowerShell set `$env:UPDATE_GOLDEN = "1"` first and remove it afterwards), then review their diff like any other change.
+
+When what `check` or `clean` print changes, draw the README animation again with `uv run python scripts/make_demo_gif.py` and look at the new `docs/demo.gif` before committing it.
+
+CI (`.github/workflows/ci.yml`) runs the checks above on every pull request and every push to `main`. On `main` it also rewrites the `badges` branch, which holds only the test and coverage badges that README.md shows; never base work on that branch.
 
 The commit hook `.githooks/pre-commit` runs `ruff check`, `ruff format --check` and `mypy` on staged Python files and blocks the commit on failure; enable it once per clone with `git config core.hooksPath .githooks`.
 

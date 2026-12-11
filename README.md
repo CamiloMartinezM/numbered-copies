@@ -1,8 +1,41 @@
-# numbered-copies
+<h1 align="center">numbered-copies</h1>
 
-Find the numbered copies that sync clients leave behind, such as `notes.md`, `notes (1).md`, `notes (2).md`, check whether the highest-numbered copy is clearly the version to keep, and clean up safely: keep that copy under the plain name and remove the rest, with backups.
+<p align="center">
+  <b>Find the <code>name (1).ext</code> copies that sync clients leave behind, check which one to keep, and clean up with backups.</b>
+</p>
 
-It works on any folder: a synced drive, a notes folder, a downloads folder.
+<p align="center">
+  <a href="https://github.com/CamiloMartinezM/numbered-copies/actions/workflows/ci.yml"><img src="https://github.com/CamiloMartinezM/numbered-copies/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/CamiloMartinezM/numbered-copies/actions/workflows/ci.yml"><img src="https://raw.githubusercontent.com/CamiloMartinezM/numbered-copies/badges/tests.svg" alt="Tests"></a>
+  <a href="https://github.com/CamiloMartinezM/numbered-copies/actions/workflows/ci.yml"><img src="https://raw.githubusercontent.com/CamiloMartinezM/numbered-copies/badges/coverage.svg" alt="Coverage"></a>
+  <img src="https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-blue" alt="Python 3.12, 3.13 and 3.14">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey" alt="Windows, Linux and macOS">
+  <a href="https://github.com/astral-sh/ruff"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json" alt="Ruff"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#rules">Rules</a> ·
+  <a href="#reviewing-flagged-groups">Reviewing flagged groups</a> ·
+  <a href="#cleanup">Cleanup</a> ·
+  <a href="#development">Development</a>
+</p>
+
+<p align="center">
+  <img src="docs/demo.gif" alt="A synced folder holds thesis.tex, thesis (1).tex and thesis (2).tex: copy 2 is the newest, but copy 1 is larger. numbered-copies check flags that group red; clean removes the older copies of the two clear groups, with backups, and leaves thesis.tex for review.">
+</p>
+
+Sync clients sometimes leave several versions of one file side by side: `notes.md`, `notes (1).md`, `notes (2).md`. The highest number is usually the latest version, but not always: in the animation above, `thesis (2).tex` is the newest copy and still smaller than `thesis (1).tex`. `numbered-copies` finds these groups in any folder (a synced drive, a notes folder, a downloads folder), checks each one against ten rules, and keeps the highest-numbered copy under the plain name only where the check finds nothing wrong, after backing up every copy.
+
+## Highlights
+
+- **Every group in a folder tree.** A plain file and its copies form a group, compared ignoring case, so `Notes.md` and `notes (1).md` belong together, and `archive (1).tar.gz` is a copy of `archive.tar.gz`.
+- **Ten rules before any change.** `check` compares the copies' sizes, characters, modification times and lines, and shows each rule as green, yellow or red.
+- **Nothing deleted blind.** `clean` is a dry run until `--apply`. It backs up every copy, checks each file's hash right before it deletes the file, and records every action in a manifest.
+- **Doubtful groups wait for you.** A flagged group stays as it is until you review it (`check --diff`) and accept it (`--accept`).
+- **Safe in synced folders.** It deletes from the highest number down and finds the kept copy by its hash when the sync client renumbers the files.
+- **Read-only checks.** `scan` and `check` are read-only, so they can run on any folder, on Windows, Linux and macOS.
 
 ## Where numbered copies come from
 
@@ -137,10 +170,15 @@ Exit codes of `clean`: 0 done or dry run, 1 cancelled or a group skipped, 2 refu
 
 ```sh
 uv run pytest
-uv run ruff check src tests
-uv run ruff format --check src tests
-uv run mypy src tests
+uv run ruff check src tests scripts
+uv run ruff format --check src tests scripts
+uv run mypy src tests scripts
+uv run coverage run -m pytest && uv run coverage report   # coverage, with the lines not run
 git config core.hooksPath .githooks   # once per clone: lint and type gate on commit
 ```
+
+GitHub Actions runs the same checks on every pull request and every push to `main`, with the tests on Linux, macOS and Windows under Python 3.12, 3.13 and 3.14, and keeps the test and coverage badges above up to date.
+
+The animation at the top is drawn by `scripts/make_demo_gif.py`, which runs `check` and `clean` on a demo folder in a temporary folder and draws what they print. After a change to that output, draw it again with `uv run python scripts/make_demo_gif.py`.
 
 `docs/design.md` explains why the tool works the way it does; `AGENTS.md` and `CODING_STANDARDS.md` hold the working rules for contributors and coding agents.
