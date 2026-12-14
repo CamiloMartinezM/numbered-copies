@@ -587,17 +587,20 @@ def _newest_largest_rule(
 def _lost_lines_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     """Rule 8: every non-blank line of the other copies also appears in the kept copy.
 
-    Lines are compared exactly, so a line that was edited in the kept copy counts as lost.
+    Lines are compared exactly, so a line that was edited in the kept copy counts as lost. Lines
+    are counted, not only listed: a line that another copy repeats more often than the kept
+    copy does is lost once per missing repeat. Order does not matter, so a moved line is kept.
 
     Args:
         kept: The kept copy's number.
         contents: What reading each copy gave, keyed by copy number.
 
     Returns:
-        RuleResult: Yellow when lines of other copies are missing from the kept copy; n/a when
-            no text copies can be compared (empty and too-large copies are left out), and then
-            naming the copies that were empty or too large. Names the copies that were too
-            large to compare.
+        RuleResult: Yellow when lines of other copies are missing from the kept copy, with the
+            number of lost lines (each line once, at its largest shortfall in any copy) and
+            the number for each copy; n/a when no text copies can be compared (empty and
+            too-large copies are left out), and then naming the copies that were empty or too
+            large. Names the copies that were too large to compare.
     """
     texts = _texts(contents)
     kept_text = texts.get(kept)
@@ -605,19 +608,21 @@ def _lost_lines_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     skipped = _too_large(contents)
     if kept_text is None or not others:
         return RuleResult(8, Status.NA, _no_text(contents))
-    kept_lines = set(kept_text.splitlines())
+    kept_lines = Counter(kept_text.splitlines())
     lost = {
-        n: {line for line in text.splitlines() if line.strip() and line not in kept_lines}
+        n: Counter(line for line in text.splitlines() if line.strip()) - kept_lines
         for n, text in others.items()
     }
-    lost_lines = set().union(*lost.values())
+    lost_lines: Counter[str] = Counter()
+    for missing in lost.values():
+        lost_lines |= missing  # each line at its largest shortfall in any copy
     if not lost_lines:
         return RuleResult(
             8, Status.GREEN, _with_note(f"every line of the other copies is in ({kept})", skipped)
         )
-    count = len(lost_lines)
+    count = lost_lines.total()
     per_copy = ", ".join(
-        f"{copy_label(n)}: {len(missing)}" for n, missing in lost.items() if missing
+        f"{copy_label(n)}: {missing.total()}" for n, missing in lost.items() if missing
     )
     total = f"{count} line{'s' if count != 1 else ''}"
     detail = f"{total} of other copies not in ({kept}) ({per_copy})"

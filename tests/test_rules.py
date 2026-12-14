@@ -183,6 +183,55 @@ def test_rule8_lost_lines_yellow(tmp_path: Path) -> None:
     assert report.verdict is Status.YELLOW
 
 
+def test_rule8_counts_repeated_lines(tmp_path: Path) -> None:
+    """A line the kept copy has fewer times than an older copy is lost once per missing repeat."""
+    _ladder(
+        tmp_path,
+        "n.md",
+        {0: ("# A\n- task\n# B\n- task\n", 0), 1: ("# A\n- task\n# B\nmore text\n", 10)},
+    )
+    _ladder(tmp_path, "m.md", {0: ("x\nx\nx\n", 0), 1: ("x\nnew text\n", 10)})
+
+    one_missing = _evaluate(_group(tmp_path, "n.md"))
+    two_missing = _evaluate(_group(tmp_path, "m.md"))
+
+    assert _status(one_missing, 8) is Status.YELLOW
+    assert _detail(one_missing, 8) == "1 line of other copies not in (1) (plain: 1)"
+    assert one_missing.verdict is Status.YELLOW
+    assert _detail(two_missing, 8) == "2 lines of other copies not in (1) (plain: 2)"
+
+
+def test_rule8_stays_green_when_the_kept_copy_repeats_every_line_as_often(tmp_path: Path) -> None:
+    """Moved lines and extra repeats in the kept copy lose nothing."""
+    _ladder(
+        tmp_path,
+        "a.md",
+        {0: ("---\nx\n\n---\ny\n", 0), 1: ("y\n---\n---\nx\nx\n---\nnew\n", 10)},
+    )
+
+    report = _evaluate(_group(tmp_path))
+
+    assert _status(report, 8) is Status.GREEN
+    assert report.verdict is Status.GREEN
+
+
+def test_rule8_counts_a_shared_missing_repeat_once(tmp_path: Path) -> None:
+    """Each line counts once in the total, at its largest shortfall in any copy."""
+    _ladder(
+        tmp_path,
+        "a.md",
+        {
+            0: ("- task\n- task\n- task\n", 0),
+            1: ("- task\n- task\nmore\n", 10),
+            2: ("- task\nmore\nand more text\n", 20),
+        },
+    )
+
+    detail = _detail(_evaluate(_group(tmp_path)), 8)
+
+    assert detail == "2 lines of other copies not in (2) (plain: 2, (1): 1)"
+
+
 def test_unreadable_copy_is_red(tmp_path: Path) -> None:
     """An unreadable copy makes rule 9 red and leaves the content rules unevaluated."""
     _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})
