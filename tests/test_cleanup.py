@@ -831,6 +831,106 @@ def test_copy_edited_after_its_backup_skips_its_group_before_any_deletion(
 
 
 @pytest.mark.parametrize(
+    "new_name", ["x (2).md", "X (3).md"], ids=["a newer copy", "a newer copy spelled in capitals"]
+)
+def test_copy_added_after_the_check_skips_its_group_before_any_deletion(
+    root: Path, tmp_path: Path, new_name: str
+) -> None:
+    """A newer copy that a sync client adds after the check is not left behind by a "done"."""
+    paths = _ladder(root, "x.md", ["1\n", "1\n2\n"])
+    _ladder(root, "y.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    newer = root / new_name
+    newer.write_text("1\n2\n3\n", encoding="utf-8", newline="")
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert outcomes[0].detail == f"{new_name} appeared after the check; nothing deleted"
+    assert all(p.exists() for p in [*paths, newer])
+    assert [a["action"] for a in outcomes[0].actions] == ["backup"] * 2
+
+
+def test_copy_added_during_the_backups_skips_its_group_before_any_deletion(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The folder is listed after the backups, so a copy that arrives meanwhile counts."""
+    paths = _ladder(root, "x.md", _growing(3))
+    _ladder(root, "y.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    newer = root / "x (3).md"
+    real_copy = shutil.copy2
+
+    def copy_then_add_a_copy(src: Path, dst: Path) -> object:
+        """Copy for real; after the last backup, let a newer copy arrive.
+
+        Args:
+            src: File to copy.
+            dst: Where the copy goes.
+
+        Returns:
+            object: What `shutil.copy2` returns.
+        """
+        result = real_copy(src, dst)
+        if src == paths[0]:  # the plain file is the last one backed up
+            newer.write_text("a newer copy", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", copy_then_add_a_copy)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert outcomes[0].detail == "x (3).md appeared after the check; nothing deleted"
+    assert all(p.exists() for p in [*paths, newer])
+
+
+def test_folder_named_like_a_copy_does_not_count_as_a_new_file(root: Path, tmp_path: Path) -> None:
+    """Only files count, as in the scan: a folder `x (2).md` neither skips nor stops the group."""
+    _ladder(root, "x.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    (root / "x (2).md").mkdir()
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert sorted(p.name for p in root.iterdir()) == ["x (2).md", "x.md"]
+
+
+@pytest.mark.parametrize(
+    ("failing", "status", "remaining"),
+    [
+        ("before", "skipped", ["x (1).md", "x.md"]),
+        ("after", "stopped", ["x.md"]),
+    ],
+    ids=["before the first deletion", "after the last one"],
+)
+def test_folder_that_cannot_be_listed_skips_or_stops_its_group(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+    status: str,
+    remaining: list[str],
+) -> None:
+    """A file-system error while the folder is listed is handled like any other problem."""
+    plain, _first = _ladder(root, "x.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    start_failing = _fail_listing_of(monkeypatch, root)
+    if failing == "before":
+        start_failing()
+    else:
+        _after_deleting(monkeypatch, plain, start_failing)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+    monkeypatch.undo()  # `Path.iterdir` lists through `os.listdir` on Python 3.12
+
+    assert outcome.status == status
+    assert "PermissionError" in outcome.detail
+    assert sorted(p.name for p in root.iterdir()) == remaining
+
+
+@pytest.mark.parametrize(
     ("failing", "statuses", "remaining"),
     [
         ("a (1).md", ["skipped", "done"], ["a (1).md", "a (2).md", "a.md"]),
@@ -1173,7 +1273,10 @@ def test_search_never_renames_another_file(
 def test_search_checks_the_kept_copys_own_name_before_other_numbers(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With the same content under two names, the kept copy's own name is the one renamed."""
+    """With the same content under two names, the kept copy's own name is the one renamed.
+
+    The other name arrived during the cleanup, so it ends the group as stopped.
+    """
     _plain, _first, kept = _ladder(root, "x.md", _growing(3))
     (root / "x (1).md").unlink()
     planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
@@ -1187,8 +1290,10 @@ def test_search_checks_the_kept_copys_own_name_before_other_numbers(
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
-    assert outcome.status == "done"
+    assert outcome.status == "stopped"
+    assert "x (1).md" in outcome.detail
     assert sorted(p.name for p in root.iterdir()) == ["x (1).md", "x.md"]
+    assert (root / "x.md").read_text(encoding="utf-8") == kept_content
 
 
 def test_apply_stops_when_a_path_now_holds_another_file(
@@ -1387,6 +1492,30 @@ def test_plain_name_taken_during_the_run_still_stops_the_group_at_the_rename(
     assert not first.exists()
 
 
+def test_copy_added_during_the_deletions_stops_the_run(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A copy that arrives once a deletion is done ends its group as stopped, and the run too."""
+    _plain, first, kept = _ladder(root, "x.md", _growing(3))
+    _ladder(root, "y.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    newer = root / "x (3).md"
+    arrived = _after_deleting(
+        monkeypatch, first, lambda: newer.write_text("a newer copy", encoding="utf-8")
+    )
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert arrived
+    assert [o.status for o in outcomes] == ["stopped"]
+    assert outcomes[0].detail == "x (3).md appeared during the cleanup"
+    assert sorted(p.name for p in root.glob("x*.md")) == ["x (3).md", "x.md"]
+    assert (root / "x.md").read_text(encoding="utf-8") == _growing(3)[2]
+    assert newer.read_text(encoding="utf-8") == "a newer copy"
+    assert not kept.exists()
+    assert (root / "y (1).md").exists()  # the run stopped before the next group
+
+
 @pytest.mark.parametrize(
     ("plain", "first", "kept"),
     [
@@ -1504,6 +1633,39 @@ def _deny(monkeypatch: pytest.MonkeyPatch, method: str, folder: Path) -> None:
         return real_method(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, method, denied)
+
+
+def _fail_listing_of(monkeypatch: pytest.MonkeyPatch, folder: Path) -> Callable[[], None]:
+    """Make `os.listdir` fail for one folder, as missing rights would, once the test says so.
+
+    Args:
+        monkeypatch: Fixture that replaces `os.listdir` for the test.
+        folder: The only folder the replacement fails for; any other works as before.
+
+    Returns:
+        Callable[[], None]: Call it to make the listing of `folder` fail from then on.
+    """
+    real_listdir = os.listdir
+    failing: list[bool] = []
+
+    def listdir_unless_denied(path: str | os.PathLike[str] = ".") -> list[str]:
+        """List a folder for real, unless the test made the listing of `folder` fail.
+
+        Args:
+            path: The folder to list.
+
+        Returns:
+            list[str]: The names in it.
+
+        Raises:
+            PermissionError: For `folder`, once the test has made it fail.
+        """
+        if failing and Path(path) == folder:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "listdir", listdir_unless_denied)
+    return lambda: failing.append(True)
 
 
 def _after_backup_check(monkeypatch: pytest.MonkeyPatch, action: Callable[[], object]) -> None:

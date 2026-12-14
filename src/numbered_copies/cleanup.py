@@ -87,9 +87,11 @@ class GroupOutcome:
         status: ``"done"``; ``"skipped"`` when anything goes wrong before the group's first
             deletion (a file changed after the check or after its backup, or cannot be deleted
             or renamed, or something other than the group's own plain file holds the plain
-            name, or a backup fails or differs), so no file of the group was deleted and the
-            run continues; or ``"stopped"`` when something goes wrong after the first deletion,
-            which also ends the run.
+            name, or a backup fails or differs, or a file of the group's name that the check did
+            not see appears), so no file of the group was deleted and the run continues; or
+            ``"stopped"`` when something goes wrong after the first deletion (a file of the
+            group's name besides the plain file, which holds the kept copy, is left once the
+            kept copy is renamed), which also ends the run.
         detail: A short explanation.
         actions: The backups, deletions, and renames performed, as recorded in the manifest.
             A skipped group keeps the backups it had made.
@@ -246,10 +248,12 @@ def apply_cleanup(
     deleted and renamed (a writable folder on POSIX; on Windows, files that are not read-only
     and not held open by another program), and that nothing but the group's own plain file
     holds the plain name the kept copy will take (a folder or a link does), back up every copy
-    (the kept one too) and verify the backups, verify every copy again, delete the others from
-    the highest number down (verifying each right before deleting it), give the kept copy the
-    plain name, and verify the result. Any problem before the first deletion, a file-system
-    error included, skips the group and the run continues; any problem after it stops the run.
+    (the kept one too) and verify the backups, verify every copy again and that the folder holds
+    no other file of the group's name than the ones the check saw, delete the others from the
+    highest number down (verifying each right before deleting it), give the kept copy the plain
+    name, and verify the result: the plain name holds the kept copy and is the only file of the
+    group's name left. Any problem before the first deletion, a file-system error included,
+    skips the group and the run continues; any problem after it stops the run.
     The manifest is written as soon as the backup folder exists and rewritten after each group.
     An interruption such as Ctrl+C is recorded and then re-raised.
 
@@ -451,11 +455,17 @@ def _clean_group(
             }
         )
 
-    # 3. Every copy, the kept one too, must still be what the check saw, now that it is backed up.
+    # 3. Every copy, the kept one too, must still be what the check saw, now that it is backed up,
+    # and the folder must hold no other file of the group's name, such as a newer copy that a sync
+    # client added since the check.
     for number, copy in group.copies.items():
         if not _matches(copy, hashes[number]):
             detail = f"{copy.path.name} changed after its backup; nothing deleted"
             return GroupOutcome(name, "skipped", detail, actions)
+    unseen = _other_group_files(planned, {copy.path.name for copy in group.copies.values()})
+    if unseen:
+        detail = f"{', '.join(unseen)} appeared after the check; nothing deleted"
+        return GroupOutcome(name, "skipped", detail, actions)
 
     # 4. Delete from the highest number down, each verified right before it goes.
     for copy in planned.delete:
@@ -498,11 +508,16 @@ def _clean_group(
             {"action": action, "from": str(found), "to": str(planned.target), "sha256": kept_sha}
         )
 
-    # 6. The plain name must now hold the kept copy.
+    # 6. The plain name must now hold the kept copy and be the only file of the group's name, so a
+    # copy that arrived during the cleanup is not left beside it under a "done".
     if _sha256(planned.target) != kept_sha:
         return GroupOutcome(
             name, "stopped", "the plain file does not match the kept copy", actions
         )
+    arrived = _other_group_files(planned, {planned.target.name})
+    if arrived:
+        detail = f"{', '.join(arrived)} appeared during the cleanup"
+        return GroupOutcome(name, "stopped", detail, actions)
     return GroupOutcome(name, "done", f"kept ({planned.keep.number})", actions)
 
 
@@ -707,22 +722,62 @@ def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
             number order. Plain names are compared by `group_key`.
     """
     group = planned.report.group
-    key = group_key(group.plain_name)
     try:
         names = os.listdir(group.folder)
     except OSError:
         names = []
-    numbered = []
-    for name in names:
-        parsed = parse_copy_name(name)
-        if parsed is not None and group_key(parsed[0]) == key:
-            numbered.append((parsed[1], name))
-    others = [group.folder / name for _number, name in sorted(numbered)]
+    copies = _copy_names(names, group_key(group.plain_name))
+    others = [group.folder / name for _number, name in copies]
     candidates: list[Path] = []
     for path in [planned.keep.path, planned.target, *others]:
         if path not in candidates:  # the kept copy's own name is also among the copy names
             candidates.append(path)
     return candidates
+
+
+def _other_group_files(planned: PlannedGroup, known: set[str]) -> list[str]:
+    """List the files in the group's folder that are named like the group but not in `known`.
+
+    A file is named like the group when it is the plain name or a copy of it, under any number,
+    compared by `group_key` and `parse_copy_name` as the scan does. Folders do not count, as in
+    the scan, so a numbered folder next to the group is no new file.
+
+    Args:
+        planned: The group's plan.
+        known: File names that are expected, such as the names the check recorded.
+
+    Returns:
+        list[str]: The other names, sorted.
+
+    Raises:
+        OSError: If the folder cannot be listed or a name in it cannot be looked at; the caller
+            skips the group before its first deletion and stops the run after it.
+    """
+    group = planned.report.group
+    key = group_key(group.plain_name)
+    names = os.listdir(group.folder)
+    named = {name for name in names if group_key(name) == key}
+    named |= {name for _number, name in _copy_names(names, key)}
+    return sorted(name for name in named - known if not (group.folder / name).is_dir())
+
+
+def _copy_names(names: list[str], key: str) -> list[tuple[int, str]]:
+    """Pick the names that are copies of a group's plain name, under any number, in number order.
+
+    Args:
+        names: File names, as listed from one folder.
+        key: The group's key, the `group_key` of its plain name.
+
+    Returns:
+        list[tuple[int, str]]: ``(copy number, name)`` for every name that parses as a copy of a
+            plain name with that key.
+    """
+    numbered = []
+    for name in names:
+        parsed = parse_copy_name(name)
+        if parsed is not None and group_key(parsed[0]) == key:
+            numbered.append((parsed[1], name))
+    return sorted(numbered)
 
 
 def _exists(path: Path, *, follow_links: bool = True) -> bool:
