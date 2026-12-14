@@ -409,7 +409,13 @@ def apply_cleanup(
             raise CleanupStoppedError(
                 f"At {name}, {problem}. No later group was touched. "
                 + _where_things_stand(
-                    backup_dir, journal_failed=journal_failed, manifest_written=manifest_written
+                    backup_dir,
+                    journal_failed=journal_failed,
+                    manifest_written=manifest_written,
+                    group_deleted=outcome.status != "skipped",
+                    has_backups=any(
+                        action["action"] == "backup" for o in outcomes for action in o.actions
+                    ),
                 ),
                 outcomes,
             )
@@ -418,7 +424,14 @@ def apply_cleanup(
     return outcomes
 
 
-def _where_things_stand(backup_dir: Path, *, journal_failed: bool, manifest_written: bool) -> str:
+def _where_things_stand(
+    backup_dir: Path,
+    *,
+    journal_failed: bool,
+    manifest_written: bool,
+    group_deleted: bool,
+    has_backups: bool,
+) -> str:
     """Say what the backup folder holds when a record could not be written, by cause.
 
     The journal is the record that failed in one case and the only complete one in the other, so
@@ -431,11 +444,16 @@ def _where_things_stand(backup_dir: Path, *, journal_failed: bool, manifest_writ
         journal_failed: True when the journal could not be written, False when the manifest
             could not.
         manifest_written: Whether the manifest could be written after the group.
+        group_deleted: False when the group was skipped, so it never reached its first deletion
+            and has no lines in the journal.
+        has_backups: Whether this or an earlier group made a backup, so that the ``files``
+            folder holds something.
 
     Returns:
         str: Sentences for the end of the message of `CleanupStoppedError`.
     """
-    text = f"The backup folder is {backup_dir}; its files folder holds the backups. "
+    text = f"The backup folder is {backup_dir}"
+    text += "; its files folder holds the backups. " if has_backups else ". "
     if journal_failed and manifest_written:
         text += (
             "manifest.json holds the plan and what was done, this group included; journal.jsonl "
@@ -449,8 +467,12 @@ def _where_things_stand(backup_dir: Path, *, journal_failed: bool, manifest_writ
     else:
         text += (
             "manifest.json holds the plan and the groups before this one; journal.jsonl lists the "
-            "backups, deletions and renames of every group that got as far as its first deletion, "
-            "this one included. "
+            "backups, deletions and renames of every group that got as far as its first deletion"
+        )
+        text += (
+            ", this one included. "
+            if group_deleted
+            else ". This group was skipped, so nothing of it was deleted. "
         )
     return (
         text + "Compare the plan in manifest.json with the scanned folder to see what was deleted."
@@ -752,7 +774,7 @@ def _append_journal(backup_dir: Path, group: str, actions: list[dict[str, object
 def _flush_backup_folders(backup_dir: Path, backups: list[Path]) -> None:
     """Flush the folders that hold a group's backups to disk, so that the new names last.
 
-    The backup files were flushed one by one as they were made, `_fsync_file`.
+    The backup files were flushed one by one as they were made, by `_fsync_file`.
 
     Args:
         backup_dir: The backup folder; the flushed folders are the ones from each backup up to it.

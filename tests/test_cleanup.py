@@ -1794,6 +1794,57 @@ def test_a_manifest_that_cannot_be_written_after_a_deletion_ends_the_run(
     assert [record["action"] for record in _journal(backup)][-3:] == ["delete", "delete", "rename"]
 
 
+@pytest.mark.parametrize("backups_made", [False, True], ids=["no backup yet", "backups made"])
+def test_a_manifest_that_cannot_be_written_after_a_skipped_group_claims_no_journal_lines_for_it(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, backups_made: bool
+) -> None:
+    """A group skipped before its first deletion has no journal lines, and the message says so."""
+    paths = _ladder(root, "a.md", _growing(3))
+    b_paths = _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    real_copy = shutil.copy2
+
+    def copy_and_break_the_manifest(src: Path, dst: Path) -> object:
+        """Make the group's end fail to write the manifest, after the group is skipped.
+
+        Without backups the first backup fails. With backups the plain file, copied last, is
+        edited right after its backup, so the look after the backups skips the group.
+
+        Args:
+            src: File to copy.
+            dst: Where the copy goes.
+
+        Returns:
+            object: What `shutil.copy2` returns.
+
+        Raises:
+            PermissionError: For the first backup when no backup is to be made.
+        """
+        if not backups_made:
+            (backup / "manifest.json.tmp").mkdir()
+            raise PermissionError(13, "Permission denied", str(src))
+        result = real_copy(src, dst)
+        if src == paths[0]:
+            src.write_text("edited after its backup", encoding="utf-8")
+            (backup / "manifest.json.tmp").mkdir()
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", copy_and_break_the_manifest)
+
+    with pytest.raises(CleanupStoppedError, match="manifest") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    message = str(stopped.value)
+    (outcome,) = stopped.value.outcomes
+    assert (outcome.group, outcome.status) == ("a.md", "skipped")
+    assert not (backup / "journal.jsonl").exists()
+    assert "this one included" not in message
+    assert "This group was skipped, so nothing of it was deleted" in message
+    assert ("its files folder holds the backups" in message) is backups_made
+    assert all(path.exists() for path in [*paths, *b_paths])
+
+
 def test_a_journal_that_cannot_be_written_before_a_deletion_skips_the_group_and_ends_the_run(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -223,8 +223,8 @@ def clean(
     Exits with 0 when done or after a dry run, 1 when cancelled or a group was skipped, 2 when
     refused before anything changed (a flagged group, an accept file that cannot be used, or a
     backup folder that is unusable, for example inside FOLDER, not empty, a file, below a file,
-    or one that cannot be created), and 3 when the run stopped part-way, also when its manifest
-    or journal could not be written.
+    or one that cannot be created), 3 when the run stopped part-way, also when its manifest or
+    journal could not be written, and 130 when it was interrupted with Ctrl+C.
 
     Args:
         folder: Folder to clean.
@@ -245,7 +245,8 @@ def clean(
         int: 0 when done (or a dry run), 1 when cancelled or a group was skipped, 2 when
             refused (also when the accept file cannot be used or the backup folder cannot be
             created or its first manifest written), 3 when the run stopped part-way (also when
-            its manifest or journal could not be written after a group was started).
+            its manifest or journal could not be written after a group was started), 130 when it
+            was interrupted with Ctrl+C.
     """
     root = Path(os.path.abspath(folder))
     accepted = _read_accept(accept)
@@ -308,6 +309,16 @@ def clean(
         _print_outcomes(error.outcomes, backup)
         _console.print(f"[bold red]Stopped:[/] {escape(str(error))}")
         return 3
+    except KeyboardInterrupt as interrupt:
+        # Caught here because cyclopts turns an interrupt into a bare exit 130, which would drop
+        # the notes that `apply_cleanup` attached, such as a manifest that could not be rewritten.
+        _console.print(
+            "[bold red]Interrupted:[/] a group that was being cleaned may be half done. "
+            f"Backups and records: {escape(str(backup))}"
+        )
+        for note in getattr(interrupt, "__notes__", []):
+            _console.print(escape(note))
+        return 130
     _print_outcomes(outcomes, backup)
     statuses = {o.status for o in outcomes}
     if "stopped" in statuses:

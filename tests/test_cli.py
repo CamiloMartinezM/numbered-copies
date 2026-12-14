@@ -1214,6 +1214,51 @@ def test_clean_exits_3_when_its_records_cannot_be_written(
     assert all(path.exists() for path in other)
 
 
+@pytest.mark.parametrize(
+    "manifest_broken", [False, True], ids=["manifest fine", "manifest broken"]
+)
+def test_clean_prints_what_an_interrupt_left_and_exits_130(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    manifest_broken: bool,
+) -> None:
+    """Ctrl+C after a deletion ends `clean` with exit 130, the backup folder, and the note.
+
+    The command catches the interrupt itself, because cyclopts would turn it into a bare exit 130
+    and the note about a manifest that could not be rewritten would never be seen.
+    """
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    real_remove = os.remove
+
+    def remove_then_interrupt(path: str | os.PathLike[str]) -> None:
+        """Delete for real, break the manifest if the test says so, and interrupt like Ctrl+C.
+
+        Args:
+            path: File to delete.
+
+        Raises:
+            KeyboardInterrupt: Always.
+        """
+        real_remove(path)
+        if manifest_broken:
+            (backup / "manifest.json.tmp").mkdir()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "remove", remove_then_interrupt)
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 130
+    assert "Interrupted" in out
+    assert "".join(str(backup).split()) in out
+    assert ("manifest.json" + "couldnotberewritten" in out) is manifest_broken
+
+
 def test_clean_refuses_red_exit_2(root: Path, tmp_path: Path) -> None:
     """A flagged group stops `clean --apply` before anything changes."""
     paths = _ladder(root, "a.md", ["longer text", "short"])
