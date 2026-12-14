@@ -247,12 +247,11 @@ def apply_cleanup(
     and not held open by another program), and that nothing but the group's own plain file
     holds the plain name the kept copy will take (a folder or a link does), back up every copy
     (the kept one too) and verify the backups, verify every copy again, delete the others from
-    the highest number down
-    (verifying each right before deleting it), give the kept copy the plain name, and verify
-    the result. Any problem before the first deletion, a file-system error included, skips the
-    group and the run continues; any problem after it stops the run. The manifest is written as
-    soon as the backup folder exists and rewritten after each group. An interruption such as
-    Ctrl+C is recorded and then re-raised.
+    the highest number down (verifying each right before deleting it), give the kept copy the
+    plain name, and verify the result. Any problem before the first deletion, a file-system
+    error included, skips the group and the run continues; any problem after it stops the run.
+    The manifest is written as soon as the backup folder exists and rewritten after each group.
+    An interruption such as Ctrl+C is recorded and then re-raised.
 
     The backup folder is reserved for this run before anything is written into it: a missing
     folder is created exclusively, and a folder that exists is claimed by creating its
@@ -411,8 +410,7 @@ def _clean_group(
     Returns:
         GroupOutcome: ``"done"``; ``"skipped"`` when a problem is found before the first
             deletion, so no file of the group was deleted; or ``"stopped"`` when one is found
-            after it. A plain name taken during the run is such a problem, found at the
-            rename.
+            after it.
 
     Raises:
         OSError: If copying, deleting, or renaming fails in a way not handled here; the
