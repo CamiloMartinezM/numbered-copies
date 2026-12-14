@@ -331,8 +331,9 @@ def apply_cleanup(
             that met the problem is the last outcome, and no later group is touched.
         KeyboardInterrupt: If the run is interrupted, for example with Ctrl+C. The group in
             progress is first recorded in the manifest as ``"stopped"`` with the detail
-            ``"interrupted"``, unless the manifest cannot be written either. Any other
-            exception that is not an ``OSError`` is recorded and re-raised the same way.
+            ``"interrupted"``. When the manifest cannot be written either, the interrupt is
+            still raised, with a note about it. Any other exception that is not an ``OSError``
+            is recorded and re-raised the same way.
     """
     try:
         existed = _exists(backup_dir)
@@ -364,11 +365,13 @@ def apply_cleanup(
         name = planned.report.group.relative_to(root)
         actions: list[dict[str, object]] = []
         problem: str | None = None
+        journal_failed = False
         try:
             outcome = _clean_group(planned, root=root, backup_dir=backup_dir, actions=actions)
         except _RecordError as error:
             # The group ends where it is, and so does the run: nothing may change without a record.
             problem = str(error)
+            journal_failed = True
             status: Literal["skipped", "stopped"] = (
                 "stopped" if _has_deleted(actions) else "skipped"
             )
@@ -377,32 +380,81 @@ def apply_cleanup(
             # An unexpected file-system error is handled like any other problem in the group.
             status = "stopped" if _has_deleted(actions) else "skipped"
             outcome = GroupOutcome(name, status, f"{type(error).__name__}: {error}", actions)
-        except BaseException:
-            # Ctrl+C or similar: record what this group already did, then let it propagate. The
-            # journal has it too, so a manifest that cannot be written must not hide the interrupt.
+        except BaseException as interrupt:
+            # Ctrl+C or similar: record what this group already did, then let it propagate. A
+            # manifest that cannot be written must not hide the interrupt, so the failure is
+            # attached to it as a note instead.
             recorded.append(asdict(GroupOutcome(name, "stopped", "interrupted", actions)))
-            with contextlib.suppress(OSError):
+            try:
                 _write_manifest(backup_dir, manifest)
+            except OSError as error:
+                interrupt.add_note(
+                    f"manifest.json could not be rewritten after the interruption ({error}), so "
+                    f"it lacks {name}. journal.jsonl holds what that group recorded: its backups "
+                    "once it reached its first deletion, and its deletions up to the last one "
+                    f"recorded. The backup folder is {backup_dir}."
+                )
             raise
         outcomes.append(outcome)
         recorded.append(asdict(outcome))
+        manifest_written = True
         try:
             _write_manifest(backup_dir, manifest)
         except OSError as error:
+            manifest_written = False
             problem = problem or f"the manifest cannot be written: {error}"
         if on_group is not None:
             on_group(outcome)
         if problem is not None:
             raise CleanupStoppedError(
-                f"At {name}, {problem}. No later group was touched. Where things stand is in the "
-                f"backup folder {backup_dir}: the backups are in files, journal.jsonl lists every "
-                "backup, deletion and rename, and manifest.json holds the plan and the groups it "
-                "was last written with.",
+                f"At {name}, {problem}. No later group was touched. "
+                + _where_things_stand(
+                    backup_dir, journal_failed=journal_failed, manifest_written=manifest_written
+                ),
                 outcomes,
             )
         if outcome.status == "stopped":
             break
     return outcomes
+
+
+def _where_things_stand(backup_dir: Path, *, journal_failed: bool, manifest_written: bool) -> str:
+    """Say what the backup folder holds when a record could not be written, by cause.
+
+    The journal is the record that failed in one case and the only complete one in the other, so
+    the text says which file can be trusted for what: the journal holds the backups of a group
+    only once the group reached its first deletion, and may not exist, or lack its last lines,
+    when it is the record that could not be written.
+
+    Args:
+        backup_dir: The backup folder.
+        journal_failed: True when the journal could not be written, False when the manifest
+            could not.
+        manifest_written: Whether the manifest could be written after the group.
+
+    Returns:
+        str: Sentences for the end of the message of `CleanupStoppedError`.
+    """
+    text = f"The backup folder is {backup_dir}; its files folder holds the backups. "
+    if journal_failed and manifest_written:
+        text += (
+            "manifest.json holds the plan and what was done, this group included; journal.jsonl "
+            "may be missing or lack its last lines. "
+        )
+    elif journal_failed:
+        text += (
+            "manifest.json holds the plan and the groups before this one, but not this group; "
+            "journal.jsonl may be missing or lack its last lines. "
+        )
+    else:
+        text += (
+            "manifest.json holds the plan and the groups before this one; journal.jsonl lists the "
+            "backups, deletions and renames of every group that got as far as its first deletion, "
+            "this one included. "
+        )
+    return (
+        text + "Compare the plan in manifest.json with the scanned folder to see what was deleted."
+    )
 
 
 def _flagged_refusal(flagged: list[GroupReport]) -> str:
@@ -541,12 +593,14 @@ def _clean_group(
     if blocker is not None:
         return GroupOutcome(name, "skipped", f"{blocker}; untouched")
 
-    # 2. Back up every copy, the kept one first, and verify each backup.
+    # 2. Back up every copy, the kept one first, flush each backup to disk, and verify it after the
+    # flush, so that nothing done to the file can change a backup unnoticed.
     backups = []
     for copy in [planned.keep, *planned.delete]:
         backup = _backup_path(backup_dir, root, copy.path)
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(copy.path, backup)
+        _fsync_file(backup)
         if _sha256(backup) != hashes[copy.number]:
             detail = f"backup of {copy.path.name} differs; nothing deleted"
             return GroupOutcome(name, "skipped", detail, actions)
@@ -574,10 +628,10 @@ def _clean_group(
         detail = f"{', '.join(unseen)} appeared after the check; nothing deleted"
         return GroupOutcome(name, "skipped", detail, actions)
 
-    # 4. Put the backups on disk and on record, so that everything needed to undo the group is
-    # there before its first deletion, and then delete from the highest number down, each copy
-    # verified right before it goes and recorded right after.
-    _flush_backups(backup_dir, backups)
+    # 4. Put the backups' folders on disk and the backups on record, so that everything needed to
+    # undo the group is there before its first deletion, and then delete from the highest number
+    # down, each copy verified right before it goes and recorded right after.
+    _flush_backup_folders(backup_dir, backups)
     _append_journal(backup_dir, name, actions)
     for copy in planned.delete:
         if not _matches(copy, hashes[copy.number]):
@@ -695,15 +749,14 @@ def _append_journal(backup_dir: Path, group: str, actions: list[dict[str, object
         raise _RecordError(f"the journal cannot be written: {error}") from error
 
 
-def _flush_backups(backup_dir: Path, backups: list[Path]) -> None:
-    """Flush backup files, and the folders they sit in, to disk with `os.fsync`.
+def _flush_backup_folders(backup_dir: Path, backups: list[Path]) -> None:
+    """Flush the folders that hold a group's backups to disk, so that the new names last.
+
+    The backup files were flushed one by one as they were made, `_fsync_file`.
 
     Args:
         backup_dir: The backup folder; the flushed folders are the ones from each backup up to it.
         backups: The backup files of one group.
-
-    Raises:
-        OSError: If a file or folder cannot be flushed; the caller skips the group.
     """
     folders = {
         folder
@@ -711,8 +764,6 @@ def _flush_backups(backup_dir: Path, backups: list[Path]) -> None:
         for folder in backup.parents
         if folder.is_relative_to(backup_dir)
     }
-    for backup in backups:
-        _fsync_file(backup)
     for folder in sorted(folders):
         _fsync_folder(folder)
 
@@ -720,9 +771,10 @@ def _flush_backups(backup_dir: Path, backups: list[Path]) -> None:
 def _fsync_file(path: Path) -> None:
     """Flush a file to disk with `os.fsync`.
 
-    Windows can flush a file only through a handle opened for writing. Linux and macOS open it
-    read-only, which still lets a backup that was copied with its source's read-only mode be
-    flushed.
+    Windows can flush a file only through a handle opened for writing, and it must be opened in
+    binary mode: in the default text mode the C runtime cuts a final Ctrl+Z (0x1A) off the file
+    when it opens it, which would shorten a backup. Linux and macOS open it read-only, which
+    still lets a backup that was copied with its source's read-only mode be flushed.
 
     Args:
         path: The file to flush.
@@ -730,7 +782,8 @@ def _fsync_file(path: Path) -> None:
     Raises:
         OSError: If it cannot be opened or flushed.
     """
-    descriptor = os.open(path, os.O_RDWR if os.name == "nt" else os.O_RDONLY)
+    flags = (os.O_RDWR | getattr(os, "O_BINARY", 0)) if os.name == "nt" else os.O_RDONLY
+    descriptor = os.open(path, flags)
     try:
         os.fsync(descriptor)
     finally:

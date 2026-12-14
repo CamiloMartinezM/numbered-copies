@@ -1668,7 +1668,10 @@ def test_run_that_dies_right_after_a_deletion_leaves_its_backup_on_record(
     )
 
     result = subprocess.run(
-        [sys.executable, "-c", script, str(root), str(backup)], check=False, capture_output=True
+        [sys.executable, "-c", script, str(root), str(backup)],
+        check=False,
+        capture_output=True,
+        timeout=120,
     )
 
     assert result.returncode == 7, result.stderr
@@ -1718,6 +1721,55 @@ def test_backups_and_the_journal_are_flushed_to_disk_before_the_first_deletion(
     assert seen == [[True] * 4]
 
 
+def test_flushing_never_changes_a_backup_that_ends_in_a_ctrl_z_byte(
+    root: Path, tmp_path: Path
+) -> None:
+    """A backup keeps every byte it was verified with, including a final 0x1A.
+
+    A file opened in text mode on Windows loses a trailing Ctrl+Z, so a flush that opened the
+    backup that way would cut it short after its hash was verified.
+    """
+    paths = _ladder(root, "a.md", [text + "\x1a" for text in _growing(3)])
+    originals = {path: _sha(path) for path in paths}
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    backups = [action for action in outcome.actions if action["action"] == "backup"]
+    assert len(backups) == 3
+    for action in backups:
+        backup = Path(str(action["backup"]))
+        assert backup.read_bytes().endswith(b"\x1a")
+        assert _sha(backup) == action["sha256"] == originals[Path(str(action["path"]))]
+
+
+def test_a_backup_that_the_flush_damages_skips_its_group_before_any_deletion(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The backups are verified after they are flushed, so a flush cannot change one unnoticed."""
+    paths = _ladder(root, "a.md", _growing(3))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    real_flush = cleanup._fsync_file
+
+    def flush_and_cut_short(path: Path) -> None:
+        """Flush for real, then cut the file short, as a flush in text mode would.
+
+        Args:
+            path: The file to flush.
+        """
+        real_flush(path)
+        path.write_bytes(path.read_bytes()[:-1])
+
+    monkeypatch.setattr(cleanup, "_fsync_file", flush_and_cut_short)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "skipped"
+    assert "differs; nothing deleted" in outcome.detail
+    assert all(path.exists() for path in paths)
+
+
 def test_a_manifest_that_cannot_be_written_after_a_deletion_ends_the_run(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1733,6 +1785,8 @@ def test_a_manifest_that_cannot_be_written_after_a_deletion_ends_the_run(
         apply_cleanup(planned, root=root, backup_dir=backup)
 
     assert str(backup) in str(stopped.value)
+    # The journal is the complete record here, and the message says so.
+    assert "journal.jsonl lists the backups, deletions and renames" in str(stopped.value)
     (outcome,) = stopped.value.outcomes
     assert (outcome.group, outcome.status) == ("a.md", "done")
     assert all(path.exists() for path in b_paths)
@@ -1756,6 +1810,11 @@ def test_a_journal_that_cannot_be_written_before_a_deletion_skips_the_group_and_
         apply_cleanup(planned, root=root, backup_dir=backup)
 
     assert str(backup) in str(stopped.value)
+    # The journal is the record that failed, so the message points to the manifest instead.
+    assert "manifest.json holds the plan and what was done, this group included" in str(
+        stopped.value
+    )
+    assert "journal.jsonl may be missing" in str(stopped.value)
     (outcome,) = stopped.value.outcomes
     assert (outcome.group, outcome.status) == ("a.md", "skipped")
     assert [action["action"] for action in outcome.actions] == ["backup"] * 3
@@ -1785,6 +1844,7 @@ def test_a_journal_that_cannot_be_written_after_a_deletion_stops_the_run_before_
         apply_cleanup(planned, root=root, backup_dir=backup)
 
     assert str(backup) in str(stopped.value)
+    assert "journal.jsonl may be missing" in str(stopped.value)
     (outcome,) = stopped.value.outcomes
     assert (outcome.group, outcome.status) == ("a.md", "stopped")
     assert not first.exists()
@@ -1797,7 +1857,7 @@ def test_a_journal_that_cannot_be_written_after_a_deletion_stops_the_run_before_
 def test_an_interrupt_is_not_hidden_by_a_manifest_that_cannot_be_written(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Ctrl+C still ends the run as Ctrl+C when the manifest cannot be rewritten."""
+    """Ctrl+C still ends the run as Ctrl+C when the manifest cannot be rewritten, with a note."""
     _, first, _ = _ladder(root, "a.md", _growing(3))
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
@@ -1813,9 +1873,12 @@ def test_an_interrupt_is_not_hidden_by_a_manifest_that_cannot_be_written(
 
     _after_deleting(monkeypatch, first, break_the_manifest_then_interrupt)
 
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(KeyboardInterrupt) as interrupted:
         apply_cleanup(planned, root=root, backup_dir=backup)
 
+    (note,) = interrupted.value.__notes__
+    assert "manifest.json could not be rewritten" in note
+    assert str(backup) in note
     assert {record["action"] for record in _journal(backup)} == {"backup"}
 
 
