@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, NoReturn
 
 import pytest
 
@@ -37,6 +37,9 @@ T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 
 windows_only = pytest.mark.skipif(
     sys.platform != "win32", reason="needs the Windows read-only attribute or file locking"
+)
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="needs the rename system calls of Linux and macOS"
 )
 # Root ignores folder permissions, so the POSIX tests cannot fail for it.
 posix_permissions = pytest.mark.skipif(
@@ -1763,6 +1766,7 @@ def test_rename_asks_the_system_not_to_replace_on_linux_and_macos(
     [
         ("linux", "renameat2", errno.EINVAL),
         ("linux", "renameat2", errno.ENOSYS),
+        ("linux", "renameat2", errno.EPERM),
         ("linux", None, 0),
         ("darwin", "renamex_np", errno.ENOTSUP),
         ("darwin", "renamex_np", errno.EINVAL),
@@ -1770,6 +1774,7 @@ def test_rename_asks_the_system_not_to_replace_on_linux_and_macos(
     ids=[
         "linux file system without it",
         "linux kernel without it",
+        "linux filter that blocks it",
         "linux C library without it",
         "macos volume without it",
         "macos file system that refuses the flag",
@@ -1785,7 +1790,10 @@ def test_rename_falls_back_to_a_hard_link_where_the_system_cannot_refuse_a_repla
     *,
     taken: bool,
 ) -> None:
-    """Link the new name, then remove the old one; the link also fails when the name exists."""
+    """Any refusal but "the name exists" links the new name, then removes the old one.
+
+    The link also fails when the name exists, so the taken name is still not replaced.
+    """
     source, target = tmp_path / "x (1).md", tmp_path / "x.md"
     source.write_text("kept", encoding="utf-8")
     if taken:
@@ -1802,11 +1810,39 @@ def test_rename_falls_back_to_a_hard_link_where_the_system_cannot_refuse_a_repla
     assert target.read_text(encoding="utf-8") == ("already there" if taken else "kept")
 
 
-@pytest.mark.parametrize("error", [errno.EPERM, errno.EXDEV, errno.ENOTSUP])
-def test_rename_where_hard_links_are_not_supported_either_renames_plainly(
+@pytest.mark.parametrize("taken", [False, True], ids=["free name", "taken name"])
+def test_rename_falls_back_to_a_hard_link_when_the_c_library_cannot_be_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, taken: bool
+) -> None:
+    """A process that cannot be `dlopen`ed has no system call to ask, so the link does it."""
+    source, target = tmp_path / "x (1).md", tmp_path / "x.md"
+    source.write_text("kept", encoding="utf-8")
+    if taken:
+        target.write_text("already there", encoding="utf-8")
+    _stand_in_c_library(monkeypatch, "linux", "renameat2", loadable=False)
+
+    if taken:
+        with pytest.raises(FileExistsError):
+            cleanup._rename_without_replacing(source, target)
+    else:
+        cleanup._rename_without_replacing(source, target)
+
+    assert source.exists() == taken
+    assert target.read_text(encoding="utf-8") == ("already there" if taken else "kept")
+
+
+@pytest.mark.parametrize(
+    "error", [errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.ENOSYS, errno.EIO, errno.EOPNOTSUPP]
+)
+def test_rename_where_hard_links_do_not_work_either_renames_plainly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int
 ) -> None:
-    """With neither call available, the check before the rename is all there is, as before."""
+    """Whatever way the link fails, but "the name exists", `os.rename` is all that is left.
+
+    The caller's look at the name just before is then the only guard, as it was before the
+    system calls: a file system without hard links answers with `EPERM`, `ENOSYS`, `EIO` or
+    another error, depending on the system and the server behind it.
+    """
     source, target = tmp_path / "x (1).md", tmp_path / "x.md"
     source.write_text("kept", encoding="utf-8")
     _stand_in_c_library(monkeypatch, "linux", "renameat2", error=errno.EINVAL)
@@ -1827,33 +1863,88 @@ def test_rename_where_hard_links_are_not_supported_either_renames_plainly(
     assert target.read_text(encoding="utf-8") == "kept"
 
 
-@pytest.mark.parametrize(
-    ("error", "raised"), [(errno.EEXIST, FileExistsError), (errno.EACCES, PermissionError)]
-)
-def test_rename_reports_any_other_failure_of_the_system_call_and_does_not_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int, raised: type[OSError]
+def test_rename_does_not_retry_when_the_system_call_says_the_name_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only "not supported" falls back; a taken name or another error is the answer."""
+    """Only "the name exists" ends the chain; no fallback runs after it."""
     source, target = tmp_path / "x (1).md", tmp_path / "x.md"
     source.write_text("kept", encoding="utf-8")
-    _stand_in_c_library(monkeypatch, "linux", "renameat2", error=error)
+    _stand_in_c_library(monkeypatch, "linux", "renameat2", error=errno.EEXIST)
+    monkeypatch.setattr(os, "link", _must_not_run)
+    monkeypatch.setattr(os, "rename", _must_not_run)
 
-    def must_not_run(*args: object, **kwargs: object) -> None:
-        """Fail the test: a fallback that could replace a file ran.
-
-        Raises:
-            AssertionError: Always.
-        """
-        raise AssertionError
-
-    monkeypatch.setattr(os, "link", must_not_run)
-    monkeypatch.setattr(os, "rename", must_not_run)
-
-    with pytest.raises(raised):
+    with pytest.raises(FileExistsError):
         cleanup._rename_without_replacing(source, target)
 
     assert source.read_text(encoding="utf-8") == "kept"
     assert not target.exists()
+
+
+@posix_only
+@pytest.mark.parametrize("taken", [False, True], ids=["free name", "taken name"])
+def test_rename_is_done_by_the_system_call_on_linux_and_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, taken: bool
+) -> None:
+    """The real call renames a free name and refuses a taken one; no fallback runs.
+
+    This is the test that runs the `ctypes` code against the real C library. It fails when the
+    function is missing, when the file system does not support the call, or when the call is
+    wrong, because each of those would make the code fall back to the link or to `os.rename`.
+    """
+    source, target = tmp_path / "x (1).md", tmp_path / "x.md"
+    source.write_text("kept", encoding="utf-8")
+    if taken:
+        target.write_text("already there", encoding="utf-8")
+    monkeypatch.setattr(os, "link", _must_not_run)
+    monkeypatch.setattr(os, "rename", _must_not_run)
+
+    if taken:
+        with pytest.raises(FileExistsError):
+            cleanup._rename_without_replacing(source, target)
+    else:
+        cleanup._rename_without_replacing(source, target)
+
+    assert source.exists() == taken
+    assert target.read_text(encoding="utf-8") == ("already there" if taken else "kept")
+
+
+@pytest.mark.parametrize(
+    ("load", "call_error", "link_error"),
+    [
+        (True, errno.EPERM, errno.EIO),
+        (False, 0, errno.EOPNOTSUPP),
+    ],
+    ids=["system call blocked, file system without links", "no C library, links not supported"],
+)
+def test_group_is_cleaned_where_neither_no_replace_rename_works(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    load: bool,
+    call_error: int,
+    link_error: int,
+) -> None:
+    """A system that refuses both ways of renaming without replacing ends as before: done."""
+    _ladder(root, "x.md", _growing(3))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    _stand_in_c_library(monkeypatch, "linux", "renameat2", error=call_error, loadable=load)
+
+    def link_not_supported(*args: object, **kwargs: object) -> None:
+        """Fail as a file system without hard links does.
+
+        Raises:
+            OSError: Always, with the error of the test.
+        """
+        raise OSError(link_error, os.strerror(link_error))
+
+    monkeypatch.setattr(os, "link", link_not_supported)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == ["x.md"]
+    assert (root / "x.md").read_text(encoding="utf-8") == _growing(3)[2]
 
 
 def test_rename_on_windows_is_os_rename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2188,6 +2279,15 @@ def _make_dangling_link(link: Path, scratch: Path) -> None:
     target.rmdir()
 
 
+def _must_not_run(*args: object, **kwargs: object) -> NoReturn:
+    """Fail the test: something ran that must not, such as a fallback that can replace a file.
+
+    Raises:
+        AssertionError: Always.
+    """
+    raise AssertionError
+
+
 def _stand_in_c_library(
     monkeypatch: pytest.MonkeyPatch,
     platform: str,
@@ -2195,6 +2295,7 @@ def _stand_in_c_library(
     *,
     no_replace_flag: int = 0,
     error: int = 0,
+    loadable: bool = True,
 ) -> list[tuple[Any, ...]]:
     """Make `_rename_without_replacing` run as on Linux or macOS, with a stand-in C library.
 
@@ -2208,6 +2309,8 @@ def _stand_in_c_library(
             does on those systems.
         error: When given, the stand-in does nothing and fails with this error number, as a kernel
             or file system that does not support the call does.
+        loadable: False for a process whose C library cannot be loaded, which makes `ctypes.CDLL`
+            raise `OSError`.
 
     Returns:
         list[tuple[Any, ...]]: The arguments of every call the code made to the function.
@@ -2236,8 +2339,22 @@ def _stand_in_c_library(
         return 0
 
     library = types.SimpleNamespace(**({function: rename_as_the_kernel_does} if function else {}))
+
+    def load_the_library(*_args: object, **_kwargs: object) -> types.SimpleNamespace:
+        """Load the stand-in library, or fail as a process that cannot be `dlopen`ed does.
+
+        Returns:
+            types.SimpleNamespace: The library.
+
+        Raises:
+            OSError: When the test says the library cannot be loaded.
+        """
+        if not loadable:
+            raise OSError("cannot dlopen the process")
+        return library
+
     monkeypatch.setattr(sys, "platform", platform)
-    monkeypatch.setattr(ctypes, "CDLL", lambda *_args, **_kwargs: library)
+    monkeypatch.setattr(ctypes, "CDLL", load_the_library)
     monkeypatch.setattr(ctypes, "get_errno", lambda: last_error[0])
     return calls
 

@@ -702,46 +702,56 @@ def _rename_without_replacing(source: Path, target: Path) -> None:
     `os.rename` silently replaces an existing file on Linux and macOS, so a file that a sync
     client wrote to the plain name after the caller looked would be lost without a backup. Both
     systems can refuse instead, through `ctypes`: ``renameat2`` with ``RENAME_NOREPLACE`` on Linux
-    (glibc 2.28 or later), ``renamex_np`` with ``RENAME_EXCL`` on macOS. Where the C library lacks
-    the function or the kernel or file system does not support the flag, the file is hard-linked
-    to the new name and the old name removed, which also fails when the name exists; where hard
-    links are not supported either, `os.rename` is all that is left, and the caller's look at the
-    name just before is the only guard. Windows keeps `os.rename`, which refuses an existing
-    target itself.
+    (glibc 2.28 or later), ``renamex_np`` with ``RENAME_EXCL`` on macOS. Only "the name exists"
+    ends the chain; any other failure moves on towards what `os.rename` did before, because the
+    errors that a missing function, an old kernel, a seccomp filter or a file system or FUSE
+    server without the call or without hard links gives differ by system (``EINVAL``,
+    ``ENOSYS``, ``EPERM``, ``ENOTSUP``, ``EOPNOTSUPP``, ``EXDEV``, ``EIO``). So when the C
+    library cannot be loaded, lacks the function, or the call fails for any reason but the
+    existing name, the file is hard-linked to the new name and the old name removed, which also
+    fails when the name exists. When the link fails for any other reason, `os.rename` is all
+    that is left, and the caller's look at the name just before is the only guard. Windows keeps
+    `os.rename`, which refuses an existing target itself.
+
+    If the link works and removing the old name does not, both names are left and the error
+    propagates; the caller stops the group, which loses nothing.
 
     Args:
         source: The file to rename.
         target: The new name; any entry there, a link whose target is gone included, holds it.
 
     Raises:
-        FileExistsError: If `target` exists. Only the last fallback, a plain `os.rename` on
-            Linux and macOS, can replace it instead.
+        FileExistsError: If `target` exists, except where the last fallback, a plain `os.rename`
+            on Linux and macOS, replaces it because the system has no hard links.
         OSError: For any other failure, as `os.rename` raises it.
     """
     if sys.platform == "win32":
         os.rename(source, target)
         return
     old, new = os.fsencode(source), os.fsencode(target)
-    libc = ctypes.CDLL(None, use_errno=True)
+    libc: ctypes.CDLL | None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        libc = None  # no function to ask: `getattr(None, name, None)` is None
     arguments: tuple[object, ...]
     if sys.platform == "darwin":
         rename = getattr(libc, "renamex_np", None)
-        arguments, unsupported = (old, new, _RENAME_EXCL), (errno.ENOTSUP, errno.EINVAL)
+        arguments = (old, new, _RENAME_EXCL)
     else:
         rename = getattr(libc, "renameat2", None)
         arguments = (_AT_FDCWD, old, _AT_FDCWD, new, _RENAME_NOREPLACE)
-        unsupported = (errno.EINVAL, errno.ENOSYS)
     if rename is not None:
         if rename(*arguments) == 0:
             return
         code = ctypes.get_errno()
-        if code not in unsupported:
-            raise OSError(code, os.strerror(code), str(source), None, str(target))
+        if code == errno.EEXIST:
+            raise FileExistsError(code, os.strerror(code), str(source), None, str(target))
     try:
-        os.link(source, target)
-    except OSError as error:
-        if error.errno not in (errno.EPERM, errno.EXDEV, errno.ENOTSUP):
-            raise
+        os.link(source, target, follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except OSError:
         os.rename(source, target)
     else:
         os.unlink(source)
