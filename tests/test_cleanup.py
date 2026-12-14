@@ -1,5 +1,7 @@
 """Tests for planning and applying a cleanup."""
 
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -8,6 +10,7 @@ import shutil
 import stat
 import sys
 import threading
+import types
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -995,6 +998,42 @@ def test_name_that_cannot_be_looked_at_after_the_listing(
         assert all(p.exists() for p in paths)
 
 
+@pytest.mark.parametrize("name", ["x (3).md", "x.md"])
+def test_link_whose_target_is_gone_is_a_new_file_when_it_appears_during_the_backups(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """A link named like the group counts as a file, though what it points to is missing.
+
+    Otherwise it would pass the last look before the first deletion and the group would be cleaned
+    and stopped at the rename, or left with the link beside the kept copy and reported as done.
+    """
+    copies = _copies_without_plain_file(root, "x.md")
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    real_copy2 = shutil.copy2
+    linked: list[bool] = []
+
+    def copy_then_link(src: Path, dst: Path) -> None:
+        """Back up for real, and let a link appear after the first backup.
+
+        Args:
+            src: The file to copy.
+            dst: The backup.
+        """
+        real_copy2(src, dst)
+        if not linked:
+            linked.append(True)
+            _make_dangling_link(root / name, tmp_path)
+
+    monkeypatch.setattr(shutil, "copy2", copy_then_link)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert linked
+    assert outcome.status == "skipped"
+    assert outcome.detail == f"{name} appeared after the check; nothing deleted"
+    assert [p.read_text(encoding="utf-8") for p in copies] == ["x1", "x22"]
+
+
 @pytest.mark.parametrize(
     ("failing", "status", "remaining"),
     [
@@ -1206,7 +1245,7 @@ def test_rename_race_with_sync_client_counts_as_done(
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
     real_rename = os.rename
 
-    def client_wins_the_race(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+    def client_wins_the_race(src: Path, dst: Path) -> None:
         """Let the "client" move the kept copy first, so the tool's own rename fails.
 
         Args:
@@ -1220,7 +1259,7 @@ def test_rename_race_with_sync_client_counts_as_done(
             real_rename(src, dst)
         raise FileNotFoundError(2, "The system cannot find the file specified", str(src))
 
-    monkeypatch.setattr(os, "rename", client_wins_the_race)
+    monkeypatch.setattr(cleanup, "_rename_without_replacing", client_wins_the_race)
 
     outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
@@ -1543,9 +1582,7 @@ def test_plain_name_taken_after_the_check_skips_its_group_before_any_backup(
     if holder == "file":
         (root / "x.md").write_text("a file that came after the check", encoding="utf-8")
     else:
-        (tmp_path / "elsewhere").mkdir()
-        _make_folder_link(root / "x.md", tmp_path / "elsewhere")
-        (tmp_path / "elsewhere").rmdir()
+        _make_dangling_link(root / "x.md", tmp_path)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
@@ -1573,13 +1610,22 @@ def test_plain_name_that_cannot_be_looked_at_skips_its_group_before_any_backup(
     assert not (tmp_path / "backup" / "files" / "x (1).md").exists()
 
 
+@pytest.mark.parametrize("holder", ["folder", "dangling link"])
 def test_plain_name_taken_during_the_run_still_stops_the_group_at_the_rename(
-    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holder: str
 ) -> None:
-    """A name that is free at the start but taken after the deletions is caught at the rename."""
+    """A name that is free at the start but taken after the deletions is caught at the rename.
+
+    A link whose target is missing takes the name as much as a folder does.
+    """
     first, kept = _copies_without_plain_file(root, "x.md")
     planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
-    took_the_name = _after_deleting(monkeypatch, first, (root / "x.md").mkdir)
+    if holder == "folder":
+        took_the_name = _after_deleting(monkeypatch, first, (root / "x.md").mkdir)
+    else:
+        took_the_name = _after_deleting(
+            monkeypatch, first, lambda: _make_dangling_link(root / "x.md", tmp_path)
+        )
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
@@ -1588,6 +1634,239 @@ def test_plain_name_taken_during_the_run_still_stops_the_group_at_the_rename(
     assert outcome.detail == "another file took the plain name"
     assert kept.read_text(encoding="utf-8") == "x22"
     assert not first.exists()
+
+
+def test_plain_name_that_cannot_be_looked_at_before_the_rename_stops_the_group(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the first deletion an error other than "missing" at the last look is not "free"."""
+    first, kept = _copies_without_plain_file(root, "x.md")
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    denied = _after_deleting(monkeypatch, first, lambda: _deny(monkeypatch, "stat", root / "x.md"))
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+    monkeypatch.undo()
+
+    assert denied
+    assert outcome.status == "stopped"
+    assert "PermissionError" in outcome.detail
+    assert kept.read_text(encoding="utf-8") == "x22"
+    assert not (root / "x.md").exists()
+
+
+def test_file_that_takes_the_plain_name_right_before_the_rename_is_not_replaced(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file written to the plain name after the last look survives, and the group stops.
+
+    The look is the check just before the rename; a sync client that writes in the gap between it
+    and the rename used to have its file replaced on Linux and macOS, without a backup.
+    """
+    _plain, _first, kept = _ladder(root, "x.md", _growing(3))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    real_rename = cleanup._rename_without_replacing
+
+    def file_arrives_then_rename(source: Path, target: Path) -> None:
+        """Let a "sync client" write the plain name, then do the real rename.
+
+        Args:
+            source: The file to rename.
+            target: The new name.
+        """
+        target.write_text("a file that came in the meantime", encoding="utf-8")
+        real_rename(source, target)
+
+    monkeypatch.setattr(cleanup, "_rename_without_replacing", file_arrives_then_rename)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "stopped"
+    assert outcome.detail == "another file took the plain name"
+    assert (root / "x.md").read_text(encoding="utf-8") == "a file that came in the meantime"
+    assert kept.read_text(encoding="utf-8") == _growing(3)[2]
+    assert "rename" not in [a["action"] for a in outcome.actions]
+
+
+def test_rename_without_replacing_moves_a_file_to_a_free_name(tmp_path: Path) -> None:
+    """The rename behaves as `os.rename` does when nothing is in the way."""
+    source, target = tmp_path / "x (1).md", tmp_path / "x.md"
+    source.write_text("kept", encoding="utf-8")
+
+    cleanup._rename_without_replacing(source, target)
+
+    assert not source.exists()
+    assert target.read_text(encoding="utf-8") == "kept"
+
+
+@pytest.mark.parametrize("holder", ["file", "dangling link"])
+def test_rename_without_replacing_refuses_a_name_that_is_taken(
+    tmp_path: Path, holder: str
+) -> None:
+    """A file, or a link whose target is missing, is never replaced; the source stays."""
+    source, target = tmp_path / "x (1).md", tmp_path / "x.md"
+    source.write_text("kept", encoding="utf-8")
+    if holder == "file":
+        target.write_text("already there", encoding="utf-8")
+    else:
+        _make_dangling_link(target, tmp_path)
+
+    with pytest.raises(FileExistsError):
+        cleanup._rename_without_replacing(source, target)
+
+    assert source.read_text(encoding="utf-8") == "kept"
+    if holder == "file":
+        assert target.read_text(encoding="utf-8") == "already there"
+    else:
+        assert os.path.lexists(target)
+        assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    ("platform", "function", "flag"),
+    [("linux", "renameat2", 1), ("darwin", "renamex_np", 4)],
+    ids=["linux", "macos"],
+)
+@pytest.mark.parametrize("taken", [False, True], ids=["free name", "taken name"])
+def test_rename_asks_the_system_not_to_replace_on_linux_and_macos(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    function: str,
+    flag: int,
+    *,
+    taken: bool,
+) -> None:
+    """The platform's no-replace call is made with its flag, and its refusal is `FileExistsError`.
+
+    The stand-in replaces an existing file, as `os.rename` does on those systems, unless the call
+    carries the flag that forbids it (`RENAME_NOREPLACE` is 1 and `RENAME_EXCL` is 4).
+    """
+    source, target = tmp_path / "x (1).md", tmp_path / "x.md"
+    source.write_text("kept", encoding="utf-8")
+    if taken:
+        target.write_text("already there", encoding="utf-8")
+    calls = _stand_in_c_library(monkeypatch, platform, function, no_replace_flag=flag)
+
+    if taken:
+        with pytest.raises(FileExistsError):
+            cleanup._rename_without_replacing(source, target)
+    else:
+        cleanup._rename_without_replacing(source, target)
+
+    assert len(calls) == 1
+    assert source.exists() == taken
+    assert target.read_text(encoding="utf-8") == ("already there" if taken else "kept")
+
+
+@pytest.mark.parametrize(
+    ("platform", "function", "error"),
+    [
+        ("linux", "renameat2", errno.EINVAL),
+        ("linux", "renameat2", errno.ENOSYS),
+        ("linux", None, 0),
+        ("darwin", "renamex_np", errno.ENOTSUP),
+        ("darwin", "renamex_np", errno.EINVAL),
+    ],
+    ids=[
+        "linux file system without it",
+        "linux kernel without it",
+        "linux C library without it",
+        "macos volume without it",
+        "macos file system that refuses the flag",
+    ],
+)
+@pytest.mark.parametrize("taken", [False, True], ids=["free name", "taken name"])
+def test_rename_falls_back_to_a_hard_link_where_the_system_cannot_refuse_a_replacement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    function: str | None,
+    error: int,
+    *,
+    taken: bool,
+) -> None:
+    """Link the new name, then remove the old one; the link also fails when the name exists."""
+    source, target = tmp_path / "x (1).md", tmp_path / "x.md"
+    source.write_text("kept", encoding="utf-8")
+    if taken:
+        target.write_text("already there", encoding="utf-8")
+    _stand_in_c_library(monkeypatch, platform, function, error=error)
+
+    if taken:
+        with pytest.raises(FileExistsError):
+            cleanup._rename_without_replacing(source, target)
+    else:
+        cleanup._rename_without_replacing(source, target)
+
+    assert source.exists() == taken
+    assert target.read_text(encoding="utf-8") == ("already there" if taken else "kept")
+
+
+@pytest.mark.parametrize("error", [errno.EPERM, errno.EXDEV, errno.ENOTSUP])
+def test_rename_where_hard_links_are_not_supported_either_renames_plainly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int
+) -> None:
+    """With neither call available, the check before the rename is all there is, as before."""
+    source, target = tmp_path / "x (1).md", tmp_path / "x.md"
+    source.write_text("kept", encoding="utf-8")
+    _stand_in_c_library(monkeypatch, "linux", "renameat2", error=errno.EINVAL)
+
+    def link_not_supported(*args: object, **kwargs: object) -> None:
+        """Fail as a file system without hard links does.
+
+        Raises:
+            OSError: Always, with the error of the test.
+        """
+        raise OSError(error, os.strerror(error))
+
+    monkeypatch.setattr(os, "link", link_not_supported)
+
+    cleanup._rename_without_replacing(source, target)
+
+    assert not source.exists()
+    assert target.read_text(encoding="utf-8") == "kept"
+
+
+@pytest.mark.parametrize(
+    ("error", "raised"), [(errno.EEXIST, FileExistsError), (errno.EACCES, PermissionError)]
+)
+def test_rename_reports_any_other_failure_of_the_system_call_and_does_not_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int, raised: type[OSError]
+) -> None:
+    """Only "not supported" falls back; a taken name or another error is the answer."""
+    source, target = tmp_path / "x (1).md", tmp_path / "x.md"
+    source.write_text("kept", encoding="utf-8")
+    _stand_in_c_library(monkeypatch, "linux", "renameat2", error=error)
+
+    def must_not_run(*args: object, **kwargs: object) -> None:
+        """Fail the test: a fallback that could replace a file ran.
+
+        Raises:
+            AssertionError: Always.
+        """
+        raise AssertionError
+
+    monkeypatch.setattr(os, "link", must_not_run)
+    monkeypatch.setattr(os, "rename", must_not_run)
+
+    with pytest.raises(raised):
+        cleanup._rename_without_replacing(source, target)
+
+    assert source.read_text(encoding="utf-8") == "kept"
+    assert not target.exists()
+
+
+def test_rename_on_windows_is_os_rename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows refuses an existing target itself, so it needs no C library call."""
+    source, target = tmp_path / "x (1).md", tmp_path / "x.md"
+    renames: list[tuple[Path, Path]] = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "rename", lambda old, new: renames.append((old, new)))
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_args, **_kwargs: pytest.fail("no C library"))
+
+    cleanup._rename_without_replacing(source, target)
+
+    assert renames == [(source, target)]
 
 
 def test_copy_added_during_the_deletions_stops_the_run(
@@ -1894,6 +2173,73 @@ def _make_folder_link(link: Path, target: Path) -> None:
         _winapi.CreateJunction(str(target), str(link))
     else:
         os.symlink(target, link, target_is_directory=True)
+
+
+def _make_dangling_link(link: Path, scratch: Path) -> None:
+    """Create a link at `link` whose target is gone.
+
+    Args:
+        link: Path of the link to create.
+        scratch: Existing folder to make the target in; the target is removed again.
+    """
+    target = scratch / "nowhere"
+    target.mkdir()
+    _make_folder_link(link, target)
+    target.rmdir()
+
+
+def _stand_in_c_library(
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    function: str | None,
+    *,
+    no_replace_flag: int = 0,
+    error: int = 0,
+) -> list[tuple[Any, ...]]:
+    """Make `_rename_without_replacing` run as on Linux or macOS, with a stand-in C library.
+
+    Args:
+        monkeypatch: Fixture that replaces `sys.platform` and the `ctypes` functions for the test.
+        platform: ``"linux"`` or ``"darwin"``, whichever the test runs as.
+        function: Name of the library's no-replace rename, ``"renameat2"`` or ``"renamex_np"``, or
+            None for a C library that lacks it.
+        no_replace_flag: The flag that makes the stand-in refuse to replace a file, as the
+            kernel does. Without it, the stand-in replaces an existing file, as `os.rename`
+            does on those systems.
+        error: When given, the stand-in does nothing and fails with this error number, as a kernel
+            or file system that does not support the call does.
+
+    Returns:
+        list[tuple[Any, ...]]: The arguments of every call the code made to the function.
+    """
+    calls: list[tuple[Any, ...]] = []
+    last_error = [0]
+
+    def rename_as_the_kernel_does(*args: Any) -> int:
+        """Rename like the system call: the old and new path are the two `bytes` arguments.
+
+        Args:
+            *args: The call's arguments, with the flags last.
+
+        Returns:
+            int: 0 when renamed, -1 when it failed with `last_error`.
+        """
+        calls.append(args)
+        old, new = (os.fsdecode(arg) for arg in args if isinstance(arg, bytes))
+        if error:
+            last_error[0] = error
+            return -1
+        if args[-1] & no_replace_flag and os.path.lexists(new):
+            last_error[0] = errno.EEXIST
+            return -1
+        os.replace(old, new)
+        return 0
+
+    library = types.SimpleNamespace(**({function: rename_as_the_kernel_does} if function else {}))
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_args, **_kwargs: library)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: last_error[0])
+    return calls
 
 
 def _growing(count: int, prefix: str = "line") -> list[str]:

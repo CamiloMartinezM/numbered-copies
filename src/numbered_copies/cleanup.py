@@ -13,6 +13,7 @@ run once a file of it was deleted, instead of deleting the wrong file.
 from __future__ import annotations
 
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -60,6 +61,11 @@ _FILE_SHARE_ALL = 0x7  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
 _OPEN_EXISTING = 3
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000
 _ERROR_SHARING_VIOLATION = 32
+
+# Values for the no-replace rename in `_rename_without_replacing`, from the system headers.
+_AT_FDCWD = -100  # Linux: paths are relative to the current folder
+_RENAME_NOREPLACE = 1  # Linux: `renameat2` flag, fail with EEXIST instead of replacing
+_RENAME_EXCL = 0x4  # macOS: `renamex_np` flag, fail with EEXIST instead of replacing
 
 
 @dataclass(frozen=True)
@@ -252,9 +258,10 @@ def apply_cleanup(
     (the kept one too) and verify the backups, verify every copy again and that the folder holds
     no other file of the group's name than the ones the check saw, delete the others from the
     highest number down (verifying each right before deleting it), give the kept copy the plain
-    name, and verify the result: the plain name holds the kept copy and is the only file of the
-    group's name left. Any problem before the first deletion, a file-system error included,
-    skips the group and the run continues; any problem after it stops the run.
+    name (without replacing anything that took the name since), and verify the result: the plain
+    name holds the kept copy and is the only file of the group's name left. Any problem before
+    the first deletion, a file-system error included, skips the group and the run continues; any
+    problem after it stops the run.
     The manifest is written as soon as the backup folder exists and rewritten after each group.
     An interruption such as Ctrl+C is recorded and then re-raised.
 
@@ -492,12 +499,15 @@ def _clean_group(
             }
         )
     else:
-        # os.rename would silently replace an existing file on POSIX, so check first.
-        if planned.target.exists():
+        # A link counts as taken, even one whose target is gone. The rename itself refuses a name
+        # that is taken in the meantime, because `os.rename` would replace it on Linux and macOS.
+        if _exists(planned.target, follow_links=False):
             return GroupOutcome(name, "stopped", "another file took the plain name", actions)
         try:
-            os.rename(found, planned.target)
+            _rename_without_replacing(found, planned.target)
             action = "rename"
+        except FileExistsError:
+            return GroupOutcome(name, "stopped", "another file took the plain name", actions)
         except OSError as error:
             # The sync client may have moved the kept copy itself in the meantime.
             if _find_by_hash(planned, kept_sha) != planned.target:
@@ -686,6 +696,57 @@ def _windows_delete_error(path: Path) -> int | None:
     return None
 
 
+def _rename_without_replacing(source: Path, target: Path) -> None:
+    """Rename a file, failing instead of replacing whatever holds the new name.
+
+    `os.rename` silently replaces an existing file on Linux and macOS, so a file that a sync
+    client wrote to the plain name after the caller looked would be lost without a backup. Both
+    systems can refuse instead, through `ctypes`: ``renameat2`` with ``RENAME_NOREPLACE`` on Linux
+    (glibc 2.28 or later), ``renamex_np`` with ``RENAME_EXCL`` on macOS. Where the C library lacks
+    the function or the kernel or file system does not support the flag, the file is hard-linked
+    to the new name and the old name removed, which also fails when the name exists; where hard
+    links are not supported either, `os.rename` is all that is left, and the caller's look at the
+    name just before is the only guard. Windows keeps `os.rename`, which refuses an existing
+    target itself.
+
+    Args:
+        source: The file to rename.
+        target: The new name; any entry there, a link whose target is gone included, holds it.
+
+    Raises:
+        FileExistsError: If `target` exists. Only the last fallback, a plain `os.rename` on
+            Linux and macOS, can replace it instead.
+        OSError: For any other failure, as `os.rename` raises it.
+    """
+    if sys.platform == "win32":
+        os.rename(source, target)
+        return
+    old, new = os.fsencode(source), os.fsencode(target)
+    libc = ctypes.CDLL(None, use_errno=True)
+    arguments: tuple[object, ...]
+    if sys.platform == "darwin":
+        rename = getattr(libc, "renamex_np", None)
+        arguments, unsupported = (old, new, _RENAME_EXCL), (errno.ENOTSUP, errno.EINVAL)
+    else:
+        rename = getattr(libc, "renameat2", None)
+        arguments = (_AT_FDCWD, old, _AT_FDCWD, new, _RENAME_NOREPLACE)
+        unsupported = (errno.EINVAL, errno.ENOSYS)
+    if rename is not None:
+        if rename(*arguments) == 0:
+            return
+        code = ctypes.get_errno()
+        if code not in unsupported:
+            raise OSError(code, os.strerror(code), str(source), None, str(target))
+    try:
+        os.link(source, target)
+    except OSError as error:
+        if error.errno not in (errno.EPERM, errno.EXDEV, errno.ENOTSUP):
+            raise
+        os.rename(source, target)
+    else:
+        os.unlink(source)
+
+
 def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
     """Find the kept copy after the deletions, by hash, under any of the group's names.
 
@@ -742,10 +803,11 @@ def _other_group_files(planned: PlannedGroup, known: set[str]) -> list[str]:
     A file is named like the group when it is the plain name or a copy of it, under any number,
     compared by `group_key` and `parse_copy_name` as the scan does. Folders do not count, as in
     the scan, so a numbered folder next to the group is no new file. A name that is gone since
-    the folder was listed does not count either. A name that differs from a known one only in
-    its capitals is that file when the file system says they are one file, as on Windows and
-    macOS, so a sync client that changes the capitals of a name leaves no new file; where
-    `X.md` and `x.md` are two files, the other one counts.
+    the folder was listed does not count either, but a link whose target is gone does, because it
+    holds the name. A name that differs from a known one only in its capitals is that file when
+    the file system says they are one file, as on Windows and macOS, so a sync client that
+    changes the capitals of a name leaves no new file; where `X.md` and `x.md` are two files, the
+    other one counts.
 
     Args:
         planned: The group's plan.
@@ -771,7 +833,11 @@ def _other_group_files(planned: PlannedGroup, known: set[str]) -> list[str]:
         try:
             is_folder = S_ISDIR(os.stat(path).st_mode)
         except FileNotFoundError:
-            continue  # gone since the listing
+            # Gone since the listing, unless it is a link whose target is gone: that is a file
+            # named like the group, as `_plain_name_holder` counts it.
+            if _exists(path, follow_links=False):
+                others.append(name)
+            continue
         if is_folder:
             continue
         # Requiring the same letters ignoring case keeps a file with another name from passing
