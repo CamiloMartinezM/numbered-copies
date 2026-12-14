@@ -27,6 +27,7 @@ from rich.text import Text
 from numbered_copies import __version__
 from numbered_copies.cleanup import (
     CleanupRefusedError,
+    CleanupStoppedError,
     GroupOutcome,
     PlannedGroup,
     apply_cleanup,
@@ -215,12 +216,15 @@ def clean(
     folders, only with --include-warned. Any flagged (red) group stops the cleanup unless
     --skip-flagged leaves flagged groups out.
     Every copy is first copied into the files folder of the backup folder; the manifest.json at
-    the top of that folder lists all actions with their SHA-256 hashes.
+    the top of that folder lists the plan and all actions with their SHA-256 hashes, and the
+    journal.jsonl beside it records each group's backups before its first deletion and each
+    deletion and rename right after it, even when the run ends abruptly.
 
     Exits with 0 when done or after a dry run, 1 when cancelled or a group was skipped, 2 when
     refused before anything changed (a flagged group, an accept file that cannot be used, or a
     backup folder that is unusable, for example inside FOLDER, not empty, a file, below a file,
-    or one that cannot be created), and 3 when the run stopped part-way.
+    or one that cannot be created), and 3 when the run stopped part-way, also when its manifest
+    or journal could not be written.
 
     Args:
         folder: Folder to clean.
@@ -240,7 +244,8 @@ def clean(
     Returns:
         int: 0 when done (or a dry run), 1 when cancelled or a group was skipped, 2 when
             refused (also when the accept file cannot be used or the backup folder cannot be
-            created or its first manifest written), 3 when the run stopped part-way.
+            created or its first manifest written), 3 when the run stopped part-way (also when
+            its manifest or journal could not be written after a group was started).
     """
     root = Path(os.path.abspath(folder))
     accepted = _read_accept(accept)
@@ -299,6 +304,10 @@ def clean(
     except CleanupRefusedError as error:
         _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
         return 2
+    except CleanupStoppedError as error:
+        _print_outcomes(error.outcomes, backup)
+        _console.print(f"[bold red]Stopped:[/] {escape(str(error))}")
+        return 3
     _print_outcomes(outcomes, backup)
     statuses = {o.status for o in outcomes}
     if "stopped" in statuses:

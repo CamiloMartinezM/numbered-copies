@@ -99,7 +99,8 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 # Tests inspect private state, and their fixtures and stubs take arguments fixed by the caller.
-"tests/**" = ["SLF001", "ARG001", "ARG002", "PLC2701"]
+# One test also runs the package's own code in a child process that it ends abruptly.
+"tests/**" = ["SLF001", "ARG001", "ARG002", "PLC2701", "S603"]
 # Scripts run as files, not as modules of a package, and start the tool's own command line.
 "scripts/**" = ["INP001", "S603"]
 

@@ -8,7 +8,9 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
+import textwrap
 import threading
 import types
 from collections.abc import Callable, Mapping
@@ -22,6 +24,7 @@ import pytest
 from numbered_copies import cleanup
 from numbered_copies.cleanup import (
     CleanupRefusedError,
+    CleanupStoppedError,
     apply_cleanup,
     check_backup_dir,
     default_backup_dir,
@@ -1533,6 +1536,289 @@ def test_interrupt_records_partial_group_in_manifest(
     assert [a["action"] for a in group["actions"]] == ["backup", "backup", "backup", "delete"]
 
 
+def test_first_manifest_holds_the_plan_with_hashes(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before a group is touched, the manifest lists every copy, what goes and what stays."""
+    plain, first, kept = _ladder(root / "sub", "a.md", _growing(3))
+    b_plain, b_kept = _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    expected_copies = [
+        (number, str(path), path.stat().st_size, path.stat().st_mtime_ns, _sha(path))
+        for number, path in enumerate([plain, first, kept])
+    ]
+    seen: list[dict[str, Any]] = []
+    _before_first_call(monkeypatch, shutil, "copy2", lambda: seen.append(_manifest(backup)))
+
+    apply_cleanup(planned, root=root, backup_dir=backup)
+
+    (first_manifest,) = seen
+    assert first_manifest["groups"] == []
+    plan = {entry["group"]: entry for entry in first_manifest["plan"]}
+    assert sorted(plan) == ["b.md", "sub/a.md"]
+    entry = plan["sub/a.md"]
+    assert [
+        (c["number"], c["path"], c["size"], c["mtime_ns"], c["sha256"]) for c in entry["copies"]
+    ] == expected_copies
+    assert entry["delete"] == [str(first), str(plain)]
+    assert entry["keep"] == str(kept)
+    assert entry["target"] == str(plain)
+    assert plan["b.md"]["delete"] == [str(b_plain)]
+    assert plan["b.md"]["keep"] == str(b_kept)
+    assert plan["b.md"]["target"] == str(b_plain)
+
+
+def test_final_manifest_keeps_its_keys_and_adds_the_plan(root: Path, tmp_path: Path) -> None:
+    """Code that reads `groups` and its actions keeps working: the plan is one more key."""
+    _ladder(root, "a.md", _growing(3))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    apply_cleanup(planned, root=root, backup_dir=backup)
+
+    manifest = _manifest(backup)
+    assert set(manifest) == {"tool", "root", "backup_dir", "started", "plan", "groups"}
+    (group,) = manifest["groups"]
+    assert set(group) == {"group", "status", "detail", "actions"}
+    assert [entry["group"] for entry in manifest["plan"]] == ["a.md"]
+
+
+def test_journal_holds_the_verified_backups_before_the_first_deletion(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each backup is on record, with its hash and path, before the group's first deletion."""
+    plain, first, kept = _ladder(root, "a.md", _growing(3))
+    originals = {path: _sha(path) for path in (plain, first, kept)}
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    seen: list[list[dict[str, Any]]] = []
+    _before_first_call(monkeypatch, os, "remove", lambda: seen.append(_journal(backup)))
+
+    apply_cleanup(planned, root=root, backup_dir=backup)
+
+    (before,) = seen
+    assert {record["group"] for record in before} == {"a.md"}
+    assert {record["action"] for record in before} == {"backup"}
+    assert {record["path"]: record["backup"] for record in before} == {
+        str(path): str(backup / "files" / path.name) for path in originals
+    }
+    for record in before:
+        assert record["sha256"] == originals[Path(record["path"])]
+        assert _sha(Path(record["backup"])) == record["sha256"]
+
+
+def test_journal_records_every_action_of_a_group_in_order(root: Path, tmp_path: Path) -> None:
+    """Backups, each deletion and the rename all reach the journal, as they reach the manifest."""
+    _ladder(root, "a.md", _growing(3))
+    _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    apply_cleanup(planned, root=root, backup_dir=backup)
+
+    journal = _journal(backup)
+    assert [record["action"] for record in journal if record["group"] == "a.md"] == [
+        "backup",
+        "backup",
+        "backup",
+        "delete",
+        "delete",
+        "rename",
+    ]
+    assert journal == [
+        {"group": group["group"], **action}
+        for group in _manifest(backup)["groups"]
+        for action in group["actions"]
+    ]
+
+
+def test_run_that_dies_right_after_a_deletion_leaves_its_backup_on_record(
+    root: Path, tmp_path: Path
+) -> None:
+    """After a hard exit, nothing but the files and the records is left, and they are enough.
+
+    The child process deletes the first file for real and ends at once with `os._exit`, as a
+    killed process or a power loss would, so no handler runs and no manifest is rewritten.
+    """
+    plain, first, kept = _ladder(root, "a.md", _growing(3))
+    originals = {path: _sha(path) for path in (plain, first, kept)}
+    backup = tmp_path / "backup"
+    script = textwrap.dedent(
+        """
+        import os
+        import sys
+        from pathlib import Path
+
+        from numbered_copies.cleanup import apply_cleanup, plan_cleanup
+        from numbered_copies.copies import scan_folder
+        from numbered_copies.rules import check_folder
+
+        root, backup = Path(sys.argv[1]), Path(sys.argv[2])
+        planned, _ = plan_cleanup(check_folder(scan_folder(root), accepted={}), skip_flagged=False)
+        real_remove = os.remove
+
+        def remove_then_die(path):
+            real_remove(path)
+            os._exit(7)
+
+        os.remove = remove_then_die
+        apply_cleanup(planned, root=root, backup_dir=backup)
+        """
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(root), str(backup)], check=False, capture_output=True
+    )
+
+    assert result.returncode == 7, result.stderr
+    assert not first.exists()
+    deleted = [record for record in _journal(backup) if record.get("path") == str(first)]
+    assert [record["action"] for record in deleted] == ["backup"]
+    assert Path(deleted[0]["backup"]).is_file()
+    assert _sha(Path(deleted[0]["backup"])) == deleted[0]["sha256"] == originals[first]
+    assert _manifest(backup)["plan"][0]["delete"] == [str(first), str(plain)]
+
+
+def test_backups_and_the_journal_are_flushed_to_disk_before_the_first_deletion(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`os.fsync` reached every backup file and the journal before the group's first deletion."""
+    _ladder(root, "a.md", _growing(3))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    flushed: set[tuple[int, int]] = set()
+    real_fsync = os.fsync
+
+    def fsync_and_note(descriptor: int) -> None:
+        """Note which file the descriptor is, then flush it for real.
+
+        Args:
+            descriptor: The open file to flush.
+        """
+        status = os.fstat(descriptor)
+        flushed.add((status.st_dev, status.st_ino))
+        real_fsync(descriptor)
+
+    def flushed_files() -> list[bool]:
+        """Say for each backup file and for the journal whether it was flushed by now.
+
+        Returns:
+            list[bool]: One answer per file.
+        """
+        files = [*(backup / "files").iterdir(), backup / "journal.jsonl"]
+        return [(os.stat(path).st_dev, os.stat(path).st_ino) in flushed for path in files]
+
+    monkeypatch.setattr(os, "fsync", fsync_and_note)
+    seen: list[list[bool]] = []
+    _before_first_call(monkeypatch, os, "remove", lambda: seen.append(flushed_files()))
+
+    apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert seen == [[True] * 4]
+
+
+def test_a_manifest_that_cannot_be_written_after_a_deletion_ends_the_run(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run ends with the group's outcome and a message that names the backup folder."""
+    _ladder(root, "a.md", _growing(3))
+    b_paths = _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    # A folder in the place of the temporary file makes the next write fail on every platform.
+    _after_deleting(monkeypatch, root / "a (1).md", (backup / "manifest.json.tmp").mkdir)
+
+    with pytest.raises(CleanupStoppedError, match="manifest") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert str(backup) in str(stopped.value)
+    (outcome,) = stopped.value.outcomes
+    assert (outcome.group, outcome.status) == ("a.md", "done")
+    assert all(path.exists() for path in b_paths)
+    assert not (backup / "files" / "b.md").exists()
+    assert [record["action"] for record in _journal(backup)][-3:] == ["delete", "delete", "rename"]
+
+
+def test_a_journal_that_cannot_be_written_before_a_deletion_skips_the_group_and_ends_the_run(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing is deleted when the backups cannot be put on record, and no other group is tried."""
+    a_paths = _ladder(root, "a.md", _growing(3))
+    b_paths = _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    # A folder in the place of the journal makes every write to it fail on every platform.
+    _after_backup_check(monkeypatch, (backup / "journal.jsonl").mkdir)
+
+    with pytest.raises(CleanupStoppedError, match="journal") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert str(backup) in str(stopped.value)
+    (outcome,) = stopped.value.outcomes
+    assert (outcome.group, outcome.status) == ("a.md", "skipped")
+    assert [action["action"] for action in outcome.actions] == ["backup"] * 3
+    assert all(path.exists() for path in [*a_paths, *b_paths])
+    assert not (backup / "files" / "b.md").exists()
+    assert [g["status"] for g in _manifest(backup)["groups"]] == ["skipped"]
+
+
+def test_a_journal_that_cannot_be_written_after_a_deletion_stops_the_run_before_the_next_one(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deletion that cannot be put on record is the last change of the run."""
+    plain, first, kept = _ladder(root, "a.md", _growing(3))
+    b_paths = _ladder(root, "b.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    journal = backup / "journal.jsonl"
+
+    def break_the_journal() -> None:
+        """Put a folder where the journal is, so the next write to it fails everywhere."""
+        journal.unlink()
+        journal.mkdir()
+
+    _after_deleting(monkeypatch, first, break_the_journal)
+
+    with pytest.raises(CleanupStoppedError, match="journal") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert str(backup) in str(stopped.value)
+    (outcome,) = stopped.value.outcomes
+    assert (outcome.group, outcome.status) == ("a.md", "stopped")
+    assert not first.exists()
+    assert plain.exists()
+    assert kept.exists()
+    assert all(path.exists() for path in b_paths)
+    assert [g["status"] for g in _manifest(backup)["groups"]] == ["stopped"]
+
+
+def test_an_interrupt_is_not_hidden_by_a_manifest_that_cannot_be_written(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl+C still ends the run as Ctrl+C when the manifest cannot be rewritten."""
+    _, first, _ = _ladder(root, "a.md", _growing(3))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    def break_the_manifest_then_interrupt() -> None:
+        """Make the next manifest write fail, then interrupt like Ctrl+C.
+
+        Raises:
+            KeyboardInterrupt: Always.
+        """
+        (backup / "manifest.json.tmp").mkdir()
+        raise KeyboardInterrupt
+
+    _after_deleting(monkeypatch, first, break_the_manifest_then_interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert {record["action"] for record in _journal(backup)} == {"backup"}
+
+
 def test_missing_plain_file_group_renames_kept_copy(root: Path, tmp_path: Path) -> None:
     """An accepted group without a plain file deletes the lower copies and renames (max)."""
     _ladder(root, "x.md", ["unused", "x1", "x22"])
@@ -2070,6 +2356,50 @@ def _after_deleting(
 
     monkeypatch.setattr(os, "remove", remove_then_react)
     return ran
+
+
+def _before_first_call(
+    monkeypatch: pytest.MonkeyPatch, owner: object, name: str, action: Callable[[], object]
+) -> None:
+    """Run `action` once, right before the first call of `owner.name`, which then runs for real.
+
+    Args:
+        monkeypatch: Fixture that replaces the function for the test.
+        owner: Module that holds the function, such as `os` or `shutil`.
+        name: Name of the function, such as ``"remove"``.
+        action: What happens right before that first call.
+    """
+    real = getattr(owner, name)
+    ran: list[bool] = []
+
+    def act_then_call(*args: Any, **kwargs: Any) -> Any:
+        """Let `action` run the first time, then call the real function.
+
+        Args:
+            *args: Arguments of the call.
+            **kwargs: Keyword arguments of the call.
+
+        Returns:
+            Any: What the real function returns.
+        """
+        if not ran:
+            ran.append(True)
+            action()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, act_then_call)
+
+
+def _manifest(backup: Path) -> dict[str, Any]:
+    """Read the manifest of a backup folder."""
+    manifest: dict[str, Any] = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    return manifest
+
+
+def _journal(backup: Path) -> list[dict[str, Any]]:
+    """Read the journal of a backup folder: one record per line."""
+    lines = (backup / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
 
 
 def _deny(monkeypatch: pytest.MonkeyPatch, method: str, folder: Path) -> None:

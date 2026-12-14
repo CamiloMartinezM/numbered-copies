@@ -4,9 +4,10 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1176,6 +1177,43 @@ def test_clean_exits_2_when_another_run_takes_the_backup_folder_first(
     assert [p.name for p in backup.iterdir()] == ["manifest.json"]
 
 
+@pytest.mark.parametrize(
+    ("owner", "function", "broken", "named"),
+    [
+        (os, "remove", "manifest.json.tmp", "manifest"),
+        (shutil, "copy2", "journal.jsonl", "journal"),
+    ],
+    ids=["manifest after a deletion", "journal before a deletion"],
+)
+def test_clean_exits_3_when_its_records_cannot_be_written(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    owner: object,
+    function: str,
+    broken: str,
+    named: str,
+) -> None:
+    """A manifest or journal write that fails ends the run with exit 3, naming the backup folder.
+
+    The folder in the place of the file makes the write fail on every platform, and the run ends
+    with a message instead of a traceback, which would reach `_run` as an exception.
+    """
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    other = _ladder(root, "b.md", ["b\n", "b\nc\n"])
+    backup = tmp_path / "bk"
+    _before_first_call(monkeypatch, owner, function, (backup / broken).mkdir)
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 3
+    assert f"the{named}cannotbewritten" in out
+    assert "".join(str(backup).split()) in out
+    assert all(path.exists() for path in other)
+
+
 def test_clean_refuses_red_exit_2(root: Path, tmp_path: Path) -> None:
     """A flagged group stops `clean --apply` before anything changes."""
     paths = _ladder(root, "a.md", ["longer text", "short"])
@@ -1275,6 +1313,38 @@ def _record_confirmations(monkeypatch: pytest.MonkeyPatch, *, answer: bool) -> l
 
     monkeypatch.setattr(Confirm, "ask", ask)
     return questions
+
+
+def _before_first_call(
+    monkeypatch: pytest.MonkeyPatch, owner: object, name: str, action: Callable[[], object]
+) -> None:
+    """Run `action` once, right before the first call of `owner.name`, which then runs for real.
+
+    Args:
+        monkeypatch: Fixture that replaces the function for the test.
+        owner: Module that holds the function, such as `os` or `shutil`.
+        name: Name of the function, such as ``"remove"``.
+        action: What happens right before that first call.
+    """
+    real = getattr(owner, name)
+    ran: list[bool] = []
+
+    def act_then_call(*args: Any, **kwargs: Any) -> Any:
+        """Let `action` run the first time, then call the real function.
+
+        Args:
+            *args: Arguments of the call.
+            **kwargs: Keyword arguments of the call.
+
+        Returns:
+            Any: What the real function returns.
+        """
+        if not ran:
+            ran.append(True)
+            action()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, act_then_call)
 
 
 def _run(*tokens: str | Path) -> int:
