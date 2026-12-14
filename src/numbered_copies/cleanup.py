@@ -195,17 +195,26 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
 
     Args:
         root: The scanned folder.
-        backup_dir: The backup folder; it must be missing or an empty folder outside `root`.
+        backup_dir: The backup folder; it must be missing or an empty folder outside `root`,
+            and when it is missing, the nearest folder above it that exists must be a folder.
 
     Raises:
-        CleanupRefusedError: If `backup_dir` overlaps `root`, is an existing file, or holds
-            files already.
+        CleanupRefusedError: If `backup_dir` overlaps `root`, is an existing file, lies below
+            an existing file, or holds files already.
     """
     root_abs, backup_abs = root.resolve(), backup_dir.resolve()
     if backup_abs.is_relative_to(root_abs) or root_abs.is_relative_to(backup_abs):
         raise CleanupRefusedError(f"The backup folder must lie outside {root}: {backup_dir}")
     if backup_dir.exists() and not backup_dir.is_dir():
         raise CleanupRefusedError(f"The backup folder must be a folder, not a file: {backup_dir}")
+    for parent in backup_dir.parents:
+        if parent.exists():
+            if not parent.is_dir():
+                raise CleanupRefusedError(
+                    f"The backup folder cannot be created below a file: {backup_dir} "
+                    f"(the file is {parent})"
+                )
+            break
     if backup_dir.exists() and any(backup_dir.iterdir()):
         raise CleanupRefusedError(f"The backup folder must be empty: {backup_dir}")
 
@@ -231,7 +240,9 @@ def apply_cleanup(
 
     The backup folder is reserved for this run before anything is written into it: a missing
     folder is created exclusively, and a folder that exists is claimed by creating its
-    ``manifest.json`` exclusively. A run that loses either race to another run is refused.
+    ``manifest.json`` exclusively. A run that loses either race to another run is refused. So
+    is a run whose backup folder cannot be created or claimed, or whose first manifest cannot
+    be written: nothing has been copied or deleted at that point.
 
     Args:
         plan: Groups from `plan_cleanup`.
@@ -245,8 +256,9 @@ def apply_cleanup(
         list[GroupOutcome]: One outcome per group handled, in plan order.
 
     Raises:
-        CleanupRefusedError: If `check_backup_dir` refuses `backup_dir`, or another run
-            reserves it first.
+        CleanupRefusedError: If `check_backup_dir` refuses `backup_dir`, another run reserves
+            it first, or a file-system error stops the run from creating the folder or writing
+            the first manifest.
         KeyboardInterrupt: If the run is interrupted, for example with Ctrl+C. The group in
             progress is first recorded in the manifest as ``"stopped"`` with the detail
             ``"interrupted"``. Any other exception that is not an ``OSError`` is recorded and
@@ -264,7 +276,15 @@ def apply_cleanup(
         "started": datetime.now(tz=UTC).astimezone().isoformat(timespec="seconds"),
         "groups": recorded,
     }
-    _write_manifest(backup_dir, manifest)
+    try:
+        _write_manifest(backup_dir, manifest)
+    except OSError as error:
+        # Nothing was copied or deleted yet, so the whole run is refused.
+        raise CleanupRefusedError(
+            f"The manifest cannot be written to the backup folder {backup_dir}: {error}. Nothing "
+            "was copied or deleted; remove what this run left in the backup folder before you "
+            "try again."
+        ) from error
     outcomes = []
     for planned in plan:
         name = planned.report.group.relative_to(root)
@@ -324,10 +344,12 @@ def _flagged_refusal(flagged: list[GroupReport]) -> str:
 def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
     """Reserve the backup folder for this run, so that no other run writes into it.
 
-    A folder that was missing is created with ``mkdir`` and no ``exist_ok``, so only one run
-    creates it. Either way the run then creates ``manifest.json`` exclusively, which settles
-    two runs that both found the folder empty. `_write_manifest` replaces that empty file at
-    once, and may replace the manifest again whenever the run needs to.
+    The parent folders of a folder that was missing are created first, in whatever way they
+    can be. The folder itself is then created with ``mkdir`` and no ``exist_ok``, so only one
+    run creates it. Either way the run then creates ``manifest.json`` exclusively, which
+    settles two runs that both found the folder empty. `_write_manifest` replaces that empty
+    file at once, and may replace the manifest again whenever the run needs to. Only a
+    ``FileExistsError`` from those last two steps means that another run was first.
 
     Args:
         backup_dir: The backup folder.
@@ -336,15 +358,23 @@ def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
 
     Raises:
         CleanupRefusedError: If the folder, or its ``manifest.json``, is already there because
-            another run was first.
+            another run was first, or if any other file-system error, such as a vanished or
+            read-only folder or a file where a parent folder should be, stops the reservation.
     """
     try:
         if not existed:
-            backup_dir.mkdir(parents=True)
-        (backup_dir / _MANIFEST).touch(exist_ok=False)
-    except FileExistsError as error:
+            backup_dir.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if not existed:
+                backup_dir.mkdir()
+            (backup_dir / _MANIFEST).touch(exist_ok=False)
+        except FileExistsError as error:
+            raise CleanupRefusedError(
+                f"The backup folder is in use by another run: {backup_dir}"
+            ) from error
+    except OSError as error:
         raise CleanupRefusedError(
-            f"The backup folder is in use by another run: {backup_dir}"
+            f"The backup folder cannot be used: {backup_dir}: {error}"
         ) from error
 
 

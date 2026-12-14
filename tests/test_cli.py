@@ -4,8 +4,11 @@ import io
 import json
 import os
 import re
-from collections.abc import Sequence
+import stat
+import sys
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cyclopts import CycloptsError
@@ -21,6 +24,12 @@ T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 # Local time to the minute; the seconds are exact in every time zone (offsets are whole minutes).
 MINUTE_STAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
 
+# Root ignores file permissions, so a test that needs a file nobody can read cannot fail for it.
+posix_permissions = pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX file permissions, which Windows and root do not have",
+)
+
 
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
@@ -28,6 +37,27 @@ def root(tmp_path: Path) -> Path:
     folder = tmp_path / "synced"
     folder.mkdir()
     return folder
+
+
+@pytest.fixture
+def read_only_file(tmp_path: Path) -> Iterator[Path]:
+    """An existing file that cannot be written, as a read-only report would be.
+
+    Args:
+        tmp_path: Pytest's temporary folder.
+
+    Yields:
+        Path: The file.
+    """
+    path = tmp_path / "read-only.txt"
+    path.write_text("old", encoding="utf-8")
+    path.chmod(stat.S_IREAD)
+    try:
+        if os.access(path, os.W_OK):
+            pytest.skip("this account writes to read-only files (root)")
+        yield path
+    finally:
+        path.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
 @pytest.fixture
@@ -305,6 +335,101 @@ def test_check_overwrites_existing_output_files(root: Path, tmp_path: Path) -> N
     assert code == 2
     assert json.loads(report_path.read_text(encoding="utf-8"))["verdict"] == "red"
     assert "a.md" in flagged_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("failing", "other"), [("--json", "--write-flagged"), ("--write-flagged", "--json")]
+)
+def test_check_names_a_report_it_cannot_write_and_exits_2(
+    root: Path,
+    tmp_path: Path,
+    read_only_file: Path,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+    failing: str,
+    other: str,
+) -> None:
+    """A report that cannot be written ends `check` with exit 2 and a message, not a traceback.
+
+    The message names the option, the path, and why. The other report is written either way, so
+    a report written before the failure stays and one after it is not lost.
+    """
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    written = tmp_path / "other-report.txt"
+
+    code = _run("check", root, failing, read_only_file, other, written)
+
+    out = capsys.readouterr().out
+    assert code == 2
+    assert f"{failing}: {read_only_file}: " in out
+    assert "Permission denied" in out
+    assert read_only_file.read_text(encoding="utf-8") == "old"
+    assert written.stat().st_size > 0
+    assert "Verdict" in out  # the check itself ran and was shown
+
+
+@pytest.mark.parametrize("command", ["check", "clean"])
+def test_an_accept_file_that_cannot_be_opened_exits_2(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """An accept file that exists but cannot be read is reported like a malformed one."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    accept = tmp_path / "accept.txt"
+    accept.write_text("# nothing accepted\n", encoding="utf-8")
+    real_read_text = Path.read_text
+
+    def read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        """Fail to open the accept file, as a permission or sharing problem would.
+
+        Args:
+            self: The path being read.
+            *args: Passed on to `Path.read_text`.
+            **kwargs: Passed on to `Path.read_text`.
+
+        Returns:
+            str: What `Path.read_text` returns for any other file.
+
+        Raises:
+            PermissionError: For the accept file.
+        """
+        if self == accept:
+            raise PermissionError(13, "Permission denied", str(accept))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    code = _run(command, root, "--accept", accept)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "Cannotusetheacceptfile:" in out
+    assert "Permissiondenied" in out
+    assert "accept.txt" in out
+    assert "Verdict" not in out
+
+
+@posix_permissions
+def test_check_exits_2_for_an_accept_file_nobody_can_read(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The same, with a real file whose permissions forbid reading it."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    accept = tmp_path / "accept.txt"
+    accept.write_text("# nothing accepted\n", encoding="utf-8")
+    accept.chmod(0)
+    try:
+        code = _run("check", root, "--accept", accept)
+    finally:
+        accept.chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "Cannotusetheacceptfile:" in out
+    assert "accept.txt" in out
 
 
 def test_check_json_report_names_the_kind_of_each_copy(
@@ -803,6 +928,64 @@ def test_clean_refuses_a_backup_path_that_is_a_file(
     assert "some-file.txt" in out
     assert all(p.exists() for p in paths)
     assert not_a_folder.read_text(encoding="utf-8") == "x"
+
+
+def test_clean_refuses_a_backup_path_below_a_file_before_asking(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A `--backup-dir` below a file cannot become a folder: exit 2 before the question."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    not_a_folder = tmp_path / "some-file.txt"
+    not_a_folder.write_text("x", encoding="utf-8")
+    backup = not_a_folder / "sub"
+    questions = _record_confirmations(monkeypatch, answer=True)
+
+    code = _run("clean", root, "--apply", "--backup-dir", backup)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert questions == []
+    assert "Notcleaning:" in out
+    assert "".join(str(backup).split()) in out
+    assert all(p.exists() for p in paths)
+    assert not_a_folder.read_text(encoding="utf-8") == "x"
+
+
+def test_clean_exits_2_when_the_backup_folder_cannot_be_used(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A file-system error while the run sets up its backup folder is a refusal, no traceback."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    backup.mkdir()
+    real_check = cleanup.check_backup_dir
+
+    def check_then_remove_the_folder(root: Path, backup_dir: Path) -> None:
+        """Check for real, then let another program remove the empty folder.
+
+        Args:
+            root: The scanned folder.
+            backup_dir: The backup folder.
+        """
+        real_check(root, backup_dir)
+        backup_dir.rmdir()
+
+    # Only `apply_cleanup` looks the check up in `cleanup`; the command's own check is untouched.
+    monkeypatch.setattr(cleanup, "check_backup_dir", check_then_remove_the_folder)
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "Notcleaning:" in out
+    assert "cannotbeused" in out
+    assert all(p.exists() for p in paths)
 
 
 @pytest.mark.parametrize("kind", ["inside", "not empty"])

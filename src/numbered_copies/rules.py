@@ -286,6 +286,7 @@ def read_accept_file(path: Path) -> dict[str, str]:
 
     Raises:
         ValueError: If a line is neither a comment nor a fingerprint followed by a path.
+        OSError: If the file cannot be opened or read.
     """
     entries = {}
     lines = path.read_text(encoding="utf-8-sig").splitlines()
@@ -318,6 +319,9 @@ def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
     Returns:
         tuple[int, int]: Number of flagged groups written, and how many of them cannot be
             accepted because they fail rule 9.
+
+    Raises:
+        OSError: If the file cannot be written.
     """
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     lines = [

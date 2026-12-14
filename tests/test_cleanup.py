@@ -369,6 +369,107 @@ def test_backup_dir_that_is_a_file_is_refused(root: Path, tmp_path: Path) -> Non
     assert not_a_folder.read_text(encoding="utf-8") == "x"
 
 
+@pytest.mark.parametrize("below", ["sub", "sub/deeper"])
+def test_backup_dir_below_a_file_is_refused(root: Path, tmp_path: Path, below: str) -> None:
+    """A backup path below an existing file cannot become a folder, so it is refused up front."""
+    paths = _ladder(root, "a.md", _growing(2))
+    not_a_folder = tmp_path / "some-file.txt"
+    not_a_folder.write_text("x", encoding="utf-8")
+    backup = not_a_folder / below
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+
+    with pytest.raises(CleanupRefusedError) as refused:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert str(backup) in str(refused.value)
+    assert "below a file" in str(refused.value)
+    assert "another run" not in str(refused.value)
+    assert all(p.exists() for p in paths)
+    assert not_a_folder.read_text(encoding="utf-8") == "x"
+
+
+def test_backup_dir_in_missing_parent_folders_is_created(root: Path, tmp_path: Path) -> None:
+    """Parent folders that do not exist yet are no reason to refuse a backup folder."""
+    _ladder(root, "a.md", _growing(2))
+    backup = tmp_path / "new" / "parents" / "backup"
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert [o.status for o in outcomes] == ["done"]
+    assert (backup / "manifest.json").is_file()
+
+
+def test_backup_folder_that_vanishes_after_the_check_is_refused(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty backup folder that another program removes after the check cannot be claimed.
+
+    The run is refused with a message naming the folder, not ended by a `FileNotFoundError`, and
+    the message does not blame another run.
+    """
+    paths = _ladder(root, "a.md", _growing(2))
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    _after_backup_check(monkeypatch, backup.rmdir)
+
+    with pytest.raises(CleanupRefusedError, match="cannot be used") as refused:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert str(backup) in str(refused.value)
+    assert "another run" not in str(refused.value)
+    assert all(p.exists() for p in paths)
+
+
+@pytest.mark.parametrize("below", ["sub", "sub/deeper"])
+def test_parent_folder_that_cannot_be_created_is_not_blamed_on_another_run(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, below: str
+) -> None:
+    """A file that takes the place of a parent folder after the check is refused honestly.
+
+    `FileExistsError` from creating the parent folders is no sign that another run holds the
+    backup folder, so the message must not say so.
+    """
+    paths = _ladder(root, "a.md", _growing(2))
+    blocker = tmp_path / "blocker"
+    backup = blocker / below
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    _after_backup_check(monkeypatch, lambda: blocker.write_text("x", encoding="utf-8"))
+
+    with pytest.raises(CleanupRefusedError, match="cannot be used") as refused:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert str(backup) in str(refused.value)
+    assert "another run" not in str(refused.value)
+    assert all(p.exists() for p in paths)
+    assert blocker.read_text(encoding="utf-8") == "x"
+
+
+def test_first_manifest_that_cannot_be_written_is_refused(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed first write of `manifest.json` is a refusal that names the folder and what to do.
+
+    Nothing has been copied or deleted yet, so the run is refused as a whole. The failed write
+    leaves the empty claim behind, and the message says so.
+    """
+    paths = _ladder(root, "a.md", _growing(2))
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    # A folder in the place of the temporary file makes the write fail on every platform.
+    _after_backup_check(monkeypatch, (backup / "manifest.json.tmp").mkdir)
+
+    with pytest.raises(CleanupRefusedError, match="manifest") as refused:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert str(backup) in str(refused.value)
+    assert "remove" in str(refused.value)
+    assert all(p.exists() for p in paths)
+    assert not (backup / "files").exists()
+
+
 @pytest.mark.parametrize(
     ("existing", "other_run_writes_manifest"),
     [(False, False), (False, True), (True, True)],
@@ -424,12 +525,16 @@ def test_run_that_creates_the_backup_folder_but_loses_the_claim_is_refused(
         def mkdir(self, *args: Any, **kwargs: Any) -> None:
             """Create the folder, then let another run claim it with its manifest.
 
+            Only the backup folder itself is claimed, not the parent folders `apply_cleanup`
+            creates first.
+
             Args:
                 *args: Passed on to `Path.mkdir`.
                 **kwargs: Passed on to `Path.mkdir`.
             """
             super().mkdir(*args, **kwargs)
-            (self / "manifest.json").write_text('{"other": "run"}', encoding="utf-8")
+            if self == backup:
+                (self / "manifest.json").write_text('{"other": "run"}', encoding="utf-8")
 
     with pytest.raises(CleanupRefusedError, match="in use by another run"):
         apply_cleanup(planned, root=root, backup_dir=ClaimedAfterMkdir(backup))

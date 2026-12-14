@@ -138,6 +138,11 @@ def check(
 ) -> int:
     """Read every copy, check the ten rules, and show each as green, yellow, or red.
 
+    Exits with 0 for green, 1 for yellow, and 2 for red. It also exits with 2 before it reads
+    any copy when the accept file cannot be used or a --json or --write-flagged path is a
+    folder or has no parent folder, and with 2 after the verdict when a report cannot be
+    written; the other report is still written.
+
     Args:
         folder: Folder to check.
         exclude_dir: Folder name or glob pattern to skip with everything below it; repeat it
@@ -152,8 +157,9 @@ def check(
             flagged text groups.
 
     Returns:
-        int: 0 for green, 1 for yellow, 2 for red (also when the accept file is malformed or
-            an output path is a folder or has no parent folder).
+        int: 0 for green, 1 for yellow, 2 for red (also when the accept file cannot be read or
+            is malformed, an output path is a folder or has no parent folder, or a report
+            cannot be written).
     """
     root = Path(os.path.abspath(folder))
     accepted = _read_accept(accept)
@@ -163,18 +169,31 @@ def check(
         return 2
     report = _check(root, exclude_dir, accepted)
     _print_report(report, diff=diff, include_warned=False)
+    write_failed = False
     if json_path is not None:
-        json_path.write_text(
-            json.dumps(_report_json(report), indent=2, ensure_ascii=False), encoding="utf-8"
-        )
-        _console.print(f"Report written to {escape(str(json_path))}")
+        try:
+            json_path.write_text(
+                json.dumps(_report_json(report), indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError as error:
+            _print_write_error("--json", json_path, error)
+            write_failed = True
+        else:
+            _console.print(f"Report written to {escape(str(json_path))}")
     if write_flagged_to is not None:
-        count, not_acceptable = write_flagged(report, write_flagged_to)
-        _console.print(
-            f"{count} flagged group(s) written to {escape(str(write_flagged_to))}"
-            + (f"; {not_acceptable} of them cannot be accepted (rule 9)" if not_acceptable else "")
-        )
-    return int(report.verdict)
+        try:
+            count, not_acceptable = write_flagged(report, write_flagged_to)
+        except OSError as error:
+            _print_write_error("--write-flagged", write_flagged_to, error)
+            write_failed = True
+        else:
+            note = ""
+            if not_acceptable:
+                note = f"; {not_acceptable} of them cannot be accepted (rule 9)"
+            _console.print(
+                f"{count} flagged group(s) written to {escape(str(write_flagged_to))}{note}"
+            )
+    return 2 if write_failed else int(report.verdict)
 
 
 @app.command
@@ -198,6 +217,11 @@ def clean(
     Every copy is first copied into the files folder of the backup folder; the manifest.json at
     the top of that folder lists all actions with their SHA-256 hashes.
 
+    Exits with 0 when done or after a dry run, 1 when cancelled or a group was skipped, 2 when
+    refused before anything changed (a flagged group, an accept file that cannot be used, or a
+    backup folder that is unusable, for example inside FOLDER, not empty, a file, below a file,
+    or one that cannot be created), and 3 when the run stopped part-way.
+
     Args:
         folder: Folder to clean.
         exclude_dir: Folder name or glob pattern to skip with everything below it; repeat it
@@ -215,7 +239,8 @@ def clean(
 
     Returns:
         int: 0 when done (or a dry run), 1 when cancelled or a group was skipped, 2 when
-            refused, 3 when the run stopped part-way.
+            refused (also when the accept file cannot be used or the backup folder cannot be
+            created or its first manifest written), 3 when the run stopped part-way.
     """
     root = Path(os.path.abspath(folder))
     accepted = _read_accept(accept)
@@ -301,22 +326,35 @@ def _confirm(question: str) -> bool:
 
 
 def _read_accept(accept: Path | None) -> dict[str, str] | None:
-    """Read the accept file, printing why when it is malformed.
+    """Read the accept file, printing why when it is malformed or cannot be read.
 
     Args:
         accept: The accept file, or None.
 
     Returns:
         dict[str, str] | None: Accepted groups (empty without a file), or None when the file
-            is malformed.
+            is malformed or cannot be read.
     """
     if accept is None:
         return {}
     try:
         return read_accept_file(accept)
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         _console.print(f"[bold red]Cannot use the accept file:[/] {escape(str(error))}")
         return None
+
+
+def _print_write_error(option: str, path: Path, error: OSError) -> None:
+    """Print which report could not be written, where, and why.
+
+    Args:
+        option: The option that names the report, such as ``"--json"``.
+        path: The path given for it.
+        error: The file-system error.
+    """
+    _console.print(
+        f"[bold red]Cannot write {option}:[/] {escape(str(path))}: {escape(str(error))}"
+    )
 
 
 def _output_paths_ok(paths: dict[str, Path | None]) -> bool:
