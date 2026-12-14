@@ -406,6 +406,39 @@ def test_run_that_loses_the_race_for_the_backup_folder_is_refused(
         assert (backup / "manifest.json").read_text(encoding="utf-8") == '{"other": "run"}'
 
 
+def test_run_that_creates_the_backup_folder_but_loses_the_claim_is_refused(
+    root: Path, tmp_path: Path
+) -> None:
+    """Another run that finds the new, empty folder and claims it first wins; this run is refused.
+
+    Creating the folder is not enough to reserve it: a second run can pass its check on the
+    empty folder and create `manifest.json` before this run does.
+    """
+    paths = _ladder(root, "a.md", _growing(3))
+    backup = tmp_path / "backup"
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+
+    class ClaimedAfterMkdir(Path):
+        """A path whose `mkdir` is followed at once by another run claiming the folder."""
+
+        def mkdir(self, *args: Any, **kwargs: Any) -> None:
+            """Create the folder, then let another run claim it with its manifest.
+
+            Args:
+                *args: Passed on to `Path.mkdir`.
+                **kwargs: Passed on to `Path.mkdir`.
+            """
+            super().mkdir(*args, **kwargs)
+            (self / "manifest.json").write_text('{"other": "run"}', encoding="utf-8")
+
+    with pytest.raises(CleanupRefusedError, match="in use by another run"):
+        apply_cleanup(planned, root=root, backup_dir=ClaimedAfterMkdir(backup))
+
+    assert all(p.exists() for p in paths)
+    assert sorted(p.name for p in backup.iterdir()) == ["manifest.json"]
+    assert (backup / "manifest.json").read_text(encoding="utf-8") == '{"other": "run"}'
+
+
 @pytest.mark.parametrize("existing", [False, True], ids=["missing folder", "empty folder"])
 def test_of_two_runs_given_one_backup_folder_exactly_one_goes_ahead(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, existing: bool
