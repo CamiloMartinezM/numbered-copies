@@ -127,6 +127,8 @@ Rules 4, 5 and 8 apply only to files that decode as UTF-8 text (up to 64 MiB, an
 
 A copy whose size or modification time differs from the scan's, or that changes while it is read (a sync client still downloading, an editor saving), *changed during the check*: rule 9 names it, rules 3 to 8 show n/a for that group, and the group cannot be accepted. Run `check` again once the files are stable.
 
+A folder is numbered when its whole name ends in ` (N)`, with N as for copies, whatever dots come before: `Projects (1)`, `1. Projects (1)` and `D.v1 (1)` are numbered, `v1.2`, `Report (final)` and `1. Projects` are not. (The text after a folder's last dot is not an extension, so the rule for files, which puts the number before the last extension, does not apply to folders.)
+
 Rule 10 also gives each group inside a numbered folder below the scanned folder, at any depth, a yellow result that names that folder, so `clean` leaves such a group alone unless you pass `--include-warned`, even when you accepted it: an acceptance covers a group's red results, not the folder it lies in. The scanned folder itself does not count, even if its name looks numbered. Rule 10's counts add the folder's own result to one result for each such group.
 
 The verdict is red when any group is flagged, yellow when a group is warned or rule 1 or 10 fails, and green otherwise. A yellow verdict line suggests `--include-warned` only when warned groups exist that the cleanup would leave out; when only rule 1 or 10 is yellow, it says the warning is about the folder and names the rule.

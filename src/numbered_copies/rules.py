@@ -18,7 +18,13 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from numbered_copies.copies import FileContent, Group, ScanResult, parse_copy_name, read_content
+from numbered_copies.copies import (
+    FileContent,
+    Group,
+    ScanResult,
+    is_numbered_folder_name,
+    read_content,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -763,7 +769,7 @@ def _numbered_folder_rule(group: Group, root: Path) -> RuleResult | None:
     """
     parts = group.folder.relative_to(root).parts
     for depth, part in enumerate(parts, start=1):
-        if parse_copy_name(part) is not None:
+        if is_numbered_folder_name(part):
             folder = "/".join(parts[:depth])
             return RuleResult(10, Status.YELLOW, f"inside the numbered folder {folder}")
     return None

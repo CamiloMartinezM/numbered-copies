@@ -477,6 +477,39 @@ def test_rule10_warns_groups_inside_numbered_folders(tmp_path: Path) -> None:
     assert by_path["plain.md"].verdict is Status.GREEN
 
 
+@pytest.mark.parametrize("folder", ["1. Projects (1)", "D.v1 (1)"])
+def test_rule10_warns_groups_inside_numbered_folders_with_a_dot(
+    tmp_path: Path, folder: str
+) -> None:
+    """A dot before " (N)" does not hide a numbered folder from the folder or its groups."""
+    _ladder(tmp_path / folder, "n.md", GROWING)
+    _ladder(tmp_path / folder / "sub", "n.md", GROWING)
+
+    report = check_folder(scan_folder(tmp_path))
+
+    assert [d.name for d in report.scan.numbered_dirs] == [folder]
+    assert _status(report, 10) is Status.YELLOW
+    assert len(report.groups) == 2
+    for group in report.groups:
+        assert _detail(group, 10) == f"inside the numbered folder {folder}"
+        assert group.verdict is Status.YELLOW
+
+
+@pytest.mark.parametrize("folder", ["v1.2", "Report (final)", "1. Projects"])
+def test_rule10_leaves_groups_inside_other_folders_with_a_dot_clear(
+    tmp_path: Path, folder: str
+) -> None:
+    """A folder whose name merely holds a dot or parentheses is not numbered."""
+    _ladder(tmp_path / folder, "n.md", GROWING)
+
+    report = check_folder(scan_folder(tmp_path))
+
+    assert report.scan.numbered_dirs == []
+    assert _status(report, 10) is Status.GREEN
+    assert [r.rule for r in report.groups[0].results] == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert report.verdict is Status.GREEN
+
+
 def test_rule10_does_not_warn_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> None:
     """The scanned folder itself never counts, even if its own name looks numbered."""
     _ladder(tmp_path / "Projects (1)", "f.md", {0: ("a\n", 0), 1: ("a\nb\n", 10)})

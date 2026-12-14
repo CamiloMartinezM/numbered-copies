@@ -159,6 +159,24 @@ def test_plan_leaves_groups_inside_numbered_folders_out_unless_included(root: Pa
     ]
 
 
+def test_plan_leaves_groups_inside_numbered_folders_with_a_dot_out_unless_included(
+    root: Path,
+) -> None:
+    """A dot before " (N)" in the folder name does not let its groups be cleaned unasked."""
+    _ladder(root / "1. Projects (1)", "n.md", _growing(2))
+    _ladder(root / "D.v1 (1)" / "sub", "n.md", _growing(2))
+    report = _check(root)
+
+    default, _ = plan_cleanup(report, skip_flagged=False)
+    included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
+
+    assert default == []
+    assert sorted(p.report.group.relative_to(root) for p in included) == [
+        "1. Projects (1)/n.md",
+        "D.v1 (1)/sub/n.md",
+    ]
+
+
 def test_plan_leaves_accepted_groups_inside_numbered_folders_out_unless_included(
     root: Path,
 ) -> None:

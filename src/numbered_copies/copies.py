@@ -29,6 +29,7 @@ __all__ = [
     "Group",
     "ScanResult",
     "group_key",
+    "is_numbered_folder_name",
     "parse_copy_name",
     "read_content",
     "scan_folder",
@@ -144,7 +145,8 @@ class ScanResult:
         root: The scanned folder as given.
         files_scanned: Number of files seen.
         groups: Groups sorted by their relative path.
-        numbered_dirs: Folders whose names look like numbered copies (reported, not grouped).
+        numbered_dirs: Folders whose names end in ``" (N)"``, as `is_numbered_folder_name`
+            decides (reported, not grouped).
         unreadable_dirs: Folders that could not be listed, so their files are missing.
         lone_files: Numbered files with a number below 1000 that belong to no group: no plain
             file and no other copy of their plain name in their folder, such as a lone
@@ -192,7 +194,7 @@ def parse_copy_name(name: str) -> tuple[str, int] | None:
     ``archive.tar (1).gz`` are both copy 1 of ``archive.tar.gz``.
 
     Args:
-        name: A file or folder name.
+        name: A file name. Folder names go through `is_numbered_folder_name`.
 
     Returns:
         tuple[str, int] | None: ``(plain_name, number)``, or None when `name` is not a copy.
@@ -214,6 +216,30 @@ def parse_copy_name(name: str) -> tuple[str, int] | None:
     if match is None:
         return None
     return match["stem"] + suffix, int(match["number"])
+
+
+def is_numbered_folder_name(name: str) -> bool:
+    """Tell whether a folder name is numbered, that is, ends in ``" (N)"``.
+
+    The text after the last dot of a folder name is not an extension, so unlike
+    `parse_copy_name` this looks at the end of the whole name: ``1. Projects (1)`` and
+    ``D.v1 (1)`` are numbered. A name that `parse_copy_name` reads as a copy stays numbered, so
+    ``Report (1).pdf`` and ``archive (1).tar.gz`` still count as folder names. N follows the
+    rules for files: a positive number without leading zeros.
+
+    Args:
+        name: The name of a folder, without its parent folders.
+
+    Returns:
+        bool: True when the folder is numbered.
+
+    Examples:
+        >>> is_numbered_folder_name("1. Projects (1)")
+        True
+        >>> is_numbered_folder_name("v1.2")
+        False
+    """
+    return _COPY_STEM.match(name) is not None or parse_copy_name(name) is not None
 
 
 def group_key(plain_name: str) -> str:
@@ -293,7 +319,7 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
 
     groups.sort(key=lambda group: group.relative_to(root))
     lone_files.sort(key=lambda path: path.relative_to(root).as_posix())
-    numbered_dirs = [d for d in dirs if parse_copy_name(d.name) is not None]
+    numbered_dirs = [d for d in dirs if is_numbered_folder_name(d.name)]
     return ScanResult(
         root=root,
         files_scanned=len(files),
