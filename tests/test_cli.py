@@ -1042,6 +1042,64 @@ def test_clean_exits_2_when_the_backup_folder_cannot_be_listed(
     assert all(p.exists() for p in paths)
 
 
+@pytest.mark.parametrize("how", ["stand-in", pytest.param("permissions", marks=posix_permissions)])
+def test_clean_exits_2_when_the_default_backup_folder_cannot_be_looked_at(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    how: str,
+) -> None:
+    """Without `--backup-dir`, an unsearchable `~/numbered-copies-backups` is refused, exit 2.
+
+    The stand-in makes `Path.stat` fail below that folder; the other case takes its permissions
+    away for real.
+    """
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))  # POSIX
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows
+    backups = home / "numbered-copies-backups"
+    backups.mkdir(parents=True)
+    questions = _record_confirmations(monkeypatch, answer=True)
+    real_stat = Path.stat
+
+    def denied_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        """Fail for anything directly below the backups folder, as missing permissions would.
+
+        Args:
+            self: The path to stat.
+            *args: Passed on to `Path.stat`.
+            **kwargs: Passed on to `Path.stat`.
+
+        Returns:
+            os.stat_result: What `Path.stat` returns for any other path.
+
+        Raises:
+            PermissionError: For a path directly below the backups folder.
+        """
+        if self.parent == backups:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    if how == "permissions":
+        backups.chmod(0)
+    else:
+        monkeypatch.setattr(Path, "stat", denied_stat)
+    try:
+        code = _run("clean", root, "--apply")
+    finally:
+        if how == "permissions":
+            backups.chmod(stat.S_IRWXU)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert questions == []
+    assert "Notcleaning:" in out
+    assert "cannotbechecked" in out
+    assert all(p.exists() for p in paths)
+
+
 @pytest.mark.parametrize("kind", ["inside", "not empty"])
 def test_clean_refuses_a_bad_backup_folder_before_asking(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str

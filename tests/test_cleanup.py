@@ -470,15 +470,16 @@ def test_first_manifest_that_cannot_be_written_is_refused(
     assert not (backup / "files").exists()
 
 
-@pytest.mark.parametrize("probe", ["exists", "iterdir"])
+@pytest.mark.parametrize("probe", ["stat", "iterdir"])
 def test_check_backup_dir_refuses_a_folder_it_cannot_look_at(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: str
 ) -> None:
     """A file-system error while the check looks at the backup folder is a refusal.
 
-    The stand-ins make `Path.exists` or `Path.iterdir` fail for the folder, as a folder or a
+    The stand-ins make `Path.stat` or `Path.iterdir` fail for the folder, as a folder or a
     parent folder without permissions does; the tests below run it for real where POSIX
-    permissions exist.
+    permissions exist. Python 3.14's `Path.exists` hides such errors, so the check must stat the
+    paths itself for the refusal to be the same on every version.
     """
     backup = tmp_path / "backup"
     backup.mkdir()
@@ -497,14 +498,14 @@ def test_apply_cleanup_refuses_a_backup_folder_it_cannot_look_at(
     paths = _ladder(root, "a.md", _growing(2))
     backup = tmp_path / "backup"
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    _deny(monkeypatch, "exists", backup)
+    _deny(monkeypatch, "stat", backup)
 
     with pytest.raises(CleanupRefusedError, match="cannot be checked") as refused:
         apply_cleanup(planned, root=root, backup_dir=backup)
 
     assert str(backup) in str(refused.value)
     assert all(p.exists() for p in paths)
-    assert not os.path.exists(backup)  # `Path.exists` is still the stand-in
+    assert not os.path.exists(backup)  # `os.path.exists` does not go through `Path.stat`
 
 
 @posix_permissions
@@ -531,6 +532,32 @@ def test_backup_folder_without_permissions_is_refused(
     assert str(backup) in str(refused.value)
     assert all(p.exists() for p in paths)
     assert list(backup.iterdir()) == []
+
+
+@pytest.mark.parametrize("how", ["stand-in", pytest.param("permissions", marks=posix_permissions)])
+def test_default_backup_dir_refuses_a_folder_it_cannot_look_at(
+    root: Path, home: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """A default backup folder that cannot be looked at is refused, not a `PermissionError`.
+
+    The stand-in makes `Path.stat` fail for the folder the default name would take; the other
+    case takes the permissions of `~/numbered-copies-backups` away for real.
+    """
+    backups = home / "numbered-copies-backups"
+    backups.mkdir(parents=True)
+    taken = backups / "synced-20261130-140509"
+    if how == "permissions":
+        backups.chmod(0)
+    else:
+        _deny(monkeypatch, "stat", taken)
+    try:
+        with pytest.raises(CleanupRefusedError, match="cannot be checked") as refused:
+            default_backup_dir(root, datetime(2026, 11, 30, 14, 5, 9, tzinfo=UTC))
+    finally:
+        if how == "permissions":
+            backups.chmod(stat.S_IRWXU)
+
+    assert str(taken) in str(refused.value)
 
 
 @pytest.mark.parametrize(
@@ -1359,7 +1386,7 @@ def _deny(monkeypatch: pytest.MonkeyPatch, method: str, folder: Path) -> None:
 
     Args:
         monkeypatch: Fixture that replaces the method for the test.
-        method: Name of the `Path` method, such as ``"exists"`` or ``"iterdir"``.
+        method: Name of the `Path` method, such as ``"stat"`` or ``"iterdir"``.
         folder: The only path the replacement fails for; any other path works as before.
     """
     real_method = getattr(Path, method)

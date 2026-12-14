@@ -269,12 +269,12 @@ def clean(
         _console.print("[bold]Dry run:[/] nothing was changed. Add --apply to clean these groups.")
         return 0
 
-    backup = (
-        Path(os.path.abspath(backup_dir))
-        if backup_dir is not None
-        else default_backup_dir(root, datetime.now(tz=UTC).astimezone())
-    )
     try:
+        backup = (
+            Path(os.path.abspath(backup_dir))
+            if backup_dir is not None
+            else default_backup_dir(root, datetime.now(tz=UTC).astimezone())
+        )
         check_backup_dir(root, backup)
     except CleanupRefusedError as error:
         _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")

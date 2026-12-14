@@ -176,14 +176,21 @@ def default_backup_dir(root: Path, now: datetime) -> Path:
     Returns:
         Path: ``~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>``, with ``-2``,
             ``-3``, ... added to the name when a run started in the same second already took it.
+
+    Raises:
+        CleanupRefusedError: If a file-system error, such as a ``~/numbered-copies-backups``
+            that cannot be searched, stops the look for a name that is not taken.
     """
     name = root.resolve().name or "root"
     taken = Path.home() / "numbered-copies-backups" / f"{name}-{now:%Y%m%d-%H%M%S}"
     backup_dir = taken
     suffix = 2
-    while backup_dir.exists():
-        backup_dir = taken.with_name(f"{taken.name}-{suffix}")
-        suffix += 1
+    try:
+        while _exists(backup_dir):
+            backup_dir = taken.with_name(f"{taken.name}-{suffix}")
+            suffix += 1
+    except OSError as error:
+        raise _cannot_check(backup_dir, error) from error
     return backup_dir
 
 
@@ -207,24 +214,22 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
         root_abs, backup_abs = root.resolve(), backup_dir.resolve()
         if backup_abs.is_relative_to(root_abs) or root_abs.is_relative_to(backup_abs):
             raise CleanupRefusedError(f"The backup folder must lie outside {root}: {backup_dir}")
-        if backup_dir.exists() and not backup_dir.is_dir():
+        if _exists(backup_dir) and not backup_dir.is_dir():
             raise CleanupRefusedError(
                 f"The backup folder must be a folder, not a file: {backup_dir}"
             )
         for parent in backup_dir.parents:
-            if parent.exists():
+            if _exists(parent):
                 if not parent.is_dir():
                     raise CleanupRefusedError(
                         f"The backup folder cannot be created below a file: {backup_dir} "
                         f"(the file is {parent})"
                     )
                 break
-        if backup_dir.exists() and any(backup_dir.iterdir()):
+        if _exists(backup_dir) and any(backup_dir.iterdir()):
             raise CleanupRefusedError(f"The backup folder must be empty: {backup_dir}")
     except OSError as error:
-        raise CleanupRefusedError(
-            f"The backup folder cannot be checked: {backup_dir}: {error}"
-        ) from error
+        raise _cannot_check(backup_dir, error) from error
 
 
 def apply_cleanup(
@@ -273,11 +278,9 @@ def apply_cleanup(
             re-raised the same way.
     """
     try:
-        existed = backup_dir.exists()
+        existed = _exists(backup_dir)
     except OSError as error:
-        raise CleanupRefusedError(
-            f"The backup folder cannot be checked: {backup_dir}: {error}"
-        ) from error
+        raise _cannot_check(backup_dir, error) from error
     check_backup_dir(root, backup_dir)
     _reserve_backup_dir(backup_dir, existed=existed)
 
@@ -676,6 +679,44 @@ def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
         if path not in candidates:  # the kept copy's own name is also among the copy names
             candidates.append(path)
     return candidates
+
+
+def _exists(path: Path) -> bool:
+    """Say whether a path exists, letting an error such as a permission error through.
+
+    `Path.exists` returns False for any `OSError` from Python 3.14 on, but only for a missing
+    path before that, so a folder that cannot be searched reads as missing on 3.14 and raises
+    on 3.12 and 3.13. Statting the path here gives every version the same behavior, and the
+    backup folder is refused before the question, whichever version runs the command.
+
+    Args:
+        path: The path to look at.
+
+    Returns:
+        bool: False when the path, or a folder in its path, is missing or is a file; True
+            when it can be stat'ed.
+
+    Raises:
+        OSError: For any other file-system error, such as a ``PermissionError``.
+    """
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _cannot_check(backup_dir: Path, error: OSError) -> CleanupRefusedError:
+    """Build the refusal for a backup folder that a file-system error kept from being checked.
+
+    Args:
+        backup_dir: The backup folder.
+        error: The file-system error.
+
+    Returns:
+        CleanupRefusedError: The refusal, naming the folder and the error.
+    """
+    return CleanupRefusedError(f"The backup folder cannot be checked: {backup_dir}: {error}")
 
 
 def _sha256(path: Path) -> str:
