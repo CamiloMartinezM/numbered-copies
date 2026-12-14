@@ -85,10 +85,10 @@ class GroupOutcome:
     Attributes:
         group: The group's relative path.
         status: ``"done"``; ``"skipped"`` when anything goes wrong before the group's first
-            deletion (a file changed after the check or cannot be deleted or renamed, a backup
-            fails or differs), so no file of the group was deleted and the run continues; or
-            ``"stopped"`` when something goes wrong after the first deletion, which also ends
-            the run.
+            deletion (a file changed after the check or after its backup, or cannot be deleted
+            or renamed, or a backup fails or differs), so no file of the group was deleted and
+            the run continues; or ``"stopped"`` when something goes wrong after the first
+            deletion, which also ends the run.
         detail: A short explanation.
         actions: The backups, deletions, and renames performed, as recorded in the manifest.
             A skipped group keeps the backups it had made.
@@ -244,12 +244,12 @@ def apply_cleanup(
     For each group: verify every copy against the check and that the group's files can be
     deleted and renamed (a writable folder on POSIX; on Windows, files that are not read-only
     and not held open by another program), back up every copy (the kept one too) and verify
-    the backups, delete the others from the highest number down (verifying each right before
-    deleting it), give the kept copy the plain name, and verify the result. Any problem before
-    the first deletion, a file-system error included, skips the group and the run continues;
-    any problem after it stops the run. The manifest is written as soon as the backup folder
-    exists and rewritten after each group. An interruption such as Ctrl+C is recorded and then
-    re-raised.
+    the backups, verify every copy again, delete the others from the highest number down
+    (verifying each right before deleting it), give the kept copy the plain name, and verify
+    the result. Any problem before the first deletion, a file-system error included, skips the
+    group and the run continues; any problem after it stops the run. The manifest is written as
+    soon as the backup folder exists and rewritten after each group. An interruption such as
+    Ctrl+C is recorded and then re-raised.
 
     The backup folder is reserved for this run before anything is written into it: a missing
     folder is created exclusively, and a folder that exists is claimed by creating its
@@ -448,7 +448,13 @@ def _clean_group(
             }
         )
 
-    # 3. Delete from the highest number down, each verified right before it goes.
+    # 3. Every copy, the kept one too, must still be what the check saw, now that it is backed up.
+    for number, copy in group.copies.items():
+        if not _matches(copy, hashes[number]):
+            detail = f"{copy.path.name} changed after its backup; nothing deleted"
+            return GroupOutcome(name, "skipped", detail, actions)
+
+    # 4. Delete from the highest number down, each verified right before it goes.
     for copy in planned.delete:
         if not _matches(copy, hashes[copy.number]):
             detail = f"{copy.path.name} changed before its deletion"
@@ -458,7 +464,7 @@ def _clean_group(
         os.remove(copy.path)
         actions.append({"action": "delete", "path": str(copy.path), "sha256": hashes[copy.number]})
 
-    # 4. Give the kept copy the plain name, wherever a sync client may have moved it.
+    # 5. Give the kept copy the plain name, wherever a sync client may have moved it.
     found = _find_by_hash(planned, kept_sha)
     if found is None:
         return GroupOutcome(name, "stopped", "the kept copy is no longer found", actions)
@@ -489,7 +495,7 @@ def _clean_group(
             {"action": action, "from": str(found), "to": str(planned.target), "sha256": kept_sha}
         )
 
-    # 5. The plain name must now hold the kept copy.
+    # 6. The plain name must now hold the kept copy.
     if _sha256(planned.target) != kept_sha:
         return GroupOutcome(
             name, "stopped", "the plain file does not match the kept copy", actions

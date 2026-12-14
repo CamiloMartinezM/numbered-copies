@@ -787,17 +787,22 @@ def test_backup_that_differs_skips_its_group_before_any_deletion(
     assert [a["action"] for a in outcomes[0].actions] == ["backup"]
 
 
-def test_copy_changed_before_the_first_deletion_skips_its_group(
-    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "edited",
+    [0, 1, 2],
+    ids=["the plain file", "another copy", "the kept copy"],
+)
+def test_copy_edited_after_its_backup_skips_its_group_before_any_deletion(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: int
 ) -> None:
-    """The re-check right before the first deletion skips the group when nothing is deleted yet."""
+    """A copy that changes right after its backup, the kept copy included, deletes nothing."""
     paths = _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
     real_copy = shutil.copy2
 
-    def copy_then_edit_the_first_file_to_delete(src: Path, dst: Path) -> object:
-        """Copy for real; once the last backup is made, edit copy 1, which is deleted first.
+    def copy_then_edit_the_copy(src: Path, dst: Path) -> object:
+        """Copy for real, then edit the file that was just backed up, like an editor or a client.
 
         Args:
             src: File to copy.
@@ -807,17 +812,18 @@ def test_copy_changed_before_the_first_deletion_skips_its_group(
             object: What `shutil.copy2` returns.
         """
         result = real_copy(src, dst)
-        if src == paths[0]:
-            paths[1].write_text("edited while the backups were made", encoding="utf-8")
+        if src == paths[edited]:
+            src.write_text("edited after its backup", encoding="utf-8")
         return result
 
-    monkeypatch.setattr(shutil, "copy2", copy_then_edit_the_first_file_to_delete)
+    monkeypatch.setattr(shutil, "copy2", copy_then_edit_the_copy)
 
     outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
     assert [o.status for o in outcomes] == ["skipped", "done"]
-    assert outcomes[0].detail == "a (1).md changed before its deletion; nothing deleted"
+    assert outcomes[0].detail == f"{paths[edited].name} changed after its backup; nothing deleted"
     assert all(p.exists() for p in paths)
+    assert paths[edited].read_text(encoding="utf-8") == "edited after its backup"
     assert [a["action"] for a in outcomes[0].actions] == ["backup"] * 3
 
 
