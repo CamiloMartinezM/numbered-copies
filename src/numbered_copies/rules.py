@@ -68,6 +68,12 @@ ACCEPTABLE_RULES = frozenset({2, 3, 4, 5, 6, 7})
 # fingerprint is ignored, and the path needs at least one character that is not whitespace.
 _ACCEPT_ENTRY = re.compile(r"^\s*(?P<fingerprint>[0-9a-f]{16}) {2}(?P<path>.*\S.*)$")
 
+# The characters `str.splitlines()` ends a line at. The accept file's lines end only at a line
+# feed, but an editor or another program may split at these too, so `write_flagged` never writes
+# one: in a comment it shows an escape such as ``\u2028`` instead, and a group whose path holds
+# one gets no entry.
+_LINE_END_CHARS = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -284,6 +290,10 @@ def read_accept_file(path: Path) -> dict[str, str]:
     Whitespace before the fingerprint, blank lines, and lines starting with ``#`` (after
     optional whitespace) are ignored.
 
+    A line ends only at a line feed, and a carriage return right before it is dropped, so a file
+    saved with Windows line ends reads the same. Any other character that `str.splitlines()`
+    would end a line at, such as U+2028, belongs to its line, so a comment cannot end early.
+
     Args:
         path: The accept file.
 
@@ -291,11 +301,13 @@ def read_accept_file(path: Path) -> dict[str, str]:
         dict[str, str]: Relative path of each accepted group mapped to its reviewed fingerprint.
 
     Raises:
-        ValueError: If a line is neither a comment nor a fingerprint followed by a path.
+        ValueError: If a line is neither a comment nor a fingerprint followed by a path, or the
+            file is not UTF-8.
         OSError: If the file cannot be opened or read.
     """
     entries = {}
-    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    content = path.read_bytes().decode("utf-8-sig")
+    lines = [line.removesuffix("\r") for line in content.split("\n")]
     for number, line in enumerate(lines, start=1):
         text = line.strip()
         if not text or text.startswith("#"):
@@ -311,12 +323,19 @@ def read_accept_file(path: Path) -> dict[str, str]:
 
 
 def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
-    """Write every flagged group as a commented-out accept entry, after a comment saying why.
+    r"""Write every flagged group as a commented-out accept entry, after a comment saying why.
 
     Accepting is opt-in: the user removes the ``# `` in front of the entries of the groups
     they reviewed. Each entry carries the group's fingerprint, so an acceptance lapses if the
     group changes afterwards. A group that fails rule 9 cannot be accepted, so it is written
     as comments only, with its reasons and a note, and has no entry.
+
+    Nothing written ends a line except the line feed that does. A character that
+    `str.splitlines()` would end a line at, such as U+2028, can occur in a path or in a reason
+    that quotes a file name, and could start a line that reads as an entry nobody uncommented.
+    In comments such a character is replaced with a visible escape (``\u2028``), and a group
+    whose path holds one has no entry either, because an entry could not name it exactly; it is
+    written as comments only, with a note, like a group that fails rule 9.
 
     Args:
         report: The folder report.
@@ -324,7 +343,8 @@ def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
 
     Returns:
         tuple[int, int]: Number of flagged groups written, and how many of them cannot be
-            accepted because they fail rule 9.
+            accepted because they fail rule 9. A group without an entry because of a line-end
+            character in its path is not counted in the second number.
 
     Raises:
         OSError: If the file cannot be written.
@@ -332,7 +352,7 @@ def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     lines = [
         "# Groups flagged red by `numbered-copies check` in:",
-        f"# {report.scan.root}",
+        f"# {_escape_line_ends(str(report.scan.root))}",
         "# Every entry starts commented out. To accept a group you have reviewed, remove the",
         '# "# " in front of its entry, then pass this file to `clean --accept`, which then',
         "# keeps (max) for that group. An entry lapses if the group's files change.",
@@ -343,12 +363,18 @@ def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
     ]
     for group in flagged:
         reasons = [f"rule {r.rule}: {r.detail}" for r in group.results if r.status is Status.RED]
-        lines.append("# " + "; ".join(reasons))
+        lines.append("# " + _escape_line_ends("; ".join(reasons)))
         relative = group.group.relative_to(report.scan.root)
-        if group.acceptable:
-            lines.append(f"# {fingerprint(group.contents)}  {relative}")
+        shown = _escape_line_ends(relative)
+        if not group.acceptable:
+            lines.append(f"# cannot be accepted (rule 9), so it has no entry: {shown}")
+        elif shown != relative:
+            lines.append(
+                "# cannot be accepted through this file (its path holds a character that ends "
+                f"a line, shown escaped), so it has no entry: {shown}"
+            )
         else:
-            lines.append(f"# cannot be accepted (rule 9), so it has no entry: {relative}")
+            lines.append(f"# {fingerprint(group.contents)}  {relative}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return len(flagged), sum(not group.acceptable for group in flagged)
 
@@ -377,6 +403,19 @@ def format_time(mtime_ns: int) -> str:
         return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
     except (OSError, OverflowError, ValueError):
         return moment.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _escape_line_ends(text: str) -> str:
+    r"""Replace every character that ends a line with its visible escape.
+
+    Args:
+        text: Text for a comment of the flagged file, such as a path.
+
+    Returns:
+        str: `text` with each such character shown as ``\n``, ``\x85``, ``\u2028`` and so on;
+            `text` itself when it holds none.
+    """
+    return _LINE_END_CHARS.sub(lambda match: match[0].encode("unicode_escape").decode(), text)
 
 
 def _ladder_rule(group: Group) -> RuleResult:

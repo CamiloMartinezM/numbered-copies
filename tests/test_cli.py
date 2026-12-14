@@ -381,27 +381,27 @@ def test_an_accept_file_that_cannot_be_opened_exits_2(
     _ladder(root, "a.md", ["a\n", "a\nb\n"])
     accept = tmp_path / "accept.txt"
     accept.write_text("# nothing accepted\n", encoding="utf-8")
-    real_read_text = Path.read_text
+    real_read_bytes = Path.read_bytes
 
-    def read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+    def read_bytes(self: Path, *args: Any, **kwargs: Any) -> bytes:
         """Fail to open the accept file, as a permission or sharing problem would.
 
         Args:
             self: The path being read.
-            *args: Passed on to `Path.read_text`.
-            **kwargs: Passed on to `Path.read_text`.
+            *args: Passed on to `Path.read_bytes`.
+            **kwargs: Passed on to `Path.read_bytes`.
 
         Returns:
-            str: What `Path.read_text` returns for any other file.
+            bytes: What `Path.read_bytes` returns for any other file.
 
         Raises:
             PermissionError: For the accept file.
         """
         if self == accept:
             raise PermissionError(13, "Permission denied", str(accept))
-        return real_read_text(self, *args, **kwargs)
+        return real_read_bytes(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
 
     code = _run(command, root, "--accept", accept)
 
@@ -551,6 +551,23 @@ def test_accept_file_round_trip_for_names_with_a_leading_space(
 
     assert code == 1  # accepted: the red rule 3 counts as yellow
     assert "match no group" not in capsys.readouterr().out
+
+
+def test_flagged_file_for_a_name_with_a_line_separator_is_readable_and_accepts_nothing(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The file written for such a name is not rejected as unreadable; `clean` still refuses."""
+    _ladder(root, f"a{chr(0x2028)}b.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    _run("check", root, "--write-flagged", flagged)
+    capsys.readouterr()
+
+    code = _run("clean", root, "--accept", flagged)
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "Cannot use the accept file" not in out
+    assert "flagged" in out
 
 
 def test_check_write_flagged_says_which_groups_cannot_be_accepted(

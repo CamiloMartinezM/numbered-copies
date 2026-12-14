@@ -2,12 +2,14 @@
 
 import os
 import re
+import sys
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from numbered_copies import copies
+from numbered_copies.cleanup import plan_cleanup
 from numbered_copies.copies import FileContent, Group, read_content, scan_folder
 from numbered_copies.rules import (
     FolderReport,
@@ -23,6 +25,29 @@ from numbered_copies.rules import (
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 GROWING: dict[int, tuple[str | bytes, int]] = {0: ("a\n", 0), 1: ("a\nb\n", 10)}  # a clear group
+FLAGGED: dict[int, tuple[str | bytes, int]] = {0: ("longer text", 0), 1: ("short", 10)}  # rule 3
+
+# U+2028: `str.splitlines()` ends a line here, and a Windows file name may hold it.
+LINE_SEPARATOR = chr(0x2028)
+
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows file names cannot hold these characters"
+)
+# Characters that `str.splitlines()` ends a line at, each with the visible escape that
+# `write_flagged` writes instead. Windows file names may hold the first three; Linux and macOS
+# names hold all of them.
+LINE_ENDS = [
+    pytest.param("\x85", r"\x85", id="next-line"),
+    pytest.param(LINE_SEPARATOR, r"\u2028", id="line-separator"),
+    pytest.param(chr(0x2029), r"\u2029", id="paragraph-separator"),
+    pytest.param("\n", r"\n", marks=posix_only, id="line-feed"),
+    pytest.param("\r", r"\r", marks=posix_only, id="carriage-return"),
+    pytest.param("\v", r"\x0b", marks=posix_only, id="vertical-tab"),
+    pytest.param("\f", r"\x0c", marks=posix_only, id="form-feed"),
+    pytest.param("\x1c", r"\x1c", marks=posix_only, id="file-separator"),
+    pytest.param("\x1d", r"\x1d", marks=posix_only, id="group-separator"),
+    pytest.param("\x1e", r"\x1e", marks=posix_only, id="record-separator"),
+]
 
 
 def test_clear_group_all_green(tmp_path: Path) -> None:
@@ -674,6 +699,81 @@ def test_write_flagged_writes_rule_9_groups_as_comments_only(tmp_path: Path) -> 
     assert read_accept_file(flagged_file) == {"bad.md": fingerprint(bad.contents)}
 
 
+def test_a_line_end_in_a_file_name_cannot_smuggle_an_entry_into_the_flagged_file(
+    tmp_path: Path,
+) -> None:
+    """A name that holds a line separator and then another group's entry accepts nothing."""
+    fp = _reviewed_fingerprint(tmp_path)
+    _ladder(tmp_path, f"y{LINE_SEPARATOR}{fp}  x.md", FLAGGED)
+    flagged_file = tmp_path / "flagged.txt"
+
+    write_flagged(check_folder(scan_folder(tmp_path)), flagged_file)
+    accepted = read_accept_file(flagged_file)
+
+    assert accepted == {}
+    planned, left_out = plan_cleanup(
+        check_folder(scan_folder(tmp_path), accepted=accepted), skip_flagged=True
+    )
+    assert planned == []
+    assert len(left_out) == 2
+
+
+def test_a_line_end_in_a_name_a_reason_quotes_cannot_smuggle_an_entry(tmp_path: Path) -> None:
+    """The red results written above a group are comments whatever the names in them hold."""
+    fp = _reviewed_fingerprint(tmp_path / "reviewed")
+    scanned = tmp_path / "scanned"
+    _ladder(scanned, f"a{LINE_SEPARATOR}{fp}  x.md", GROWING)
+    _ladder(scanned, f"A{LINE_SEPARATOR}{fp}  x.md", {2: ("a\nb\nc\n", 20)})
+    report = check_folder(scan_folder(scanned))
+    flagged_file = tmp_path / "flagged.txt"
+
+    counts = write_flagged(report, flagged_file)
+    text = flagged_file.read_text(encoding="utf-8")
+
+    assert counts == (1, 0)
+    assert "spellings differ" in text
+    assert text.splitlines() == text.removesuffix("\n").split("\n")
+    assert read_accept_file(flagged_file) == {}
+
+
+def test_a_line_end_in_the_scanned_folders_path_cannot_smuggle_an_entry(tmp_path: Path) -> None:
+    """The scanned folder's path, which heads the file, is a comment whatever it holds."""
+    fp = _reviewed_fingerprint(tmp_path / "reviewed")
+    scanned = tmp_path / f"sync{LINE_SEPARATOR}{fp}  x.md"
+    _ladder(scanned, "x.md", FLAGGED)
+    flagged_file = tmp_path / "flagged.txt"
+
+    write_flagged(check_folder(scan_folder(scanned)), flagged_file)
+    text = flagged_file.read_text(encoding="utf-8")
+
+    assert r"sync\u2028" in text
+    assert text.splitlines() == text.removesuffix("\n").split("\n")
+    assert read_accept_file(flagged_file) == {}
+
+
+@pytest.mark.parametrize(("char", "escape"), LINE_ENDS)
+def test_write_flagged_writes_a_group_with_a_line_end_in_its_path_as_comments_only(
+    tmp_path: Path, char: str, escape: str
+) -> None:
+    """Such a group has no entry to uncomment, whichever character ends the line."""
+    _ladder(tmp_path, "bad.md", FLAGGED)
+    _ladder(tmp_path / f"dir{char}name", "bad.md", FLAGGED)
+    report = check_folder(scan_folder(tmp_path))
+    flagged_file = tmp_path / "flagged.txt"
+
+    counts = write_flagged(report, flagged_file)
+    text = flagged_file.read_text(encoding="utf-8")
+    unedited = read_accept_file(flagged_file)
+    flagged_file.write_text(re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", "", text), encoding="utf-8")
+
+    plain = next(g for g in report.groups if g.group.relative_to(tmp_path) == "bad.md")
+    assert counts == (2, 0)
+    assert text.splitlines() == text.removesuffix("\n").split("\n")
+    assert re.search(rf"cannot be accepted.*dir{re.escape(escape)}name/bad\.md", text)
+    assert unedited == {}
+    assert read_accept_file(flagged_file) == {"bad.md": fingerprint(plain.contents)}
+
+
 def test_hand_written_entry_does_not_accept_a_group_that_fails_rule_9(tmp_path: Path) -> None:
     """An entry typed in for a group that fails rule 9 leaves it unaccepted, flagged, and named."""
     _ladder(tmp_path, "e.md", {0: ("", 0), 1: ("", 10)})
@@ -728,6 +828,7 @@ def test_accept_file_keeps_paths_exactly_as_written(tmp_path: Path) -> None:
         f"# comment\n\n   # indented comment\n{fp}  docs/ends with space.md \n"
         f"{fp}   lead.md\n {fp}  docs/a.md\n\t{fp}  sub\\b.md\r\n",
         encoding="utf-8",
+        newline="",
     )
 
     assert read_accept_file(accept_file) == {
@@ -736,6 +837,27 @@ def test_accept_file_keeps_paths_exactly_as_written(tmp_path: Path) -> None:
         "docs/a.md": fp,
         "sub/b.md": fp,
     }
+
+
+def test_accept_file_reads_windows_line_ends(tmp_path: Path) -> None:
+    r"""A file saved with `\r\n` line ends gives the same paths as one with `\n`."""
+    fp = "0123456789abcdef"
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_bytes(f"# comment\r\n\r\n{fp}  docs/a.md\r\n{fp}  b.md \r\n".encode())
+
+    assert read_accept_file(accept_file) == {"docs/a.md": fp, "b.md ": fp}
+
+
+def test_accept_file_lines_end_only_at_a_line_feed(tmp_path: Path) -> None:
+    """The other characters `str.splitlines()` ends a line at stay inside their line."""
+    fp = "0123456789abcdef"
+    other_line_ends = "\r\v\f\x1c\x1d\x1e\x85" + LINE_SEPARATOR + chr(0x2029)
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_bytes(
+        f"# note{other_line_ends}{fp}  x.md\n{fp}  y.md\n# {other_line_ends}\n".encode()
+    )
+
+    assert read_accept_file(accept_file) == {"y.md": fp}
 
 
 @pytest.mark.parametrize(
@@ -850,6 +972,19 @@ def _ladder(folder: Path, name: str, copies: dict[int, tuple[str | bytes, int]])
             path.write_text(content, encoding="utf-8", newline="")
         mtime = T0 + seconds * 10**9
         os.utime(path, ns=(mtime, mtime))
+
+
+def _reviewed_fingerprint(folder: Path) -> str:
+    """Create the flagged group ``x.md`` and return the fingerprint a review of it records.
+
+    Args:
+        folder: Folder to create the group in.
+
+    Returns:
+        str: The group's fingerprint.
+    """
+    _ladder(folder, "x.md", FLAGGED)
+    return fingerprint(check_folder(scan_folder(folder)).groups[0].contents)
 
 
 def _group(folder: Path, name: str = "a.md") -> Group:
