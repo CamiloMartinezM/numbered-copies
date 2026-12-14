@@ -12,7 +12,7 @@ from cyclopts import CycloptsError
 from rich.console import Console, ConsoleDimensions
 from rich.prompt import Confirm
 
-from numbered_copies import cli, copies
+from numbered_copies import cleanup, cli, copies
 from numbered_copies.cli import app
 from numbered_copies.copies import ScanResult, scan_folder
 from numbered_copies.rules import check_folder, fingerprint, format_time
@@ -845,6 +845,40 @@ def test_clean_asks_and_cleans_with_a_usable_backup_folder(
     assert len(questions) == 1
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
     assert (backup / "manifest.json").is_file()
+
+
+def test_clean_exits_2_when_another_run_takes_the_backup_folder_first(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A run that loses the race for the backup folder is refused with exit 2, changing nothing."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    real_check = cleanup.check_backup_dir
+
+    def check_then_let_another_run_reserve(root: Path, backup_dir: Path) -> None:
+        """Check for real, then reserve the folder as another run would.
+
+        Args:
+            root: The scanned folder.
+            backup_dir: The backup folder.
+        """
+        real_check(root, backup_dir)
+        backup_dir.mkdir()
+        (backup_dir / "manifest.json").write_text("{}", encoding="utf-8")
+
+    # Only `apply_cleanup` looks the check up in `cleanup`; the command's own check is untouched.
+    monkeypatch.setattr(cleanup, "check_backup_dir", check_then_let_another_run_reserve)
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "inusebyanotherrun" in out
+    assert all(p.exists() for p in paths)
+    assert [p.name for p in backup.iterdir()] == ["manifest.json"]
 
 
 def test_clean_refuses_red_exit_2(root: Path, tmp_path: Path) -> None:

@@ -3,7 +3,8 @@
 Every file the cleanup removes is first copied into the ``files`` folder of a backup folder
 outside the scanned folder, keeping its path relative to the scanned folder, and every action is
 recorded in the backup folder's ``manifest.json``. The manifest and its temporary file stay at
-the top of the backup folder, where no scanned file's name can reach them. Each file is checked
+the top of the backup folder, where no scanned file's name can reach them. A run reserves its
+backup folder before it writes anything into it, so two runs never share one. Each file is checked
 against the size, time, and SHA-256 that `check` recorded right before it is touched, so a sync
 client that edits or renumbers files during the run makes the cleanup skip the group, or stop the
 run once a file of it was deleted, instead of deleting the wrong file.
@@ -48,6 +49,9 @@ _HASH_CHUNK = 1024 * 1024
 # The backups live in this folder of the backup folder, apart from the manifest and its
 # temporary file, so no scanned file's name can collide with them.
 _BACKUP_FILES = "files"
+
+# The manifest at the top of the backup folder. A run also reserves the folder by creating it.
+_MANIFEST = "manifest.json"
 
 # Win32 values for the probe in `_windows_delete_error`.
 _DELETE = 0x0001_0000
@@ -170,10 +174,17 @@ def default_backup_dir(root: Path, now: datetime) -> Path:
         now: When the cleanup starts.
 
     Returns:
-        Path: ``~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>``.
+        Path: ``~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>``, with ``-2``,
+            ``-3``, ... added to the name when a run started in the same second already took it.
     """
     name = root.resolve().name or "root"
-    return Path.home() / "numbered-copies-backups" / f"{name}-{now:%Y%m%d-%H%M%S}"
+    taken = Path.home() / "numbered-copies-backups" / f"{name}-{now:%Y%m%d-%H%M%S}"
+    backup_dir = taken
+    suffix = 2
+    while backup_dir.exists():
+        backup_dir = taken.with_name(f"{taken.name}-{suffix}")
+        suffix += 1
+    return backup_dir
 
 
 def check_backup_dir(root: Path, backup_dir: Path) -> None:
@@ -218,25 +229,32 @@ def apply_cleanup(
     exists and rewritten after each group. An interruption such as Ctrl+C is recorded and then
     re-raised.
 
+    The backup folder is reserved for this run before anything is written into it: a missing
+    folder is created exclusively, and a folder that exists is claimed by creating its
+    ``manifest.json`` exclusively. A run that loses either race to another run is refused.
+
     Args:
         plan: Groups from `plan_cleanup`.
         root: The scanned folder; backups keep paths relative to it.
         backup_dir: Empty or missing folder outside `root` for backups and the manifest. The
-            backups go to its ``files`` folder, and the manifest to its top.
+            backups go to its ``files`` folder, and the manifest to its top. No other run may
+            use it.
         on_group: Called with each group's outcome, for progress output.
 
     Returns:
         list[GroupOutcome]: One outcome per group handled, in plan order.
 
     Raises:
-        CleanupRefusedError: If `check_backup_dir` refuses `backup_dir`.
+        CleanupRefusedError: If `check_backup_dir` refuses `backup_dir`, or another run
+            reserves it first.
         KeyboardInterrupt: If the run is interrupted, for example with Ctrl+C. The group in
             progress is first recorded in the manifest as ``"stopped"`` with the detail
             ``"interrupted"``. Any other exception that is not an ``OSError`` is recorded and
             re-raised the same way.
     """
+    existed = backup_dir.exists()
     check_backup_dir(root, backup_dir)
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    _reserve_backup_dir(backup_dir, existed=existed)
 
     recorded: list[dict[str, object]] = []
     manifest: dict[str, object] = {
@@ -301,6 +319,33 @@ def _flagged_refusal(flagged: list[GroupReport]) -> str:
         f"{message}. Review {'them' if count != 1 else 'it'}, then accept reviewed groups with "
         "--accept or leave flagged groups out with --skip-flagged."
     )
+
+
+def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
+    """Reserve the backup folder for this run, so that no other run writes into it.
+
+    A folder that was missing is created with ``mkdir`` and no ``exist_ok``, so only one run
+    creates it. Either way the run then creates ``manifest.json`` exclusively, which settles
+    two runs that both found the folder empty. `_write_manifest` replaces that empty file at
+    once, and may replace the manifest again whenever the run needs to.
+
+    Args:
+        backup_dir: The backup folder.
+        existed: Whether the folder existed when `check_backup_dir` was called; the folder is
+            created only when it did not.
+
+    Raises:
+        CleanupRefusedError: If the folder, or its ``manifest.json``, is already there because
+            another run was first.
+    """
+    try:
+        if not existed:
+            backup_dir.mkdir(parents=True)
+        (backup_dir / _MANIFEST).touch(exist_ok=False)
+    except FileExistsError as error:
+        raise CleanupRefusedError(
+            f"The backup folder is in use by another run: {backup_dir}"
+        ) from error
 
 
 def _clean_group(
@@ -606,7 +651,7 @@ def _write_manifest(backup_dir: Path, manifest: dict[str, object]) -> None:
         backup_dir: The backup folder.
         manifest: The manifest to write.
     """
-    path = backup_dir / "manifest.json"
+    path = backup_dir / _MANIFEST
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(temporary, path)

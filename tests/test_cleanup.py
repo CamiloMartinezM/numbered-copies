@@ -7,16 +7,20 @@ import re
 import shutil
 import stat
 import sys
+import threading
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
 import pytest
 
+from numbered_copies import cleanup
 from numbered_copies.cleanup import (
     CleanupRefusedError,
     apply_cleanup,
+    check_backup_dir,
     default_backup_dir,
     plan_cleanup,
 )
@@ -40,6 +44,15 @@ def root(tmp_path: Path) -> Path:
     """A scanned folder kept apart from the backup folders the tests create."""
     folder = tmp_path / "synced"
     folder.mkdir()
+    return folder
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A home folder inside `tmp_path`, so the default backup folders never touch the real one."""
+    folder = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(folder))  # POSIX
+    monkeypatch.setenv("USERPROFILE", str(folder))  # Windows
     return folder
 
 
@@ -174,11 +187,29 @@ def test_plan_orders_deletions_high_to_low(root: Path) -> None:
     assert planned.target == root / "a.md"
 
 
-def test_default_backup_dir_is_outside_and_timestamped(root: Path) -> None:
+def test_default_backup_dir_is_outside_and_timestamped(root: Path, home: Path) -> None:
     """The default backup folder lives under the home folder and carries the folder name."""
     backup = default_backup_dir(root, datetime(2026, 11, 30, 14, 5, 9, tzinfo=UTC))
 
-    assert backup == Path.home() / "numbered-copies-backups" / "synced-20261130-140509"
+    assert backup == home / "numbered-copies-backups" / "synced-20261130-140509"
+
+
+def test_default_backup_dir_adds_a_suffix_when_the_name_is_taken(root: Path, home: Path) -> None:
+    """Runs started in the same second get `-2`, `-3`, ... instead of one shared folder."""
+    now = datetime(2026, 11, 30, 14, 5, 9, tzinfo=UTC)
+    names = []
+
+    for _attempt in range(3):
+        backup = default_backup_dir(root, now)
+        backup.mkdir(parents=True)
+        names.append(backup.name)
+
+    assert names == [
+        "synced-20261130-140509",
+        "synced-20261130-140509-2",
+        "synced-20261130-140509-3",
+    ]
+    assert backup.parent == home / "numbered-copies-backups"
 
 
 def test_apply_keeps_max_under_plain_name_and_backs_up_every_copy(
@@ -336,6 +367,108 @@ def test_backup_dir_that_is_a_file_is_refused(root: Path, tmp_path: Path) -> Non
 
     assert all(p.exists() for p in paths)
     assert not_a_folder.read_text(encoding="utf-8") == "x"
+
+
+@pytest.mark.parametrize(
+    ("existing", "other_run_writes_manifest"),
+    [(False, False), (False, True), (True, True)],
+    ids=["missing folder appears", "missing folder reserved", "empty folder claimed"],
+)
+def test_run_that_loses_the_race_for_the_backup_folder_is_refused(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    existing: bool,
+    other_run_writes_manifest: bool,
+) -> None:
+    """Another run takes the folder after the check: this run is refused and copies nothing."""
+    paths = _ladder(root, "a.md", _growing(3))
+    backup = tmp_path / "backup"
+    if existing:
+        backup.mkdir()
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+
+    def other_run_reserves() -> None:
+        """Take the backup folder, as a second run that passed the check first would."""
+        backup.mkdir(exist_ok=True)
+        if other_run_writes_manifest:
+            (backup / "manifest.json").write_text('{"other": "run"}', encoding="utf-8")
+
+    _after_backup_check(monkeypatch, other_run_reserves)
+
+    with pytest.raises(CleanupRefusedError, match="in use by another run"):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert all(p.exists() for p in paths)
+    assert not (backup / "files").exists()
+    if other_run_writes_manifest:
+        assert (backup / "manifest.json").read_text(encoding="utf-8") == '{"other": "run"}'
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["missing folder", "empty folder"])
+def test_of_two_runs_given_one_backup_folder_exactly_one_goes_ahead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, existing: bool
+) -> None:
+    """Two runs that both pass the check before either reserves do not overwrite each other."""
+    roots = [tmp_path / "one", tmp_path / "two"]
+    plans = []
+    for folder in roots:
+        _ladder(folder, "a.md", _growing(2, prefix=folder.name))
+        plans.append(plan_cleanup(_check(folder), skip_flagged=False)[0])
+    backup = tmp_path / "backup"
+    if existing:
+        backup.mkdir()
+    both_checked = threading.Barrier(2, timeout=30)
+
+    def check_then_wait(root: Path, backup_dir: Path) -> None:
+        """Check the backup folder for real, then wait until the other run has checked too.
+
+        Args:
+            root: The scanned folder.
+            backup_dir: The backup folder.
+        """
+        check_backup_dir(root, backup_dir)
+        both_checked.wait()
+
+    monkeypatch.setattr(cleanup, "check_backup_dir", check_then_wait)
+
+    def run(index: int) -> list[cleanup.GroupOutcome] | CleanupRefusedError:
+        """Clean one scanned folder into the shared backup folder.
+
+        Args:
+            index: Which of the two runs.
+
+        Returns:
+            list[cleanup.GroupOutcome] | CleanupRefusedError: The outcomes, or the refusal.
+        """
+        try:
+            return apply_cleanup(plans[index], root=roots[index], backup_dir=backup)
+        except CleanupRefusedError as refusal:
+            return refusal
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(run, [0, 1]))
+
+    refusals = [r for r in results if isinstance(r, CleanupRefusedError)]
+    finished = [r for r in results if not isinstance(r, CleanupRefusedError)]
+    assert len(refusals) == 1
+    assert "in use by another run" in str(refusals[0])
+    assert [[o.status for o in outcomes] for outcomes in finished] == [["done"]]
+    winner = results.index(finished[0])
+    assert sorted(p.name for p in roots[winner].iterdir()) == ["a.md"]
+    assert sorted(p.name for p in roots[1 - winner].iterdir()) == ["a (1).md", "a.md"]
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["root"] == str(roots[winner])
+    backups = [
+        action
+        for group in manifest["groups"]
+        for action in group["actions"]
+        if action["action"] == "backup"
+    ]
+    assert len(backups) == 2
+    for action in backups:
+        assert _sha(Path(action["backup"])) == action["sha256"]
 
 
 def test_apply_skips_group_changed_since_check(root: Path, tmp_path: Path) -> None:
@@ -1018,6 +1151,32 @@ def _after_deleting(
 
     monkeypatch.setattr(os, "remove", remove_then_react)
     return ran
+
+
+def _after_backup_check(monkeypatch: pytest.MonkeyPatch, action: Callable[[], object]) -> None:
+    """Run `action` once, right after `apply_cleanup` has checked the backup folder.
+
+    That is the gap in which a second run can pass the same check and take the folder.
+
+    Args:
+        monkeypatch: Fixture that wraps `check_backup_dir` for the test.
+        action: What the second run does in the gap.
+    """
+    ran: list[bool] = []
+
+    def check_then_react(root: Path, backup_dir: Path) -> None:
+        """Check the backup folder for real, then let the second run act, the first time only.
+
+        Args:
+            root: The scanned folder.
+            backup_dir: The backup folder.
+        """
+        check_backup_dir(root, backup_dir)
+        if not ran:
+            ran.append(True)
+            action()
+
+    monkeypatch.setattr(cleanup, "check_backup_dir", check_then_react)
 
 
 def _growing(count: int, prefix: str = "line") -> list[str]:

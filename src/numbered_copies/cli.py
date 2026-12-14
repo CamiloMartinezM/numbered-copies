@@ -210,7 +210,8 @@ def clean(
         apply: Actually back up, delete, and rename files.
         yes: Do not ask for confirmation before applying.
         backup_dir: Empty folder outside FOLDER for the backups (in its files folder) and the
-            manifest (at its top); defaults to ~/numbered-copies-backups/<folder name>-<time>.
+            manifest (at its top); defaults to ~/numbered-copies-backups/<folder name>-<time>, with
+            -2, -3, ... added when that name is taken.
 
     Returns:
         int: 0 when done (or a dry run), 1 when cancelled or a group was skipped, 2 when
