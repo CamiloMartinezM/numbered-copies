@@ -195,8 +195,8 @@ def clean(
     Clear and accepted groups are cleaned; warned groups, and accepted groups inside numbered
     folders, only with --include-warned. Any flagged (red) group stops the cleanup unless
     --skip-flagged leaves flagged groups out.
-    Every copy is first copied into the backup folder, which also receives a manifest of all
-    actions with their SHA-256 hashes.
+    Every copy is first copied into the files folder of the backup folder; the manifest.json at
+    the top of that folder lists all actions with their SHA-256 hashes.
 
     Args:
         folder: Folder to clean.
@@ -209,8 +209,8 @@ def clean(
             groups inside numbered folders.
         apply: Actually back up, delete, and rename files.
         yes: Do not ask for confirmation before applying.
-        backup_dir: Empty folder outside FOLDER for backups and the manifest; defaults to
-            ~/numbered-copies-backups/<folder name>-<time>.
+        backup_dir: Empty folder outside FOLDER for the backups (in its files folder) and the
+            manifest (at its top); defaults to ~/numbered-copies-backups/<folder name>-<time>.
 
     Returns:
         int: 0 when done (or a dry run), 1 when cancelled or a group was skipped, 2 when

@@ -146,10 +146,10 @@ The kept copy is always `(max)`; to keep a different copy, handle that group by 
 `clean` changes nothing without `--apply`, refuses while any group is flagged (unless accepted, or left out with `--skip-flagged`), and asks for confirmation unless `--yes` (end of input at the question counts as "no": it prints "Cancelled; nothing was changed." and exits 1). It cleans clear and accepted groups; warned groups, and accepted groups inside numbered folders, only with `--include-warned`. For each group it:
 
 1. checks that every copy still has the size, modification time and SHA-256 the check recorded, and that its files can be deleted and renamed, and skips the group untouched otherwise (see below);
-2. copies every copy, the kept one too, into the backup folder, keeping relative paths, and verifies each backup's hash;
+2. copies every copy, the kept one too, into the `files` folder of the backup folder, keeping relative paths, and verifies each backup's hash;
 3. deletes the other copies from the highest number down to the plain file, verifying each one right before deleting it;
 4. gives the kept copy the plain name, finding it by hash, under any copy number of the group, if the sync client already renamed or renumbered it;
-5. verifies that the plain name now holds the kept copy, and rewrites `manifest.json` in the backup folder with every action and hash.
+5. verifies that the plain name now holds the kept copy, and rewrites `manifest.json` at the top of the backup folder with every action and hash. Its `backup` paths point into the `files` folder, so no scanned file, not even one named `manifest.json`, can take the manifest's place.
 
 The backup folder defaults to `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`, must lie outside the scanned folder, and must be missing or an empty folder (an existing file is refused). `clean --apply` checks this before it asks for confirmation and exits 2 without changing anything when the folder does not qualify. A group where anything goes wrong before its first deletion is skipped and the run goes on: a file that changed after the check, one that cannot be deleted or renamed, a backup that cannot be made or does not match, or a deletion that fails before anything was deleted. No file of that group was deleted, and the backups it had made stay in the backup folder and in the manifest. The run stops at the first group where something goes wrong after a deletion, because that group is half cleaned. An interrupted run (Ctrl+C) still records the current group's actions in the manifest.
 

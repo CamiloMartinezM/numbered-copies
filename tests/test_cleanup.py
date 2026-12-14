@@ -195,9 +195,9 @@ def test_apply_keeps_max_under_plain_name_and_backs_up_every_copy(
     assert outcome.status == "done"
     assert sorted(p.name for p in (root / "sub").iterdir()) == ["a.md"]
     assert _sha(root / "sub" / "a.md") == originals[kept]
-    assert _sha(backup / "sub" / "a.md") == originals[plain]
-    assert _sha(backup / "sub" / "a (1).md") == originals[first]
-    assert _sha(backup / "sub" / "a (2).md") == originals[kept]
+    assert _sha(backup / "files" / "sub" / "a.md") == originals[plain]
+    assert _sha(backup / "files" / "sub" / "a (1).md") == originals[first]
+    assert _sha(backup / "files" / "sub" / "a (2).md") == originals[kept]
     manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
     (group,) = manifest["groups"]
     assert group["group"] == "sub/a.md"
@@ -210,6 +210,62 @@ def test_apply_keeps_max_under_plain_name_and_backs_up_every_copy(
         "delete",
         "rename",
     ]
+    assert {a["backup"] for a in group["actions"] if a["action"] == "backup"} == {
+        str(backup / "files" / "sub" / name) for name in ("a.md", "a (1).md", "a (2).md")
+    }
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["manifest.json", "manifest.json.tmp", "MANIFEST.JSON"],
+    ids=["manifest", "temporary file", "upper case"],
+)
+def test_top_level_file_named_like_the_manifest_keeps_its_backup(
+    root: Path, tmp_path: Path, name: str
+) -> None:
+    """The manifest never overwrites a backup, whatever the scanned files are called."""
+    plain, _copy = _ladder(root, name, _growing(2))
+    original = plain.read_bytes()
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "done"
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    (group,) = manifest["groups"]
+    (plain_backup,) = [
+        Path(a["backup"])
+        for a in group["actions"]
+        if a["action"] == "backup" and a["path"] == str(plain)
+    ]
+    assert plain_backup.read_bytes() == original
+
+
+def test_every_backup_in_the_manifest_exists_with_its_recorded_hash(
+    root: Path, tmp_path: Path
+) -> None:
+    """After a whole run, each backup action points at a file with the hash it records."""
+    _ladder(root, "manifest.json", _growing(3))
+    _ladder(root, "manifest.json.tmp", _growing(2, prefix="tmp"))
+    _ladder(root / "sub", "a.md", _growing(3, prefix="sub"))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert [o.status for o in outcomes] == ["done"] * 3
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    backups = [
+        action
+        for group in manifest["groups"]
+        for action in group["actions"]
+        if action["action"] == "backup"
+    ]
+    assert len(backups) == 8
+    assert len({action["backup"] for action in backups}) == 8
+    for action in backups:
+        assert _sha(Path(action["backup"])) == action["sha256"]
 
 
 def test_backup_dir_inside_folder_is_refused(root: Path) -> None:
@@ -482,7 +538,7 @@ def test_read_only_kept_copy_skips_group_untouched(root: Path, tmp_path: Path) -
     assert [o.status for o in outcomes] == ["skipped", "done"]
     assert "read-only" in outcomes[0].detail
     assert all(p.exists() for p in locked)
-    assert not (backup / "a.md").exists()
+    assert not (backup / "files" / "a.md").exists()
 
 
 @windows_only
@@ -502,7 +558,7 @@ def test_file_held_open_by_another_program_skips_group_untouched(
     assert [o.status for o in outcomes] == ["skipped", "done"]
     assert "in use by another program" in outcomes[0].detail
     assert all(p.exists() for p in locked)
-    assert not (backup / "a.md").exists()
+    assert not (backup / "files" / "a.md").exists()
     # Once the file is released, the same group is cleaned.
     (again,) = apply_cleanup(planned[:1], root=root, backup_dir=tmp_path / "backup2")
     assert again.status == "done"
@@ -541,7 +597,7 @@ def test_read_only_folder_skips_its_group_before_any_backup(root: Path, tmp_path
     assert [o.status for o in outcomes] == ["skipped", "done"]
     assert "not writable" in outcomes[0].detail
     assert all(p.exists() for p in locked)
-    assert not (backup / "locked").exists()
+    assert not (backup / "files" / "locked").exists()
 
 
 def test_apply_accepts_kept_copy_renamed_by_sync_client(
@@ -901,7 +957,7 @@ def test_accepted_group_with_differing_spellings_is_cleaned(
     assert outcome.status == "done"
     assert [p.name for p in root.iterdir()] == [plain]
     assert (root / plain).read_text(encoding="utf-8") == contents[2]
-    assert sorted(p.name for p in backup.glob("*.md")) == sorted([plain, first, kept])
+    assert sorted(p.name for p in (backup / "files").glob("*.md")) == sorted([plain, first, kept])
 
 
 def test_compound_extension_group_keeps_the_highest_copy_under_the_plain_name(

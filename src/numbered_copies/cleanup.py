@@ -1,10 +1,12 @@
 """Plan and apply a cleanup: keep each group's highest-numbered copy under the plain name.
 
-Every file the cleanup removes is first copied into a backup folder outside the scanned folder,
-and every action is recorded in that folder's ``manifest.json``. Each file is checked against
-the size, time, and SHA-256 that `check` recorded right before it is touched, so a sync client
-that edits or renumbers files during the run makes the cleanup skip the group, or stop the run
-once a file of it was deleted, instead of deleting the wrong file.
+Every file the cleanup removes is first copied into the ``files`` folder of a backup folder
+outside the scanned folder, keeping its path relative to the scanned folder, and every action is
+recorded in the backup folder's ``manifest.json``. The manifest and its temporary file stay at
+the top of the backup folder, where no scanned file's name can reach them. Each file is checked
+against the size, time, and SHA-256 that `check` recorded right before it is touched, so a sync
+client that edits or renumbers files during the run makes the cleanup skip the group, or stop the
+run once a file of it was deleted, instead of deleting the wrong file.
 """
 
 from __future__ import annotations
@@ -42,6 +44,10 @@ __all__ = [
 ]
 
 _HASH_CHUNK = 1024 * 1024
+
+# The backups live in this folder of the backup folder, apart from the manifest and its
+# temporary file, so no scanned file's name can collide with them.
+_BACKUP_FILES = "files"
 
 # Win32 values for the probe in `_windows_delete_error`.
 _DELETE = 0x0001_0000
@@ -215,7 +221,8 @@ def apply_cleanup(
     Args:
         plan: Groups from `plan_cleanup`.
         root: The scanned folder; backups keep paths relative to it.
-        backup_dir: Empty or missing folder outside `root` for backups and the manifest.
+        backup_dir: Empty or missing folder outside `root` for backups and the manifest. The
+            backups go to its ``files`` folder, and the manifest to its top.
         on_group: Called with each group's outcome, for progress output.
 
     Returns:
@@ -333,7 +340,7 @@ def _clean_group(
 
     # 2. Back up every copy, the kept one first, and verify each backup.
     for copy in [planned.keep, *planned.delete]:
-        backup = backup_dir / copy.path.relative_to(root)
+        backup = _backup_path(backup_dir, root, copy.path)
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(copy.path, backup)
         if _sha256(backup) != hashes[copy.number]:
@@ -397,6 +404,24 @@ def _clean_group(
             name, "stopped", "the plain file does not match the kept copy", actions
         )
     return GroupOutcome(name, "done", f"kept ({planned.keep.number})", actions)
+
+
+def _backup_path(backup_dir: Path, root: Path, path: Path) -> Path:
+    """Return where the backup of a scanned file goes.
+
+    Backups sit under ``files`` in the backup folder and keep their paths relative to the scanned
+    folder, so a scanned name such as ``manifest.json`` never reaches the manifest, which stays at
+    the top of the backup folder.
+
+    Args:
+        backup_dir: The backup folder.
+        root: The scanned folder.
+        path: The scanned file to back up.
+
+    Returns:
+        Path: ``<backup_dir>/files/<path relative to root>``.
+    """
+    return backup_dir / _BACKUP_FILES / path.relative_to(root)
 
 
 def _has_deleted(actions: list[dict[str, object]]) -> bool:
