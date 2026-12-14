@@ -470,6 +470,69 @@ def test_first_manifest_that_cannot_be_written_is_refused(
     assert not (backup / "files").exists()
 
 
+@pytest.mark.parametrize("probe", ["exists", "iterdir"])
+def test_check_backup_dir_refuses_a_folder_it_cannot_look_at(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: str
+) -> None:
+    """A file-system error while the check looks at the backup folder is a refusal.
+
+    The stand-ins make `Path.exists` or `Path.iterdir` fail for the folder, as a folder or a
+    parent folder without permissions does; the tests below run it for real where POSIX
+    permissions exist.
+    """
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    _deny(monkeypatch, probe, backup)
+
+    with pytest.raises(CleanupRefusedError, match="cannot be checked") as refused:
+        check_backup_dir(root, backup)
+
+    assert str(backup) in str(refused.value)
+
+
+def test_apply_cleanup_refuses_a_backup_folder_it_cannot_look_at(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first look at the backup folder, which comes before the check, is guarded too."""
+    paths = _ladder(root, "a.md", _growing(2))
+    backup = tmp_path / "backup"
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    _deny(monkeypatch, "exists", backup)
+
+    with pytest.raises(CleanupRefusedError, match="cannot be checked") as refused:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert str(backup) in str(refused.value)
+    assert all(p.exists() for p in paths)
+    assert not os.path.exists(backup)  # `Path.exists` is still the stand-in
+
+
+@posix_permissions
+@pytest.mark.parametrize("locked", ["the folder", "its parent folder"])
+def test_backup_folder_without_permissions_is_refused(
+    root: Path, tmp_path: Path, locked: str
+) -> None:
+    """An unlistable empty folder, or one below an unsearchable folder, is refused.
+
+    This runs with real permissions; the stand-in tests above cover Windows.
+    """
+    paths = _ladder(root, "a.md", _growing(2))
+    backup = tmp_path / "parent" / "backup"
+    backup.mkdir(parents=True)
+    protected = backup if locked == "the folder" else backup.parent
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    protected.chmod(0)
+    try:
+        with pytest.raises(CleanupRefusedError, match="cannot be checked") as refused:
+            apply_cleanup(planned, root=root, backup_dir=backup)
+    finally:
+        protected.chmod(stat.S_IRWXU)
+
+    assert str(backup) in str(refused.value)
+    assert all(p.exists() for p in paths)
+    assert list(backup.iterdir()) == []
+
+
 @pytest.mark.parametrize(
     ("existing", "other_run_writes_manifest"),
     [(False, False), (False, True), (True, True)],
@@ -1289,6 +1352,37 @@ def _after_deleting(
 
     monkeypatch.setattr(os, "remove", remove_then_react)
     return ran
+
+
+def _deny(monkeypatch: pytest.MonkeyPatch, method: str, folder: Path) -> None:
+    """Make a `Path` method fail with `PermissionError` for one path, as missing rights would.
+
+    Args:
+        monkeypatch: Fixture that replaces the method for the test.
+        method: Name of the `Path` method, such as ``"exists"`` or ``"iterdir"``.
+        folder: The only path the replacement fails for; any other path works as before.
+    """
+    real_method = getattr(Path, method)
+
+    def denied(self: Path, *args: Any, **kwargs: Any) -> Any:
+        """Fail for `folder`, and do what the real method does for any other path.
+
+        Args:
+            self: The path the method is called on.
+            *args: Passed on to the real method.
+            **kwargs: Passed on to the real method.
+
+        Returns:
+            Any: What the real method returns.
+
+        Raises:
+            PermissionError: For `folder`.
+        """
+        if self == folder:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_method(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, denied)
 
 
 def _after_backup_check(monkeypatch: pytest.MonkeyPatch, action: Callable[[], object]) -> None:

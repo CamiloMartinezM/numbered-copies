@@ -988,6 +988,60 @@ def test_clean_exits_2_when_the_backup_folder_cannot_be_used(
     assert all(p.exists() for p in paths)
 
 
+@pytest.mark.parametrize("how", ["stand-in", pytest.param("permissions", marks=posix_permissions)])
+def test_clean_exits_2_when_the_backup_folder_cannot_be_listed(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    how: str,
+) -> None:
+    """An empty backup folder that cannot be listed is refused before the question, exit 2.
+
+    The stand-in makes `Path.iterdir` fail for the folder so that Windows runs the test too; the
+    other case takes the permissions away for real.
+    """
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    backup.mkdir()
+    questions = _record_confirmations(monkeypatch, answer=True)
+    real_iterdir = Path.iterdir
+
+    def iterdir(self: Path) -> Iterator[Path]:
+        """Fail for the backup folder, as a folder without list permission does.
+
+        Args:
+            self: The folder to list.
+
+        Returns:
+            Iterator[Path]: What `Path.iterdir` returns for any other folder.
+
+        Raises:
+            PermissionError: For the backup folder.
+        """
+        if self == backup:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_iterdir(self)
+
+    if how == "permissions":
+        backup.chmod(0)
+    else:
+        monkeypatch.setattr(Path, "iterdir", iterdir)
+    try:
+        code = _run("clean", root, "--apply", "--backup-dir", backup)
+    finally:
+        if how == "permissions":
+            backup.chmod(stat.S_IRWXU)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert questions == []
+    assert "Notcleaning:" in out
+    assert "cannotbechecked" in out
+    assert "".join(str(backup).split()) in out
+    assert all(p.exists() for p in paths)
+
+
 @pytest.mark.parametrize("kind", ["inside", "not empty"])
 def test_clean_refuses_a_bad_backup_folder_before_asking(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str

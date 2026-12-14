@@ -200,23 +200,31 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
 
     Raises:
         CleanupRefusedError: If `backup_dir` overlaps `root`, is an existing file, lies below
-            an existing file, or holds files already.
+            an existing file, or holds files already, or if a file-system error stops the
+            check from looking at it, as a folder without permissions does.
     """
-    root_abs, backup_abs = root.resolve(), backup_dir.resolve()
-    if backup_abs.is_relative_to(root_abs) or root_abs.is_relative_to(backup_abs):
-        raise CleanupRefusedError(f"The backup folder must lie outside {root}: {backup_dir}")
-    if backup_dir.exists() and not backup_dir.is_dir():
-        raise CleanupRefusedError(f"The backup folder must be a folder, not a file: {backup_dir}")
-    for parent in backup_dir.parents:
-        if parent.exists():
-            if not parent.is_dir():
-                raise CleanupRefusedError(
-                    f"The backup folder cannot be created below a file: {backup_dir} "
-                    f"(the file is {parent})"
-                )
-            break
-    if backup_dir.exists() and any(backup_dir.iterdir()):
-        raise CleanupRefusedError(f"The backup folder must be empty: {backup_dir}")
+    try:
+        root_abs, backup_abs = root.resolve(), backup_dir.resolve()
+        if backup_abs.is_relative_to(root_abs) or root_abs.is_relative_to(backup_abs):
+            raise CleanupRefusedError(f"The backup folder must lie outside {root}: {backup_dir}")
+        if backup_dir.exists() and not backup_dir.is_dir():
+            raise CleanupRefusedError(
+                f"The backup folder must be a folder, not a file: {backup_dir}"
+            )
+        for parent in backup_dir.parents:
+            if parent.exists():
+                if not parent.is_dir():
+                    raise CleanupRefusedError(
+                        f"The backup folder cannot be created below a file: {backup_dir} "
+                        f"(the file is {parent})"
+                    )
+                break
+        if backup_dir.exists() and any(backup_dir.iterdir()):
+            raise CleanupRefusedError(f"The backup folder must be empty: {backup_dir}")
+    except OSError as error:
+        raise CleanupRefusedError(
+            f"The backup folder cannot be checked: {backup_dir}: {error}"
+        ) from error
 
 
 def apply_cleanup(
@@ -256,15 +264,20 @@ def apply_cleanup(
         list[GroupOutcome]: One outcome per group handled, in plan order.
 
     Raises:
-        CleanupRefusedError: If `check_backup_dir` refuses `backup_dir`, another run reserves
-            it first, or a file-system error stops the run from creating the folder or writing
-            the first manifest.
+        CleanupRefusedError: If `check_backup_dir` refuses `backup_dir`, if a file-system error
+            stops the run from looking at it, another run reserves it first, or a file-system
+            error stops the run from creating the folder or writing the first manifest.
         KeyboardInterrupt: If the run is interrupted, for example with Ctrl+C. The group in
             progress is first recorded in the manifest as ``"stopped"`` with the detail
             ``"interrupted"``. Any other exception that is not an ``OSError`` is recorded and
             re-raised the same way.
     """
-    existed = backup_dir.exists()
+    try:
+        existed = backup_dir.exists()
+    except OSError as error:
+        raise CleanupRefusedError(
+            f"The backup folder cannot be checked: {backup_dir}: {error}"
+        ) from error
     check_backup_dir(root, backup_dir)
     _reserve_backup_dir(backup_dir, existed=existed)
 
