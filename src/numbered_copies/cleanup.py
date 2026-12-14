@@ -86,9 +86,10 @@ class GroupOutcome:
         group: The group's relative path.
         status: ``"done"``; ``"skipped"`` when anything goes wrong before the group's first
             deletion (a file changed after the check or after its backup, or cannot be deleted
-            or renamed, or a backup fails or differs), so no file of the group was deleted and
-            the run continues; or ``"stopped"`` when something goes wrong after the first
-            deletion, which also ends the run.
+            or renamed, or something other than the group's own plain file holds the plain
+            name, or a backup fails or differs), so no file of the group was deleted and the
+            run continues; or ``"stopped"`` when something goes wrong after the first deletion,
+            which also ends the run.
         detail: A short explanation.
         actions: The backups, deletions, and renames performed, as recorded in the manifest.
             A skipped group keeps the backups it had made.
@@ -241,10 +242,12 @@ def apply_cleanup(
 ) -> list[GroupOutcome]:
     """Clean the planned groups one by one, backing up every copy before anything is deleted.
 
-    For each group: verify every copy against the check and that the group's files can be
+    For each group: verify every copy against the check, that the group's files can be
     deleted and renamed (a writable folder on POSIX; on Windows, files that are not read-only
-    and not held open by another program), back up every copy (the kept one too) and verify
-    the backups, verify every copy again, delete the others from the highest number down
+    and not held open by another program), and that nothing but the group's own plain file
+    holds the plain name the kept copy will take (a folder or a link does), back up every copy
+    (the kept one too) and verify the backups, verify every copy again, delete the others from
+    the highest number down
     (verifying each right before deleting it), give the kept copy the plain name, and verify
     the result. Any problem before the first deletion, a file-system error included, skips the
     group and the run continues; any problem after it stops the run. The manifest is written as
@@ -408,7 +411,8 @@ def _clean_group(
     Returns:
         GroupOutcome: ``"done"``; ``"skipped"`` when a problem is found before the first
             deletion, so no file of the group was deleted; or ``"stopped"`` when one is found
-            after it.
+            after it. A plain name taken during the run is such a problem, found at the
+            rename.
 
     Raises:
         OSError: If copying, deleting, or renaming fails in a way not handled here; the
@@ -420,12 +424,13 @@ def _clean_group(
     hashes = {number: planned.report.contents[number].sha256 for number in group.copies}
     kept_sha = hashes[planned.keep.number]
 
-    # 1. Every copy must still be exactly what the check saw, and the group must be changeable.
+    # 1. Every copy must still be exactly what the check saw, the group must be changeable, and
+    # the plain name must be free for the kept copy.
     for number, copy in group.copies.items():
         if not _matches(copy, hashes[number]):
             label = "plain file" if number == 0 else f"({number})"
             return GroupOutcome(name, "skipped", f"{label} changed after the check; untouched")
-    blocker = _deletion_blocker(planned)
+    blocker = _deletion_blocker(planned) or _plain_name_holder(planned)
     if blocker is not None:
         return GroupOutcome(name, "skipped", f"{blocker}; untouched")
 
@@ -586,6 +591,41 @@ def _deletion_blocker(planned: PlannedGroup) -> str | None:
     return None
 
 
+def _plain_name_holder(planned: PlannedGroup) -> str | None:
+    """Say what holds the plain name the kept copy will take, before anything is touched.
+
+    A group with a plain file has nothing to check: the plain name is that file, which the
+    caller verified and which the cleanup deletes before the rename. A group without one needs
+    the name to be free. A folder, a link (a dangling one too) or any other entry there would
+    only stop the run at the rename, after the other copies are deleted. The name is looked at
+    without following links, so a link counts as taken whatever it points to, and an error
+    other than "missing" is not read as "free".
+
+    Args:
+        planned: The group's plan.
+
+    Returns:
+        str | None: What holds the name, for example ``"the plain name x.md is taken by a
+            folder"``, or None when the name is free or is the group's own plain file.
+
+    Raises:
+        OSError: If the plain name cannot be looked at for a reason other than "missing"; the
+            caller skips the group.
+    """
+    if 0 in planned.report.group.copies:
+        return None
+    target = planned.target
+    if not _exists(target, follow_links=False):
+        return None
+    if target.is_symlink() or target.is_junction():
+        kind = "a link"
+    elif target.is_dir():
+        kind = "a folder"
+    else:
+        kind = "another file"
+    return f"the plain name {target.name} is taken by {kind}"
+
+
 def _windows_delete_error(path: Path) -> int | None:
     """Open a file with delete access, as deleting or renaming it does, and close it at once.
 
@@ -687,7 +727,7 @@ def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
     return candidates
 
 
-def _exists(path: Path) -> bool:
+def _exists(path: Path, *, follow_links: bool = True) -> bool:
     """Say whether a path exists, letting an error such as a permission error through.
 
     `Path.exists` returns False for any `OSError` from Python 3.14 on, but only for a missing
@@ -697,6 +737,8 @@ def _exists(path: Path) -> bool:
 
     Args:
         path: The path to look at.
+        follow_links: Whether a symbolic link is followed. With False a link exists whether or
+            not its target does, so a dangling link counts as taken.
 
     Returns:
         bool: False when the path, or a folder in its path, is missing or is a file; True
@@ -706,7 +748,7 @@ def _exists(path: Path) -> bool:
         OSError: For any other file-system error, such as a ``PermissionError``.
     """
     try:
-        path.stat()
+        path.stat(follow_symlinks=follow_links)
     except (FileNotFoundError, NotADirectoryError):
         return False
     return True

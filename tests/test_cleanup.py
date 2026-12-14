@@ -27,6 +27,9 @@ from numbered_copies.cleanup import (
 from numbered_copies.copies import scan_folder
 from numbered_copies.rules import FolderReport, check_folder, fingerprint
 
+if sys.platform == "win32":
+    import _winapi
+
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 
 windows_only = pytest.mark.skipif(
@@ -1300,6 +1303,91 @@ def test_missing_plain_file_group_renames_kept_copy(root: Path, tmp_path: Path) 
 
 
 @pytest.mark.parametrize(
+    ("holder", "kind"), [("folder", "a folder"), ("link to a folder", "a link")]
+)
+def test_plain_name_held_by_a_folder_or_link_skips_its_group_before_any_backup(
+    root: Path, tmp_path: Path, holder: str, kind: str
+) -> None:
+    """The kept copy cannot take a plain name that a folder or link holds: nothing is touched."""
+    copies = _copies_without_plain_file(root, "x.md")
+    _ladder(root, "y.md", _growing(2))
+    if holder == "folder":
+        (root / "x.md").mkdir()
+    else:
+        (tmp_path / "elsewhere").mkdir()
+        _make_folder_link(root / "x.md", tmp_path / "elsewhere")
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert outcomes[0].detail == f"the plain name x.md is taken by {kind}; untouched"
+    assert outcomes[0].actions == []
+    assert [p.read_text(encoding="utf-8") for p in copies] == ["x1", "x22"]
+    assert not (backup / "files" / "x (1).md").exists()
+
+
+@pytest.mark.parametrize(
+    ("holder", "kind"), [("file", "another file"), ("dangling link", "a link")]
+)
+def test_plain_name_taken_after_the_check_skips_its_group_before_any_backup(
+    root: Path, tmp_path: Path, holder: str, kind: str
+) -> None:
+    """A file or link that appears after the check holds the name, a dangling link included."""
+    copies = _copies_without_plain_file(root, "x.md")
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    if holder == "file":
+        (root / "x.md").write_text("a file that came after the check", encoding="utf-8")
+    else:
+        (tmp_path / "elsewhere").mkdir()
+        _make_folder_link(root / "x.md", tmp_path / "elsewhere")
+        (tmp_path / "elsewhere").rmdir()
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "skipped"
+    assert outcome.detail == f"the plain name x.md is taken by {kind}; untouched"
+    assert [p.read_text(encoding="utf-8") for p in copies] == ["x1", "x22"]
+    assert not (tmp_path / "backup" / "files").exists()
+
+
+def test_plain_name_that_cannot_be_looked_at_skips_its_group_before_any_backup(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An error other than "missing" while the plain name is looked at is not read as "free"."""
+    copies = _copies_without_plain_file(root, "x.md")
+    _ladder(root, "y.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    _deny(monkeypatch, "stat", root / "x.md")
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert [o.status for o in outcomes] == ["skipped", "done"]
+    assert "PermissionError" in outcomes[0].detail
+    assert outcomes[0].actions == []
+    assert [p.read_text(encoding="utf-8") for p in copies] == ["x1", "x22"]
+    assert not (tmp_path / "backup" / "files" / "x (1).md").exists()
+
+
+def test_plain_name_taken_during_the_run_still_stops_the_group_at_the_rename(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A name that is free at the start but taken after the deletions is caught at the rename."""
+    first, kept = _copies_without_plain_file(root, "x.md")
+    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    took_the_name = _after_deleting(monkeypatch, first, (root / "x.md").mkdir)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert took_the_name
+    assert outcome.status == "stopped"
+    assert outcome.detail == "another file took the plain name"
+    assert kept.read_text(encoding="utf-8") == "x22"
+    assert not first.exists()
+
+
+@pytest.mark.parametrize(
     ("plain", "first", "kept"),
     [
         ("a.md", "a (1).md", "A (2).md"),
@@ -1442,6 +1530,36 @@ def _after_backup_check(monkeypatch: pytest.MonkeyPatch, action: Callable[[], ob
             action()
 
     monkeypatch.setattr(cleanup, "check_backup_dir", check_then_react)
+
+
+def _copies_without_plain_file(folder: Path, name: str) -> list[Path]:
+    """Create copies 1 and 2 of `name` with growing content, and no plain file.
+
+    Args:
+        folder: Folder to create the files in.
+        name: Plain file name such as ``"x.md"``, whose plain file is not created.
+
+    Returns:
+        list[Path]: The two copies, copy 1 first; their content is ``"x1"`` and ``"x22"``.
+    """
+    plain, *copies = _ladder(folder, name, ["unused", "x1", "x22"])
+    plain.unlink()
+    return copies
+
+
+def _make_folder_link(link: Path, target: Path) -> None:
+    """Create a link at `link` to the folder `target`.
+
+    On Windows this is a junction, which needs no privilege; elsewhere it is a symlink.
+
+    Args:
+        link: Path of the link to create.
+        target: Existing folder the link points to.
+    """
+    if sys.platform == "win32":
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
 
 
 def _growing(count: int, prefix: str = "line") -> list[str]:
