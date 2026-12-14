@@ -21,6 +21,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from stat import S_ISDIR
 from typing import TYPE_CHECKING, Literal
 
 from numbered_copies import __version__
@@ -740,25 +741,47 @@ def _other_group_files(planned: PlannedGroup, known: set[str]) -> list[str]:
 
     A file is named like the group when it is the plain name or a copy of it, under any number,
     compared by `group_key` and `parse_copy_name` as the scan does. Folders do not count, as in
-    the scan, so a numbered folder next to the group is no new file.
+    the scan, so a numbered folder next to the group is no new file. A name that is gone since
+    the folder was listed does not count either. A name that differs from a known one only in
+    its capitals is that file when the file system says they are one file, as on Windows and
+    macOS, so a sync client that changes the capitals of a name leaves no new file; where
+    `X.md` and `x.md` are two files, the other one counts.
 
     Args:
         planned: The group's plan.
-        known: File names that are expected, such as the names the check recorded.
+        known: File names that are expected, such as the names the check recorded. Each is a
+            file that exists.
 
     Returns:
         list[str]: The other names, sorted.
 
     Raises:
-        OSError: If the folder cannot be listed or a name in it cannot be looked at; the caller
-            skips the group before its first deletion and stops the run after it.
+        OSError: If the folder cannot be listed, or a name in it cannot be looked at for a reason
+            other than "missing"; the caller skips the group before its first deletion and stops
+            the run after it.
     """
     group = planned.report.group
     key = group_key(group.plain_name)
     names = os.listdir(group.folder)
     named = {name for name in names if group_key(name) == key}
     named |= {name for _number, name in _copy_names(names, key)}
-    return sorted(name for name in named - known if not (group.folder / name).is_dir())
+    others = []
+    for name in sorted(named - known):
+        path = group.folder / name
+        try:
+            is_folder = S_ISDIR(os.stat(path).st_mode)
+        except FileNotFoundError:
+            continue  # gone since the listing
+        if is_folder:
+            continue
+        # Requiring the same letters ignoring case keeps a file with another name from passing
+        # as a known one on a file system that reports the same inode number for every file.
+        if not any(
+            other.casefold() == name.casefold() and os.path.samefile(path, group.folder / other)
+            for other in known
+        ):
+            others.append(name)
+    return others
 
 
 def _copy_names(names: list[str], key: str) -> list[tuple[int, str]]:

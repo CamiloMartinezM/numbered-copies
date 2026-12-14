@@ -898,6 +898,104 @@ def test_folder_named_like_a_copy_does_not_count_as_a_new_file(root: Path, tmp_p
 
 
 @pytest.mark.parametrize(
+    ("plain", "kept_name", "given_name", "count"),
+    [
+        ("a.md", "A (2).md", "A.md", 3),
+        ("x.md", "x (1).md", "X.md", 2),
+    ],
+    ids=["accepted group of mixed spellings", "clear group"],
+)
+def test_kept_copy_given_the_plain_name_in_other_capitals_is_not_a_new_file(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plain: str,
+    kept_name: str,
+    given_name: str,
+    count: int,
+) -> None:
+    """A client that gives the kept copy the plain name in other capitals leaves one file."""
+    _skip_unless_names_ignore_case(tmp_path)
+    paths = _ladder(root, plain, _growing(count))
+    if kept_name != paths[-1].name:  # a different spelling of the same file name
+        os.rename(paths[-1], root / kept_name)
+    kept_sha = _sha(root / kept_name)
+    # The spellings of the first group differ, which the acceptance covers; the second is clear.
+    planned, _ = plan_cleanup(_check(root, _accept(root, plain)), skip_flagged=False)
+    after_plain_deleted = _after_deleting(
+        monkeypatch, root / plain, lambda: os.rename(root / kept_name, root / given_name)
+    )
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert after_plain_deleted
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == [given_name]
+    assert _sha(root / plain) == kept_sha
+    assert outcome.actions[-1]["action"] == "renamed by sync client"
+
+
+def test_copy_whose_capitals_changed_after_the_check_is_not_a_new_file(
+    root: Path, tmp_path: Path
+) -> None:
+    """A client that changes only the capitals of a recorded copy's name leaves no new file."""
+    _skip_unless_names_ignore_case(tmp_path)
+    _plain, first = _ladder(root, "x.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    os.rename(first, root / "X (1).md")
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert [p.name for p in root.iterdir()] == ["x.md"]
+
+
+def test_file_that_differs_only_in_capitals_is_a_new_file_where_names_are_case_sensitive(
+    root: Path, tmp_path: Path
+) -> None:
+    """Where `X.md` and `x.md` are two files, the new one counts, so the group is skipped."""
+    if not _names_are_case_sensitive(tmp_path):
+        pytest.skip("needs a file system that tells `X.md` from `x.md`, as Linux does")
+    paths = _ladder(root, "x.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    (root / "X.md").write_text("another file", encoding="utf-8")
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "skipped"
+    assert outcome.detail == "X.md appeared after the check; nothing deleted"
+    assert all(p.exists() for p in paths)
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [(None, "done"), (PermissionError, "skipped")],
+    ids=["a name that is gone is not counted", "a name that cannot be looked at skips the group"],
+)
+def test_name_that_cannot_be_looked_at_after_the_listing(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[OSError] | None,
+    status: str,
+) -> None:
+    """Only "missing" means that a listed name is gone; another error is not read as "no file"."""
+    paths = _ladder(root, "x.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    _list_a_name_that_is_not_there(monkeypatch, root, "x (2).md", error)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+    monkeypatch.undo()
+
+    assert outcome.status == status
+    if error is None:
+        assert [p.name for p in root.iterdir()] == ["x.md"]
+    else:
+        assert "PermissionError" in outcome.detail
+        assert all(p.exists() for p in paths)
+
+
+@pytest.mark.parametrize(
     ("failing", "status", "remaining"),
     [
         ("before", "skipped", ["x (1).md", "x.md"]),
@@ -1666,6 +1764,80 @@ def _fail_listing_of(monkeypatch: pytest.MonkeyPatch, folder: Path) -> Callable[
 
     monkeypatch.setattr(os, "listdir", listdir_unless_denied)
     return lambda: failing.append(True)
+
+
+def _list_a_name_that_is_not_there(
+    monkeypatch: pytest.MonkeyPatch, folder: Path, name: str, error: type[OSError] | None
+) -> None:
+    """Make `os.listdir` list `name` for one folder, as if the file had vanished since.
+
+    Args:
+        monkeypatch: Fixture that replaces `os.listdir` and `os.stat` for the test.
+        folder: The folder whose listing gets the extra name.
+        name: The name that is listed and not there.
+        error: What looking at `name` fails with instead of "missing", or None to leave it
+            missing.
+    """
+    real_listdir, real_stat = os.listdir, os.stat
+
+    def listdir_with_the_name(path: str | os.PathLike[str] = ".") -> list[str]:
+        """List a folder for real, and add `name` for `folder`.
+
+        Args:
+            path: The folder to list.
+
+        Returns:
+            list[str]: The names in it.
+        """
+        names = real_listdir(path)
+        return [*names, name] if Path(path) == folder else names
+
+    def stat_unless_denied(path: str | os.PathLike[str], **kwargs: Any) -> os.stat_result:
+        """Stat for real, except that `name` fails with `error`.
+
+        Args:
+            path: The path to stat.
+            **kwargs: Passed on to `os.stat`.
+
+        Returns:
+            os.stat_result: What `os.stat` returns.
+
+        Raises:
+            OSError: For `name`, with the kind of error given.
+        """
+        if error is not None and Path(path) == folder / name:
+            raise error(13, "Permission denied", str(path))
+        return real_stat(path, **kwargs)
+
+    monkeypatch.setattr(os, "listdir", listdir_with_the_name)
+    monkeypatch.setattr(os, "stat", stat_unless_denied)
+
+
+def _names_are_case_sensitive(folder: Path) -> bool:
+    """Say whether a file system tells `probe` from `PROBE`, as Linux does and Windows does not.
+
+    Args:
+        folder: An existing folder on the file system to test; the probe file is removed again.
+
+    Returns:
+        bool: True when two names that differ only in capitals are two files.
+    """
+    probe = folder / "case-probe"
+    probe.write_text("", encoding="utf-8")
+    try:
+        return not (folder / "CASE-PROBE").exists()
+    finally:
+        probe.unlink()
+
+
+def _skip_unless_names_ignore_case(folder: Path) -> None:
+    """Skip the test where `X.md` and `x.md` are two files, as on Linux.
+
+    Args:
+        folder: An existing folder on the file system to test.
+    """
+    if _names_are_case_sensitive(folder):
+        pytest.skip("needs a file system that ignores case in names, such as NTFS or APFS")
 
 
 def _after_backup_check(monkeypatch: pytest.MonkeyPatch, action: Callable[[], object]) -> None:
