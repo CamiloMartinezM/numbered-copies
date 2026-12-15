@@ -6,7 +6,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,7 @@ from numbered_copies import cleanup, cli, copies
 from numbered_copies.cli import app
 from numbered_copies.copies import ScanResult, scan_folder
 from numbered_copies.rules import check_folder, fingerprint, format_time
+from tests.helpers import before_first_call, make_dangling_link
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 # Local time to the minute; the seconds are exact in every time zone (offsets are whole minutes).
@@ -929,6 +930,31 @@ def test_clean_proceeds_when_the_answer_is_typed(
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
 
 
+@pytest.mark.parametrize("below", [False, True], ids=["backup itself", "ancestor"])
+def test_clean_rejects_a_dangling_backup_link_before_confirmation(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    below: bool,
+) -> None:
+    """An unusable link is a path error before confirmation, even above the backup folder."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    link = tmp_path / "missing-target"
+    make_dangling_link(link, tmp_path)
+    backup = link / "backup" if below else link
+    questions = _record_confirmations(monkeypatch, answer=True)
+
+    assert _run("clean", root, "--apply", "--backup-dir", backup) == 2
+
+    output = capsys.readouterr().out
+    assert "Not cleaning" in output
+    assert "another run" not in output
+    assert not questions
+    assert all(path.exists() for path in paths)
+
+
 def test_clean_refuses_a_backup_path_that_is_a_file(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1017,6 +1043,13 @@ def test_clean_exits_2_when_the_backup_folder_cannot_be_listed(
 
     The stand-in makes `Path.iterdir` fail for the folder so that Windows runs the test too; the
     other case takes the permissions away for real.
+
+    Args:
+        root: Source that must remain unchanged.
+        tmp_path: Parent of the backup.
+        monkeypatch: Records prompts and injects a listing error for the portable case.
+        capsys: Captures the refusal.
+        how: Use the stand-in or change the folder's POSIX permissions.
     """
     paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
     backup = tmp_path / "bk"
@@ -1071,6 +1104,13 @@ def test_clean_exits_2_when_the_default_backup_folder_cannot_be_looked_at(
 
     The stand-in makes `Path.stat` fail below that folder; the other case takes its permissions
     away for real.
+
+    Args:
+        root: Source that must remain unchanged.
+        tmp_path: Parent of the throwaway home folder.
+        monkeypatch: Sets the home folder and tracks prompts.
+        capsys: Captures the refusal.
+        how: Use a failing stat call or real POSIX permissions.
     """
     paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
     home = tmp_path / "home"
@@ -1219,7 +1259,7 @@ def test_clean_exits_3_when_its_records_cannot_be_written(
     _ladder(root, "a.md", ["a\n", "a\nb\n"])
     other = _ladder(root, "b.md", ["b\n", "b\nc\n"])
     backup = tmp_path / "bk"
-    _before_first_call(monkeypatch, owner, function, (backup / broken).mkdir)
+    before_first_call(monkeypatch, owner, function, (backup / broken).mkdir)
 
     code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
 
@@ -1245,6 +1285,13 @@ def test_clean_prints_what_an_interrupt_left_and_exits_130(
 
     The command catches the interrupt itself, because cyclopts would turn it into a bare exit 130
     and the note about a manifest that could not be rewritten would never be seen.
+
+    Args:
+        root: Source where one deletion succeeds.
+        tmp_path: Parent of the backup.
+        monkeypatch: Interrupts the cleanup after a real deletion.
+        capsys: Captures the diagnostic.
+        manifest_broken: Also block the final manifest rewrite to exercise the attached note.
     """
     _ladder(root, "a.md", ["a\n", "a\nb\n"])
     backup = tmp_path / "bk"
@@ -1374,38 +1421,6 @@ def _record_confirmations(monkeypatch: pytest.MonkeyPatch, *, answer: bool) -> l
 
     monkeypatch.setattr(Confirm, "ask", ask)
     return questions
-
-
-def _before_first_call(
-    monkeypatch: pytest.MonkeyPatch, owner: object, name: str, action: Callable[[], object]
-) -> None:
-    """Run `action` once, right before the first call of `owner.name`, which then runs for real.
-
-    Args:
-        monkeypatch: Fixture that replaces the function for the test.
-        owner: Module that holds the function, such as `os` or `cleanup`.
-        name: Name of the function, such as ``"remove"``.
-        action: What happens right before that first call.
-    """
-    real = getattr(owner, name)
-    ran: list[bool] = []
-
-    def act_then_call(*args: Any, **kwargs: Any) -> Any:
-        """Let `action` run the first time, then call the real function.
-
-        Args:
-            *args: Arguments of the call.
-            **kwargs: Keyword arguments of the call.
-
-        Returns:
-            Any: What the real function returns.
-        """
-        if not ran:
-            ran.append(True)
-            action()
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(owner, name, act_then_call)
 
 
 def _run(*tokens: str | Path) -> int:

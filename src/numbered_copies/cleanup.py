@@ -17,7 +17,6 @@ file of it was deleted, instead of deleting the wrong file.
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import errno
 import hashlib
@@ -231,7 +230,7 @@ def default_backup_dir(root: Path, now: datetime) -> Path:
     backup_dir = taken
     suffix = 2
     try:
-        while _exists(backup_dir):
+        while _exists(backup_dir, follow_links=False):
             backup_dir = taken.with_name(f"{taken.name}-{suffix}")
             suffix += 1
     except OSError as error:
@@ -259,21 +258,23 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
         root_abs, backup_abs = root.resolve(), backup_dir.resolve()
         if backup_abs.is_relative_to(root_abs) or root_abs.is_relative_to(backup_abs):
             raise CleanupRefusedError(f"The backup folder must lie outside {root}: {backup_dir}")
-        if _exists(backup_dir) and not backup_dir.is_dir():
-            raise CleanupRefusedError(
-                f"The backup folder must be a folder, not a file: {backup_dir}"
-            )
-        for parent in backup_dir.parents:
-            if _exists(parent):
-                if not parent.is_dir():
+        for path in (backup_dir, *backup_dir.parents):
+            if not _exists(path, follow_links=False):
+                continue
+            # A dangling link occupies the name even though its target is missing.
+            if not S_ISDIR(path.stat().st_mode):
+                if path == backup_dir:
                     raise CleanupRefusedError(
-                        f"The backup folder cannot be created below a file: {backup_dir} "
-                        f"(the file is {parent})"
+                        f"The backup folder must be a folder, not a file: {backup_dir}"
                     )
-                break
+                raise CleanupRefusedError(
+                    f"The backup folder cannot be created below a file: {backup_dir} "
+                    f"(the file is {path})"
+                )
+            break
         if _exists(backup_dir) and any(backup_dir.iterdir()):
             raise CleanupRefusedError(f"The backup folder must be empty: {backup_dir}")
-    except OSError as error:
+    except (OSError, RuntimeError) as error:
         raise _cannot_check(backup_dir, error) from error
 
 
@@ -390,9 +391,8 @@ def apply_cleanup(
             except OSError as error:
                 interrupt.add_note(
                     f"manifest.json could not be rewritten after the interruption ({error}), so "
-                    f"it lacks {name}. journal.jsonl holds what that group recorded: its backups "
-                    "once it reached its first deletion, and its deletions up to the last one "
-                    f"recorded. The backup folder is {backup_dir}."
+                    f"it lacks {name}. Look in journal.jsonl for completed records. "
+                    f"The backup folder is {backup_dir}."
                 )
             raise
         outcomes.append(outcome)
@@ -408,11 +408,11 @@ def apply_cleanup(
         if problem is not None:
             raise CleanupStoppedError(
                 f"At {name}, {problem}. No later group was touched. "
-                + _where_things_stand(
+                + _recovery_guidance(
                     backup_dir,
                     journal_failed=journal_failed,
                     manifest_written=manifest_written,
-                    group_deleted=outcome.status != "skipped",
+                    skipped=outcome.status == "skipped",
                     has_backups=any(
                         action["action"] == "backup" for o in outcomes for action in o.actions
                     ),
@@ -424,28 +424,25 @@ def apply_cleanup(
     return outcomes
 
 
-def _where_things_stand(
+def _recovery_guidance(
     backup_dir: Path,
     *,
     journal_failed: bool,
     manifest_written: bool,
-    group_deleted: bool,
+    skipped: bool,
     has_backups: bool,
 ) -> str:
     """Say what the backup folder holds when a record could not be written, by cause.
 
-    The journal is the record that failed in one case and the only complete one in the other, so
-    the text says which file can be trusted for what: the journal holds the backups of a group
-    only once the group reached its first deletion, and may not exist, or lack its last lines,
-    when it is the record that could not be written.
+    Backup rows can precede a skipped group's final check or failed first deletion.
+    Only a recorded deletion confirms that the cleanup removed a file.
 
     Args:
         backup_dir: The backup folder.
         journal_failed: True when the journal could not be written, False when the manifest
             could not.
         manifest_written: Whether the manifest could be written after the group.
-        group_deleted: False when the group was skipped, so it never reached its first deletion
-            and has no lines in the journal.
+        skipped: Whether the group ended before any successful deletion.
         has_backups: Whether this or an earlier group made a backup, so that the ``files``
             folder holds something.
 
@@ -469,13 +466,12 @@ def _where_things_stand(
             "manifest.json holds the plan and the groups before this one; journal.jsonl lists the "
             "backups, deletions and renames of every group that got as far as its first deletion"
         )
-        text += (
-            ", this one included. "
-            if group_deleted
-            else ". This group was skipped, so nothing of it was deleted. "
-        )
+        if skipped:
+            text += ". This group was skipped, so nothing of it was deleted. "
+        else:
+            text += ", this one included. "
     return (
-        text + "Compare the plan in manifest.json with the scanned folder to see what was deleted."
+        text + "Compare recorded actions with the plan and the files before restoring any backup."
     )
 
 
@@ -529,7 +525,12 @@ def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
             read-only folder or a file where a parent folder should be, stops the reservation.
     """
     try:
+        parents_to_flush = []
         if not existed:
+            for parent in backup_dir.parents:
+                parents_to_flush.append(parent)
+                if _exists(parent):
+                    break
             backup_dir.parent.mkdir(parents=True, exist_ok=True)
         try:
             if not existed:
@@ -539,6 +540,8 @@ def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
             raise CleanupRefusedError(
                 f"The backup folder is in use by another run: {backup_dir}"
             ) from error
+        for parent in parents_to_flush:
+            _fsync_folder(parent)
     except OSError as error:
         raise CleanupRefusedError(
             f"The backup folder cannot be used: {backup_dir}: {error}"
@@ -642,6 +645,11 @@ def _clean_group(
             }
         )
 
+    # Finish all preparatory I/O before the final group check. A sync client can edit a
+    # copy or add a new one while the directories and the journal are being flushed.
+    _flush_backup_folders(backup_dir, backups)
+    _append_journal(backup_dir, name, actions)
+
     # 3. Every copy, the kept one too, must still be what the check saw, now that it is backed up,
     # and the folder must hold no other file of the group's name, such as a newer copy that a sync
     # client added since the check.
@@ -654,11 +662,7 @@ def _clean_group(
         detail = f"{', '.join(unseen)} appeared after the check; nothing deleted"
         return GroupOutcome(name, "skipped", detail, actions)
 
-    # 4. Put the backups' folders on disk and the backups on record, so that everything needed to
-    # undo the group is there before its first deletion, and then delete from the highest number
-    # down, each copy verified right before it goes and recorded right after.
-    _flush_backup_folders(backup_dir, backups)
-    _append_journal(backup_dir, name, actions)
+    # 4. Delete from the highest number down, verifying each copy again just before removal.
     for copy in planned.delete:
         if not _matches(copy, hashes[copy.number]):
             detail = f"{copy.path.name} changed before its deletion"
@@ -766,16 +770,15 @@ def _append_journal(backup_dir: Path, group: str, actions: list[dict[str, object
     Raises:
         _RecordError: If the journal cannot be written or flushed.
     """
-    lines = "".join(
-        json.dumps({"group": group, **action}, ensure_ascii=False) + "\n" for action in actions
-    )
     try:
+        # ASCII JSON escapes round-trip filesystem names that include lone surrogates.
+        lines = "".join(json.dumps({"group": group, **action}) + "\n" for action in actions)
         with (backup_dir / _JOURNAL).open("a", encoding="utf-8", newline="\n") as journal:
             journal.write(lines)
             journal.flush()
             os.fsync(journal.fileno())
         _fsync_folder(backup_dir)
-    except OSError as error:
+    except (OSError, TypeError, ValueError, OverflowError) as error:
         raise _RecordError(f"the journal cannot be written: {error}") from error
 
 
@@ -794,7 +797,7 @@ def _flush_backup_folders(backup_dir: Path, backups: list[Path]) -> None:
         for folder in backup.parents
         if folder.is_relative_to(backup_dir)
     }
-    for folder in sorted(folders):
+    for folder in sorted(folders, key=lambda path: len(path.parts), reverse=True):
         _fsync_folder(folder)
 
 
@@ -823,17 +826,22 @@ def _fsync_file(path: Path) -> None:
 def _fsync_folder(path: Path) -> None:
     """Flush a folder to disk, so that the names created in it last, where the system can.
 
-    The file flushes carry the data; this only makes new names durable too. Windows cannot open
-    a folder for flushing, and some network and FUSE file systems refuse it, so a folder that
-    cannot be flushed is left as it is.
+    Windows cannot open folders for flushing. Some network and FUSE volumes explicitly
+    reject directory flushes. Other failures, including a disk error, must reach the caller.
 
     Args:
         path: The folder to flush.
+
+    Raises:
+        OSError: If opening or flushing the folder fails for another reason.
     """
     if os.name == "nt":
         return
-    with contextlib.suppress(OSError):
+    try:
         _fsync_file(path)
+    except OSError as error:
+        if error.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
 
 
 def _copy_backup(source: Path, backup: Path) -> None:
@@ -1111,8 +1119,9 @@ def _other_group_files(planned: PlannedGroup, known: set[str]) -> list[str]:
     compared by `group_key` and `parse_copy_name` as the scan does. Folders do not count, as in
     the scan, so a numbered folder next to the group is no new file. A name that is gone since
     the folder was listed does not count either, but a link whose target is gone does, because it
-    holds the name. A name that differs from a known one only in its capitals is that file when
-    the file system says they are one file, as on Windows and macOS, so a sync client that
+    holds the name. A directory link or a folder at the plain name also holds that name.
+    A spelling change counts only if the old spelling is absent and both paths identify the
+    same file, as on Windows and macOS, so a sync client that
     changes the capitals of a name leaves no new file; where `X.md` and `x.md` are two files, the
     other one counts.
 
@@ -1135,24 +1144,19 @@ def _other_group_files(planned: PlannedGroup, known: set[str]) -> list[str]:
     named = {name for name in names if group_key(name) == key}
     named |= {name for _number, name in _copy_names(names, key)}
     others = []
+    missing = {name.casefold(): name for name in known - named}
     for name in sorted(named - known):
         path = group.folder / name
         try:
-            is_folder = S_ISDIR(os.stat(path).st_mode)
+            entry = os.stat(path, follow_symlinks=False)
         except FileNotFoundError:
-            # Gone since the listing, unless it is a link whose target is gone: that is a file
-            # named like the group, as `_plain_name_holder` counts it.
-            if _exists(path, follow_links=False):
-                others.append(name)
             continue
-        if is_folder:
+        if S_ISDIR(entry.st_mode) and not path.is_junction() and group_key(name) != key:
             continue
-        # Requiring the same letters ignoring case keeps a file with another name from passing
-        # as a known one on a file system that reports the same inode number for every file.
-        if not any(
-            other.casefold() == name.casefold() and os.path.samefile(path, group.folder / other)
-            for other in known
-        ):
+        # A change in capitals replaces one spelling in the listing. Two listed names
+        # count separately even if both are hard links to the same file.
+        other = missing.pop(name.casefold(), None)
+        if other is None or not os.path.samefile(path, group.folder / other):
             others.append(name)
     return others
 
@@ -1203,7 +1207,7 @@ def _exists(path: Path, *, follow_links: bool = True) -> bool:
     return True
 
 
-def _cannot_check(backup_dir: Path, error: OSError) -> CleanupRefusedError:
+def _cannot_check(backup_dir: Path, error: OSError | RuntimeError) -> CleanupRefusedError:
     """Build the refusal for a backup folder that a file-system error kept from being checked.
 
     Args:
@@ -1234,11 +1238,18 @@ def _write_manifest(backup_dir: Path, manifest: dict[str, object]) -> None:
     Args:
         backup_dir: The backup folder.
         manifest: The manifest to write.
+
+    Raises:
+        OSError: If the manifest cannot be encoded, written, flushed or installed.
     """
     path = backup_dir / _MANIFEST
     temporary = path.with_suffix(".json.tmp")
+    try:
+        contents = json.dumps(manifest, indent=2)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise OSError(f"cannot encode the manifest: {error}") from error
     with temporary.open("w", encoding="utf-8") as handle:
-        handle.write(json.dumps(manifest, indent=2, ensure_ascii=False))
+        handle.write(contents)
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temporary, path)

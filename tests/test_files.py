@@ -1,16 +1,12 @@
 """Tests for the folder-walking helpers."""
 
-import os
-import sys
 from pathlib import Path
 from typing import Literal
 
 import pytest
 
 from numbered_copies.files import find_dirs, find_files, format_size_bytes
-
-if sys.platform == "win32":
-    import _winapi
+from tests.helpers import make_folder_link
 
 
 @pytest.fixture
@@ -269,7 +265,7 @@ def test_find_files_resolve_reports_linked_files_at_their_real_location(
     nested_folder: Path,
 ) -> None:
     """With ``resolve=True`` a file reached through a link is reported where it really is."""
-    _make_dir_link(nested_folder / "link_to_x", nested_folder / "folder_x")
+    make_folder_link(nested_folder / "link_to_x", nested_folder / "folder_x")
 
     files = find_files(nested_folder, name_patterns="x_file.txt", as_path=True)
 
@@ -313,7 +309,7 @@ def test_find_files_exclude_dirs_follow_case_sensitive(nested_folder: Path) -> N
 
 def test_find_files_does_not_follow_dir_links_when_disabled(nested_folder: Path) -> None:
     """With ``followlinks=False`` neither symlinks nor Windows junctions are walked into."""
-    _make_dir_link(nested_folder / "link_to_x", nested_folder / "folder_x")
+    make_folder_link(nested_folder / "link_to_x", nested_folder / "folder_x")
 
     followed = find_files(nested_folder, name_patterns="x_file.txt", resolve=False)
     not_followed = find_files(
@@ -413,7 +409,7 @@ def test_find_dirs_case_sensitivity(nested_folder: Path) -> None:
 def test_find_dirs_follows_dir_links_by_default_and_not_when_disabled(nested_folder: Path) -> None:
     """Linked folders are listed and walked into by default; with ``followlinks=False`` neither."""
     root = nested_folder
-    _make_dir_link(root / "link_to_a", root / "folder_a")
+    make_folder_link(root / "link_to_a", root / "folder_a")
 
     followed = find_dirs(root, name_patterns="*", resolve=False)
     not_followed = find_dirs(root, name_patterns="*", followlinks=False, resolve=False)
@@ -451,7 +447,7 @@ def test_find_dirs_resolve_reports_linked_dirs_at_their_real_location(
     nested_folder: Path,
 ) -> None:
     """With ``resolve=True`` a linked folder is reported where it really is."""
-    _make_dir_link(nested_folder / "link_to_a", nested_folder / "folder_a")
+    make_folder_link(nested_folder / "link_to_a", nested_folder / "folder_a")
 
     dirs = find_dirs(nested_folder)
 
@@ -567,22 +563,3 @@ def test_format_size_bytes_clamps_negative_sizes_to_zero(
     """A negative size is shown as zero in every style."""
     assert format_size_bytes(-1, style=style) == expected
     assert format_size_bytes(-(3 * 1024**3), style=style) == expected
-
-
-def _make_dir_link(link: Path, target: Path) -> None:
-    """Create a directory link at `link` pointing to `target`, or skip the test.
-
-    On Windows this is a junction, which `os.walk` walks into even with
-    ``followlinks=False``; elsewhere it is a symlink.
-
-    Args:
-        link: Path of the link to create.
-        target: Existing directory the link points to.
-    """
-    if sys.platform == "win32":
-        _winapi.CreateJunction(str(target), str(link))
-        return
-    try:
-        os.symlink(target, link, target_is_directory=True)
-    except OSError as error:  # pragma: no cover - depends on platform privileges
-        pytest.skip(f"cannot create a directory symlink here: {error}")

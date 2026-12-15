@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Cleanup flushes newly created backup parents where supported and reports disk errors. It rechecks the group after flushing the journal, catches extra hard links and directory links, and refuses broken backup paths before confirmation (#64–#67, #71).
+- The manifest and journal preserve filesystem names that cannot be encoded directly as UTF-8. Recovery instructions explain how to distinguish recorded deletions from verified backups, including in skipped groups (#69, #70).
+
 - First version: `scan`, `check`, and `clean` commands that find numbered copies (`name (1).ext`, `name (2).ext`, ...) in a folder tree, check ten rules as green, yellow, or red, and keep the highest-numbered copy under the plain name with backups and a manifest.
 - `scan`, `check`, and `clean` no longer crash when the copies in groups add up to 1 PiB or more (sparse files, for example): the total size is shown in TB, for example `1024.0 TB`.
 - Sizes that round up to 1024 of a unit are shown in the next unit up, so a total just below 1 MiB reads `1.0 MB` instead of `1024.0 KB`; the same holds for GB and TB.
