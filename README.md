@@ -35,7 +35,7 @@ Sync clients sometimes leave several versions of one file side by side: `notes.m
 - **Nothing deleted blind.** `clean` is a dry run until `--apply`. It backs up every copy, checks each file's hash right before it deletes the file, and records the plan and every action in a manifest and a journal, so the record survives a run that ends abruptly.
 - **Doubtful groups wait for you.** A flagged group stays as it is until you review it (`check --diff`) and accept it (`--accept`).
 - **Safe in synced folders.** It deletes from the highest number down and finds the kept copy by its hash when the sync client renumbers the files.
-- **Read-only checks.** `scan` and `check` are read-only, so they can run on any folder, on Windows, Linux and macOS.
+- **Read-only by default.** `scan` reads metadata. `check` reads the copies and only writes reports you request with `--json` or `--write-flagged`.
 
 ## Where numbered copies come from
 
@@ -91,7 +91,9 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 
 `scan` and `check` name two kinds of folder under the summary, relative to the scanned folder, up to 20 of each followed by "and N more" (`check --json` keeps the full lists, as `numbered_dirs`, `unreadable_dirs` and `lone_files`, all with absolute paths as walked): numbered folders such as `Projects (1)`, which are never renamed or merged (the groups inside them are cleaned only with `--include-warned`), and folders that could not be listed, whose files are missing from the result. Exit codes of `scan`: 0, or 1 when a folder could not be listed, because groups may then be missing from its list; numbered folders alone leave it at 0.
 
-`check` looks at the `--json` and `--write-flagged` paths before it reads anything: a path that is a folder, or whose parent folder does not exist, is named in a message and ends the command with exit code 2, so a typo costs no check. An existing file is overwritten. Whether a file can be written, for example a read-only one, shows only when it is written, after the verdict: `check` then names the option, the path and the reason, still writes the other report, and exits with 2, so no failure ends in a traceback. An `--accept` file that cannot be opened or read is handled like a malformed one, for `check` and `clean`: "Cannot use the accept file: ..." and exit code 2, before any copy is read.
+Before scanning, `check` validates both report paths. Their parent folders must exist. Use different files for `--json`, `--write-flagged` and `--accept`, even when multiple names refer to the same file. Each destination must be new, empty or an earlier report of the same kind. A flagged report is reusable only while all entries remain commented out. Save your review under a separate name before requesting another report.
+
+An invalid path or an unreadable accept file exits with code 2 before scanning. A write failure after the verdict also exits with code 2. The command identifies the affected option, path and reason, and still tries the other validated report.
 
 ## Groups and copies
 

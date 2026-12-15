@@ -18,9 +18,9 @@ from numbered_copies.rules import (
     check_folder,
     evaluate_group,
     fingerprint,
+    flagged_report,
     format_time,
     read_accept_file,
-    write_flagged,
 )
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
@@ -34,7 +34,7 @@ posix_only = pytest.mark.skipif(
     sys.platform == "win32", reason="Windows file names cannot hold these characters"
 )
 # Characters that `str.splitlines()` ends a line at, each with the visible escape that
-# `write_flagged` writes instead. Windows file names may hold the first three; Linux and macOS
+# `flagged_report` generates instead. Windows file names may hold the first three; Linux and macOS
 # names hold all of them.
 LINE_ENDS = [
     pytest.param("\x85", r"\x85", id="next-line"),
@@ -654,9 +654,10 @@ def test_write_flagged_starts_every_entry_commented_out(tmp_path: Path) -> None:
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    counts = write_flagged(report, flagged_file)
+    text, count, blocked = flagged_report(report)
+    flagged_file.write_text(text, encoding="utf-8")
 
-    assert counts == (2, 0)
+    assert (count, blocked) == (2, 0)
     assert read_accept_file(flagged_file) == {}
 
 
@@ -667,7 +668,8 @@ def test_accept_file_round_trip(tmp_path: Path) -> None:
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    write_flagged(report, flagged_file)
+    text, _, _ = flagged_report(report)
+    flagged_file.write_text(text, encoding="utf-8")
     _uncomment(flagged_file, "sub/bad.md")
     accepted = read_accept_file(flagged_file)
     rechecked = check_folder(scan_folder(tmp_path), accepted=accepted)
@@ -686,13 +688,13 @@ def test_write_flagged_writes_rule_9_groups_as_comments_only(tmp_path: Path) -> 
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    counts = write_flagged(report, flagged_file)
-    text = flagged_file.read_text(encoding="utf-8")
+    text, count, blocked = flagged_report(report)
+    flagged_file.write_text(text, encoding="utf-8")
     flagged_file.write_text(re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", "", text), encoding="utf-8")
 
     empty = next(g for g in report.groups if g.group.plain_name == "e.md")
     bad = next(g for g in report.groups if g.group.plain_name == "bad.md")
-    assert counts == (2, 1)
+    assert (count, blocked) == (2, 1)
     assert "rule 9: (1) is empty" in text
     assert re.search(r"cannot be accepted.*e\.md", text)
     assert fingerprint(empty.contents) not in text
@@ -707,7 +709,8 @@ def test_a_line_end_in_a_file_name_cannot_smuggle_an_entry_into_the_flagged_file
     _ladder(tmp_path, f"y{LINE_SEPARATOR}{fp}  x.md", FLAGGED)
     flagged_file = tmp_path / "flagged.txt"
 
-    write_flagged(check_folder(scan_folder(tmp_path)), flagged_file)
+    text, _, _ = flagged_report(check_folder(scan_folder(tmp_path)))
+    flagged_file.write_text(text, encoding="utf-8")
     accepted = read_accept_file(flagged_file)
 
     assert accepted == {}
@@ -727,10 +730,10 @@ def test_a_line_end_in_a_name_a_reason_quotes_cannot_smuggle_an_entry(tmp_path: 
     report = check_folder(scan_folder(scanned))
     flagged_file = tmp_path / "flagged.txt"
 
-    counts = write_flagged(report, flagged_file)
-    text = flagged_file.read_text(encoding="utf-8")
+    text, count, blocked = flagged_report(report)
+    flagged_file.write_text(text, encoding="utf-8")
 
-    assert counts == (1, 0)
+    assert (count, blocked) == (1, 0)
     assert "spellings differ" in text
     assert text.splitlines() == text.removesuffix("\n").split("\n")
     assert read_accept_file(flagged_file) == {}
@@ -743,8 +746,8 @@ def test_a_line_end_in_the_scanned_folders_path_cannot_smuggle_an_entry(tmp_path
     _ladder(scanned, "x.md", FLAGGED)
     flagged_file = tmp_path / "flagged.txt"
 
-    write_flagged(check_folder(scan_folder(scanned)), flagged_file)
-    text = flagged_file.read_text(encoding="utf-8")
+    text, _, _ = flagged_report(check_folder(scan_folder(scanned)))
+    flagged_file.write_text(text, encoding="utf-8")
 
     assert r"sync\u2028" in text
     assert text.splitlines() == text.removesuffix("\n").split("\n")
@@ -761,13 +764,13 @@ def test_write_flagged_writes_a_group_with_a_line_end_in_its_path_as_comments_on
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    counts = write_flagged(report, flagged_file)
-    text = flagged_file.read_text(encoding="utf-8")
+    text, count, blocked = flagged_report(report)
+    flagged_file.write_text(text, encoding="utf-8")
     unedited = read_accept_file(flagged_file)
     flagged_file.write_text(re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", "", text), encoding="utf-8")
 
     plain = next(g for g in report.groups if g.group.relative_to(tmp_path) == "bad.md")
-    assert counts == (2, 0)
+    assert (count, blocked) == (2, 0)
     assert text.splitlines() == text.removesuffix("\n").split("\n")
     assert re.search(rf"cannot be accepted.*dir{re.escape(escape)}name/bad\.md", text)
     assert unedited == {}
@@ -839,6 +842,18 @@ def test_accept_file_keeps_paths_exactly_as_written(tmp_path: Path) -> None:
     }
 
 
+def test_bare_terminal_cr_belongs_to_the_accepted_path(tmp_path: Path) -> None:
+    """An unterminated entry cannot turn a different name into an acceptance for x.md."""
+    fp = _reviewed_fingerprint(tmp_path)
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_bytes(f"# comment\r\n{fp}  x.md\r".encode())
+    entries = read_accept_file(accept_file)
+    assert entries == {"x.md\r": fp}
+    report = check_folder(scan_folder(tmp_path), accepted=entries)
+    assert report.verdict is Status.RED
+    assert not report.groups[0].accepted
+
+
 def test_accept_file_reads_windows_line_ends(tmp_path: Path) -> None:
     r"""A file saved with `\r\n` line ends gives the same paths as one with `\n`."""
     fp = "0123456789abcdef"
@@ -863,7 +878,7 @@ def test_accept_file_lines_end_only_at_a_line_feed(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "line",
     [
-        "0123456789abcdef docs/a.md",  # one space, not the two write_flagged writes
+        "0123456789abcdef docs/a.md",  # one space, not the two flagged_report emits
         "0123456789abcdef\tdocs/a.md",
         "0123456789abcdef  ",  # no path
         "0123456789abcdef      ",  # only spaces

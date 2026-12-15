@@ -19,7 +19,7 @@ from numbered_copies import cleanup, cli, copies
 from numbered_copies.cli import app
 from numbered_copies.copies import ScanResult, scan_folder
 from numbered_copies.rules import check_folder, fingerprint, format_time
-from tests.helpers import before_first_call, make_dangling_link
+from tests.helpers import before_first_call, deny_path, make_dangling_link
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 # Local time to the minute; the seconds are exact in every time zone (offsets are whole minutes).
@@ -51,7 +51,7 @@ def read_only_file(tmp_path: Path) -> Iterator[Path]:
         Path: The file.
     """
     path = tmp_path / "read-only.txt"
-    path.write_text("old", encoding="utf-8")
+    path.touch()
     path.chmod(stat.S_IREAD)
     try:
         if os.access(path, os.W_OK):
@@ -323,19 +323,191 @@ def test_check_names_every_unusable_output_path(
     assert f"--write-flagged: {tmp_path} " in out
 
 
-def test_check_overwrites_existing_output_files(root: Path, tmp_path: Path) -> None:
-    """An output path that is an existing file is overwritten, as before."""
+def test_check_refreshes_empty_files_and_its_own_reports(root: Path, tmp_path: Path) -> None:
+    """An empty destination and a report from a previous run can both be used."""
+    report = tmp_path / "report.json"
+    flagged = tmp_path / "flagged.txt"
+    report.touch()
+    flagged.touch()
+    arguments = ("check", root, "--json", report, "--write-flagged", flagged)
+    assert _run(*arguments) == 0
+    assert json.loads(report.read_bytes())["verdict"] == "green"
+    assert "a.md" not in flagged.read_text(encoding="utf-8")
+
     _ladder(root, "a.md", ["longer text", "short"])
-    report_path = tmp_path / "report.json"
-    flagged_path = tmp_path / "flagged.txt"
-    report_path.write_text("old", encoding="utf-8")
-    flagged_path.write_text("old", encoding="utf-8")
+    assert _run(*arguments) == 2
+    assert json.loads(report.read_bytes())["verdict"] == "red"
+    assert "a.md" in flagged.read_text(encoding="utf-8")
 
-    code = _run("check", root, "--json", report_path, "--write-flagged", flagged_path)
 
-    assert code == 2
-    assert json.loads(report_path.read_text(encoding="utf-8"))["verdict"] == "red"
-    assert "a.md" in flagged_path.read_text(encoding="utf-8")
+@pytest.mark.parametrize("option", ["--json", "--write-flagged"])
+@pytest.mark.parametrize("kind", ["note", "hard link", "wrong kind", "binary", "invalid marker"])
+def test_check_refuses_an_unrelated_file_before_scanning(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+    option: str,
+    kind: str,
+) -> None:
+    """Neither output may overwrite user data, even through another name."""
+    note, _copy = _ladder(root, "note.md", ["my work", "more work"])
+    path = tmp_path / "destination"
+    if kind == "note":
+        path = note
+    elif kind == "hard link":
+        path.hardlink_to(note)
+    elif kind == "wrong kind":
+        _run("check", root, "--json" if option == "--write-flagged" else "--write-flagged", path)
+    elif kind == "binary":
+        path.write_bytes(b"\xff\x01")
+    else:
+        path.write_bytes(b'{"tool": 123}')
+    original = path.read_bytes()
+    capsys.readouterr()
+    monkeypatch.setattr(
+        cli, "scan_folder", lambda *_args, **_kwargs: pytest.fail("unexpected scan")
+    )
+
+    assert _run("check", root, option, path) == 2
+
+    output = capsys.readouterr().out
+    assert option in output
+    assert str(path) in output
+    assert path.read_bytes() == original
+    assert note.read_bytes() == b"my work"
+
+
+def test_check_cannot_overwrite_a_cleanup_manifest(root: Path, tmp_path: Path) -> None:
+    """The cleanup manifest has the same tool marker as a report and must survive."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "backup"
+    assert _run("clean", root, "--apply", "--yes", "--backup-dir", backup) == 0
+    manifest = backup / "manifest.json"
+    original = manifest.read_bytes()
+
+    assert _run("check", root, "--json", manifest) == 2
+
+    assert manifest.read_bytes() == original
+
+
+def test_a_reviewed_flagged_file_protects_both_outputs(root: Path, tmp_path: Path) -> None:
+    """An uncommented acceptance prevents either report from being written."""
+    _ladder(root, "note.md", ["longer", "x"])
+    flagged = tmp_path / "review.txt"
+    report = tmp_path / "report.json"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    reviewed = flagged.read_bytes()
+    assert _run("check", root, "--json", report, "--write-flagged", flagged) == 2
+    assert not report.exists()
+    assert flagged.read_bytes() == reviewed
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("--json", "--write-flagged"), ("--accept", "--json"), ("--accept", "--write-flagged")],
+)
+@pytest.mark.parametrize("alias", ["same", "resolved", "hard link"])
+def test_check_refuses_shared_input_and_output_paths(
+    root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    first: str,
+    second: str,
+    alias: str,
+) -> None:
+    """A path may be used for only one of the three options."""
+    path = tmp_path / "report"
+    if first == "--accept" or alias == "hard link":
+        path.touch()
+    other = path
+    if alias == "hard link":
+        other = tmp_path / "also"
+        other.hardlink_to(path)
+    elif alias == "resolved":
+        other = root / ".." / path.name
+
+    assert _run("check", root, first, path, second, other) == 2
+
+    output = "".join(capsys.readouterr().out.split())
+    assert first in output
+    assert second in output
+    assert "Verdict" not in output
+    assert not path.exists() or path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("option", ["--json", "--write-flagged"])
+def test_a_note_written_during_the_scan_survives(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str, *, existing: bool
+) -> None:
+    """A destination that arrives or changes during a scan must stay intact."""
+    destination = tmp_path / "out"
+    if existing:
+        destination.touch()
+    before_first_call(
+        monkeypatch, cli, "scan_folder", lambda: destination.write_bytes(b"incoming")
+    )
+    assert _run("check", root, option, destination) == 2
+    assert destination.read_bytes() == b"incoming"
+
+
+@pytest.mark.parametrize(
+    ("command", "option"),
+    [
+        ("clean", "--accept"),
+        ("check", "--accept"),
+        ("check", "--json"),
+        ("check", "--write-flagged"),
+    ],
+)
+@pytest.mark.parametrize(
+    "where", ["path", "parent", pytest.param("permissions", marks=posix_permissions)]
+)
+def test_inaccessible_report_or_accept_path_refuses_before_scanning(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    option: str,
+    where: str,
+) -> None:
+    """Inaccessible paths produce an option, filename and reason on every Python version.
+
+    Args:
+        root: Source which must not be scanned.
+        tmp_path: Parent of the inaccessible file.
+        monkeypatch: Injects a stat error and fails on a scan.
+        capsys: Captures the diagnostic.
+        command: Command using the input or output.
+        option: Option whose path cannot be inspected.
+        where: Fail a file or parent stat, or use real restrictive permissions.
+    """
+    folder = tmp_path / "private"
+    folder.mkdir()
+    path = folder / "testfile"
+    path.touch()
+    monkeypatch.setattr(
+        cli, "scan_folder", lambda *_args, **_kwargs: pytest.fail("unexpected scan")
+    )
+    if where == "permissions":
+        folder.chmod(0)
+    else:
+        deny_path(monkeypatch, "stat", path if where == "path" else folder)
+    try:
+        assert _run(command, root, option, path) == 2
+    finally:
+        if where == "permissions":
+            folder.chmod(0o700)
+
+    output = "".join(capsys.readouterr().out.split())
+    assert option in output
+    assert path.name in output
+    assert "Permissiondenied" in output
+    assert path.read_bytes() == b""
 
 
 @pytest.mark.parametrize(
@@ -364,7 +536,7 @@ def test_check_names_a_report_it_cannot_write_and_exits_2(
     assert code == 2
     assert f"{failing}: {read_only_file}: " in out
     assert "Permission denied" in out
-    assert read_only_file.read_text(encoding="utf-8") == "old"
+    assert read_only_file.read_bytes() == b""
     assert written.stat().st_size > 0
     assert "Verdict" in out  # the check itself ran and was shown
 

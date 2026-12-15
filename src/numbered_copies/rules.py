@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ACCEPTABLE_RULES",
+    "FLAGGED_HEADER",
     "RULES",
     "FolderReport",
     "GroupReport",
@@ -41,9 +42,9 @@ __all__ = [
     "copy_label",
     "evaluate_group",
     "fingerprint",
+    "flagged_report",
     "format_time",
     "read_accept_file",
-    "write_flagged",
 ]
 
 RULES: dict[int, str] = {
@@ -63,13 +64,15 @@ RULES: dict[int, str] = {
 # Rules whose red result turns yellow once the user has reviewed and accepted the group.
 ACCEPTABLE_RULES = frozenset({2, 3, 4, 5, 6, 7})
 
+FLAGGED_HEADER = "# Groups flagged red by `numbered-copies check` in:"
+
 # An accept-file entry: the reviewed group's fingerprint, exactly two spaces, and its relative
 # path to the end of the line, with any spaces it starts or ends with. Whitespace before the
 # fingerprint is ignored, and the path needs at least one character that is not whitespace.
 _ACCEPT_ENTRY = re.compile(r"^\s*(?P<fingerprint>[0-9a-f]{16}) {2}(?P<path>.*\S.*)$")
 
 # The characters `str.splitlines()` ends a line at. The accept file's lines end only at a line
-# feed, but an editor or another program may split at these too, so `write_flagged` never writes
+# feed, but an editor or another program may split at these too, so `flagged_report` never writes
 # one: in a comment it shows an escape such as ``\u2028`` instead, and a group whose path holds
 # one gets no entry.
 _LINE_END_CHARS = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
@@ -285,7 +288,7 @@ def read_accept_file(path: Path) -> dict[str, str]:
     """Read the groups a user accepted after review.
 
     Each entry is the group's fingerprint, exactly two spaces, and its path relative to the
-    scanned folder, as `write_flagged` writes it (backslashes count as forward slashes). The
+    scanned folder, as `flagged_report` writes it (backslashes count as forward slashes). The
     path is kept exactly as written up to the end of the line, including spaces at either end.
     Whitespace before the fingerprint, blank lines, and lines starting with ``#`` (after
     optional whitespace) are ignored.
@@ -307,7 +310,7 @@ def read_accept_file(path: Path) -> dict[str, str]:
     """
     entries = {}
     content = path.read_bytes().decode("utf-8-sig")
-    lines = [line.removesuffix("\r") for line in content.split("\n")]
+    lines = content.replace("\r\n", "\n").split("\n")
     for number, line in enumerate(lines, start=1):
         text = line.strip()
         if not text or text.startswith("#"):
@@ -322,8 +325,8 @@ def read_accept_file(path: Path) -> dict[str, str]:
     return entries
 
 
-def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
-    r"""Write every flagged group as a commented-out accept entry, after a comment saying why.
+def flagged_report(report: FolderReport) -> tuple[str, int, int]:
+    r"""Format every flagged group as a commented-out accept entry, after a comment saying why.
 
     Accepting is opt-in: the user removes the ``# `` in front of the entries of the groups
     they reviewed. Each entry carries the group's fingerprint, so an acceptance lapses if the
@@ -339,19 +342,15 @@ def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
 
     Args:
         report: The folder report.
-        path: File to write.
 
     Returns:
-        tuple[int, int]: Number of flagged groups written, and how many of them cannot be
-            accepted because they fail rule 9. A group without an entry because of a line-end
-            character in its path is not counted in the second number.
-
-    Raises:
-        OSError: If the file cannot be written.
+        tuple[str, int, int]: Report text, number of flagged groups, and how many of them
+            fail rule 9. A path containing a line-end character alone does not count
+            toward the last number.
     """
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     lines = [
-        "# Groups flagged red by `numbered-copies check` in:",
+        FLAGGED_HEADER,
         f"# {_escape_line_ends(str(report.scan.root))}",
         "# Every entry starts commented out. To accept a group you have reviewed, remove the",
         '# "# " in front of its entry, then pass this file to `clean --accept`, which then',
@@ -375,8 +374,7 @@ def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
             )
         else:
             lines.append(f"# {fingerprint(group.contents)}  {relative}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return len(flagged), sum(not group.acceptable for group in flagged)
+    return "\n".join(lines) + "\n", len(flagged), sum(not group.acceptable for group in flagged)
 
 
 def copy_label(number: int) -> str:

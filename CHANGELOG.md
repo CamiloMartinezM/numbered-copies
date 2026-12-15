@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `check` protects existing files and reviewed acceptances from report writes. Only empty files and earlier reports of the requested kind can be reused. Aliased paths and permission failures are reported before scanning. The Python helper `flagged_report` returns the report text and counts so that both outputs use the same write checks (#41, #68).
+- A carriage return at the end of an accept file is no longer silently stripped from a path unless a line feed follows it (#72).
+
 - Cleanup flushes newly created backup parents where supported and reports disk errors. It rechecks the group after flushing the journal, catches extra hard links and directory links, and refuses broken backup paths before confirmation (#64–#67, #71).
 - The manifest and journal preserve filesystem names that cannot be encoded directly as UTF-8. Recovery instructions explain how to distinguish recorded deletions from verified backups, including in skipped groups (#69, #70).
 

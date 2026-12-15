@@ -14,6 +14,7 @@ import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Annotated
 
 from cyclopts import App, Parameter, validators
@@ -39,15 +40,16 @@ from numbered_copies.cleanup import (
 from numbered_copies.copies import CopyFile, Group, ScanResult, scan_folder
 from numbered_copies.files import format_size_bytes
 from numbered_copies.rules import (
+    FLAGGED_HEADER,
     RULES,
     FolderReport,
     GroupReport,
     Status,
     check_folder,
     copy_label,
+    flagged_report,
     format_time,
     read_accept_file,
-    write_flagged,
 )
 
 if TYPE_CHECKING:
@@ -88,9 +90,6 @@ _ExistingFolder = Annotated[
 ]
 # One value per flag, so a folder argument after the option is never taken as a pattern.
 _ExcludeDirs = Annotated[list[str] | None, Parameter(name="--exclude-dir", consume_multiple=False)]
-_AcceptFile = Annotated[
-    Path | None, Parameter(validator=validators.Path(exists=True, dir_okay=False))
-]
 
 
 @app.command
@@ -132,17 +131,18 @@ def check(
     /,
     *,
     exclude_dir: _ExcludeDirs = None,
-    accept: _AcceptFile = None,
+    accept: Path | None = None,
     json_path: Annotated[Path | None, Parameter(name="--json")] = None,
     write_flagged_to: Annotated[Path | None, Parameter(name="--write-flagged")] = None,
     diff: bool = False,
 ) -> int:
     """Read every copy, check the ten rules, and show each as green, yellow, or red.
 
-    Exits with 0 for green, 1 for yellow, and 2 for red. It also exits with 2 before it reads
-    any copy when the accept file cannot be used or a --json or --write-flagged path is a
-    folder or has no parent folder, and with 2 after the verdict when a report cannot be
-    written; the other report is still written.
+    Exits with 0 for green, 1 for yellow and 2 for red. Report paths must be distinct
+    from one another and from --accept. Only empty files and previous reports of the same
+    kind can be overwritten. All entries in a flagged report must still be commented out.
+    An unusable path or accept file exits 2 before scanning. A write failure after the
+    verdict also exits 2 and the other requested report is still attempted.
 
     Args:
         folder: Folder to check.
@@ -166,25 +166,26 @@ def check(
     accepted = _read_accept(accept)
     if accepted is None:
         return 2
-    if not _output_paths_ok({"--json": json_path, "--write-flagged": write_flagged_to}):
+    outputs = _check_outputs({"--json": json_path, "--write-flagged": write_flagged_to}, accept)
+    if outputs is None:
         return 2
     report = _check(root, exclude_dir, accepted)
     _print_report(report, diff=diff, include_warned=False)
     write_failed = False
     if json_path is not None:
         try:
-            json_path.write_text(
-                json.dumps(_report_json(report), indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-        except OSError as error:
+            text = json.dumps(_report_json(report), indent=2, ensure_ascii=False)
+            _write_report(json_path, text, outputs["--json"])
+        except (OSError, ValueError) as error:
             _print_write_error("--json", json_path, error)
             write_failed = True
         else:
             _console.print(f"Report written to {escape(str(json_path))}")
     if write_flagged_to is not None:
         try:
-            count, not_acceptable = write_flagged(report, write_flagged_to)
-        except OSError as error:
+            text, count, not_acceptable = flagged_report(report)
+            _write_report(write_flagged_to, text, outputs["--write-flagged"])
+        except (OSError, ValueError) as error:
             _print_write_error("--write-flagged", write_flagged_to, error)
             write_failed = True
         else:
@@ -203,7 +204,7 @@ def clean(
     /,
     *,
     exclude_dir: _ExcludeDirs = None,
-    accept: _AcceptFile = None,
+    accept: Path | None = None,
     skip_flagged: bool = False,
     include_warned: bool = False,
     apply: bool = False,
@@ -358,51 +359,141 @@ def _read_accept(accept: Path | None) -> dict[str, str] | None:
     if accept is None:
         return {}
     try:
+        if not S_ISDIR(accept.parent.stat().st_mode):
+            raise ValueError("the parent is not a folder")
+        if not S_ISREG(accept.stat().st_mode):
+            raise ValueError("expected a regular file")
         return read_accept_file(accept)
     except (OSError, ValueError) as error:
-        _console.print(f"[bold red]Cannot use the accept file:[/] {escape(str(error))}")
+        _console.print(
+            f"[bold red]Cannot use the accept file:[/] --accept {escape(str(accept))}: "
+            f"{escape(str(error))}"
+        )
         return None
 
 
-def _print_write_error(option: str, path: Path, error: OSError) -> None:
+def _print_write_error(option: str, path: Path, error: OSError | ValueError) -> None:
     """Print which report could not be written, where, and why.
 
     Args:
         option: The option that names the report, such as ``"--json"``.
         path: The path given for it.
-        error: The file-system error.
+        error: Why the file could not be written.
     """
     _console.print(
         f"[bold red]Cannot write {option}:[/] {escape(str(path))}: {escape(str(error))}"
     )
 
 
-def _output_paths_ok(paths: dict[str, Path | None]) -> bool:
-    """Check that no output path is a folder and each one's parent folder exists, before any scan.
-
-    Only those two mistakes are caught, so that a typo costs no check; whether the file can
-    be written, for example with the permissions of its folder, shows when it is written.
-    The reason is printed for every path that fails.
+def _check_outputs(
+    paths: dict[str, Path | None], accept: Path | None
+) -> dict[str, os.stat_result | None] | None:
+    """Check all destinations and their aliases before scanning or writing either report.
 
     Args:
-        paths: Option name mapped to the path given for it, or None when not given.
+        paths: Output option names and the paths supplied for them.
+        accept: The input file to protect, if present.
 
     Returns:
-        bool: False when a path is an existing folder or its parent folder does not exist.
+        dict[str, os.stat_result | None] | None: The original file information for each
+            requested report, with None for a free name. Return None on any refusal.
     """
+    checked: dict[str, os.stat_result | None] = {}
+    seen = {"--accept": accept} if accept is not None else {}
     ok = True
     for option, path in paths.items():
         if path is None:
             continue
-        if path.is_dir():
-            problem = "is a folder, not a file"
-        elif not path.parent.is_dir():
-            problem = "cannot be written: its parent folder does not exist"
-        else:
-            continue
-        _console.print(f"[bold red]Cannot use {option}:[/] {escape(str(path))} {problem}")
-        ok = False
-    return ok
+        try:
+            if not S_ISDIR(path.parent.stat().st_mode):
+                raise ValueError("its parent is not a folder")
+            try:
+                existing = path.stat()
+            except FileNotFoundError:
+                if path.is_symlink() or path.is_junction():
+                    raise ValueError("the destination is a broken link") from None
+                existing = None
+            for other_option, other in seen.items():
+                if path.resolve() == other.resolve() or (
+                    existing is not None
+                    and (other_option == "--accept" or checked[other_option] is not None)
+                    and os.path.samefile(path, other)
+                ):
+                    raise ValueError(f"names the same file as {other_option}")
+            if existing is not None:
+                if not S_ISREG(existing.st_mode):
+                    raise ValueError("expected a regular file")
+                if existing.st_size:
+                    _check_previous_report(option, path)
+            checked[option] = existing
+            seen[option] = path
+        except (OSError, ValueError, RuntimeError) as error:
+            _console.print(
+                f"[bold red]Cannot use {option}:[/] {escape(str(path))} {escape(str(error))}"
+            )
+            ok = False
+    return checked if ok else None
+
+
+def _check_previous_report(option: str, path: Path) -> None:
+    """Refuse an unrelated file or a flagged report containing a user's review.
+
+    Args:
+        option: Report type, either --json or --write-flagged.
+        path: Nonempty file that would be replaced.
+
+    Raises:
+        ValueError: If the file cannot be recognized as a reusable report.
+        OSError: If the file cannot be read.
+    """
+    content = path.read_bytes().decode("utf-8-sig")
+    if option == "--json":
+        try:
+            report = json.loads(content)
+        except (ValueError, RecursionError):
+            report = None
+        if isinstance(report, dict) and "backup_dir" in report:
+            raise ValueError("refusing to overwrite a cleanup manifest")
+        tool = report.get("tool") if isinstance(report, dict) else None
+        if not isinstance(tool, str) or not tool.startswith("numbered-copies"):
+            raise ValueError(
+                "refusing to overwrite a file that is not a numbered-copies JSON report"
+            )
+    else:
+        header, *lines = content.replace("\r\n", "\n").split("\n")
+        if header != FLAGGED_HEADER:
+            raise ValueError("refusing to overwrite a file that is not a flagged report")
+        if any(line.strip() and not line.lstrip().startswith("#") for line in lines):
+            raise ValueError("refusing to overwrite a flagged report with uncommented entries")
+
+
+def _write_report(path: Path, text: str, previous: os.stat_result | None) -> None:
+    """Create a report exclusively or update the unchanged file checked before the scan.
+
+    Args:
+        path: Validated output path.
+        text: Complete contents to write.
+        previous: Pre-scan file information, or None if the name was free.
+
+    Raises:
+        OSError: If opening, writing or truncating the report fails.
+        ValueError: If the destination changed or the report cannot be encoded.
+    """
+    data = text.replace("\n", os.linesep).encode("utf-8")
+    if previous is None:
+        with path.open("xb") as output:
+            output.write(data)
+        return
+    with path.open("r+b") as existing:
+        current = os.fstat(existing.fileno())
+        if (
+            not os.path.samestat(previous, current)
+            or previous.st_size != current.st_size
+            or previous.st_mtime_ns != current.st_mtime_ns
+        ):
+            raise ValueError("the destination changed during the scan")
+        existing.write(data)
+        existing.truncate()
 
 
 def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) -> FolderReport:
