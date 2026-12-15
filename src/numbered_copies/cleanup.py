@@ -171,7 +171,7 @@ def plan_cleanup(
     """
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     if flagged and not skip_flagged:
-        raise CleanupRefusedError(_flagged_refusal(flagged))
+        raise CleanupRefusedError(_flagged_refusal(flagged, report.scan.root))
     planned = []
     for group_report in report.groups:
         if group_report.verdict is Status.RED:
@@ -475,7 +475,7 @@ def _recovery_guidance(
     )
 
 
-def _flagged_refusal(flagged: list[GroupReport]) -> str:
+def _flagged_refusal(flagged: list[GroupReport], root: Path) -> str:
     """Explain why flagged groups stop the cleanup and what the user can do about them.
 
     `--accept` is suggested only when some flagged group can be accepted; groups that fail
@@ -483,6 +483,7 @@ def _flagged_refusal(flagged: list[GroupReport]) -> str:
 
     Args:
         flagged: The flagged groups; not empty.
+        root: Scanned folder, used to identify paths the review file cannot represent.
 
     Returns:
         str: The refusal message.
@@ -495,6 +496,11 @@ def _flagged_refusal(flagged: list[GroupReport]) -> str:
             f"{message} and {'all fail' if count != 1 else 'fails'} rule 9, which cannot be "
             f"accepted. Review {'them' if count != 1 else 'it'}, or leave flagged groups out "
             "with --skip-flagged."
+        )
+    if not any(group.has_accept_entry(root) for group in flagged):
+        return (
+            f"{message}. No entry can be accepted because of a line separator in a path "
+            "or a rule 9 failure. Review the files or leave them out with --skip-flagged."
         )
     if blocked:
         message += f" ({blocked} fail{'s' if blocked == 1 else ''} rule 9 and cannot be accepted)"

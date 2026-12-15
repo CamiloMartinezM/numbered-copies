@@ -93,10 +93,27 @@ jobs:
           uv run coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
           uv run coverage xml
       - name: Draw the badges
+        env:
+          TEST_RESULT: ${{ needs.tests.result }}
         run: |
           mkdir badges
           uvx --from "genbadge[tests,coverage]==1.1.3" genbadge coverage -i coverage.xml -o badges/coverage.svg
-          uvx --from "genbadge[tests,coverage]==1.1.3" genbadge tests -i junit-ubuntu-latest-3.14.xml -o badges/tests.svg
+          uv run --no-project --with "genbadge[tests]==1.1.3" python - <<'PY'
+          import os
+          from pathlib import Path
+
+          from genbadge import Badge
+          from genbadge.utils_junit import get_test_stats
+
+          results = [get_test_stats(str(path)) for path in Path(".").glob("junit-*.xml")]
+          failed = any(result.failed or result.errors for result in results)
+          if failed or not results or os.environ["TEST_RESULT"] != "success":
+              badge = Badge("test runs", "failed", "red")
+          else:
+              total = sum(result.success for result in results)
+              badge = Badge("test runs", str(total), "green")
+          badge.write_to("badges/tests.svg")
+          PY
       # The badges live on a branch of their own, rewritten on every push to main, so that main
       # gets no badge commits.
       - name: Publish the badges

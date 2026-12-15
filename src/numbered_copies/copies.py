@@ -91,6 +91,7 @@ class Group:
             number.
         copies: Files of the group keyed by copy number, ascending; 0 is the plain file. When
             several files share a number, this holds the first of them by name.
+        all_copies: Every scanned file, ordered by copy number and name, for display.
         nested: True when the plain name of this group is a copy name of another group's plain
             name in the same folder, or the other way round, as in ``a.md``, ``a (1).md``,
             ``a (1) (1).md``. The file between them need not exist: ``a.md``, ``a (1).md``,
@@ -106,6 +107,7 @@ class Group:
     folder: Path
     plain_name: str
     copies: dict[int, CopyFile]
+    all_copies: list[CopyFile]
     nested: bool
     spelling_files: list[str]
     slot_collisions: dict[int, list[str]]
@@ -145,8 +147,7 @@ class ScanResult:
         root: The scanned folder as given.
         files_scanned: Number of files seen.
         groups: Groups sorted by their relative path.
-        numbered_dirs: Folders whose names end in ``" (N)"``, as `is_numbered_folder_name`
-            decides (reported, not grouped).
+        numbered_dirs: Folders recognized by `is_numbered_folder_name` (reported, not grouped).
         unreadable_dirs: Folders that could not be listed, so their files are missing.
         lone_files: Numbered files with a number below 1000 that belong to no group: no plain
             file and no other copy of their plain name in their folder, such as a lone
@@ -239,7 +240,10 @@ def is_numbered_folder_name(name: str) -> bool:
         >>> is_numbered_folder_name("v1.2")
         False
     """
-    return _COPY_STEM.match(name) is not None or parse_copy_name(name) is not None
+    if re.fullmatch(r".+ \([1-9][0-9]*\)", name, flags=re.DOTALL):
+        return True
+    # Retain the older extension forms without admitting a trailing newline as a suffix.
+    return bool(PurePath(name).suffix) and parse_copy_name(name) is not None
 
 
 def group_key(plain_name: str) -> str:
@@ -446,10 +450,14 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
 
     groups = []
     for key, members in numbered.items():
-        copies = {
-            number: _stat_copy(folder / slot_names[0], number)
+        all_copies = [
+            _stat_copy(folder / name, number)
             for number, slot_names in sorted(members.items())
-        }
+            for name in slot_names
+        ]
+        copies: dict[int, CopyFile] = {}
+        for copy in all_copies:
+            copies.setdefault(copy.number, copy)
         file_of_spelling: dict[str, str] = {}
         for number, slot_names in sorted(members.items()):
             spelling = slot_names[0] if number == 0 else spelling_of_copy[slot_names[0]]
@@ -464,6 +472,7 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
                 folder,
                 plain_names[key],
                 copies,
+                all_copies,
                 key in nested_keys,
                 list(file_of_spelling.values()),
                 collisions,

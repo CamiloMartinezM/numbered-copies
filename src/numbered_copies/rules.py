@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from numbered_copies.copies import (
+    CopyFile,
     FileContent,
     Group,
     ScanResult,
@@ -131,6 +132,16 @@ class GroupReport:
     def acceptable(self) -> bool:
         """Whether a review could accept this group: False when it fails rule 9."""
         return not _fails_rule_9(self.results)
+
+    def content_for(self, copy: CopyFile) -> FileContent | None:
+        """Return checked contents only for the file compared at this copy number."""
+        if copy.path.name == self.group.copies[copy.number].path.name:
+            return self.contents[copy.number]
+        return None
+
+    def has_accept_entry(self, root: Path) -> bool:
+        """Whether the group can have an entry in the review file relative to this root."""
+        return self.acceptable and not _LINE_END_CHARS.search(self.group.relative_to(root))
 
 
 @dataclass(frozen=True)
@@ -260,7 +271,8 @@ def check_folder(
             number: read_content(copy.path, scanned_size=copy.size, scanned_mtime_ns=copy.mtime_ns)
             for number, copy in group.copies.items()
         }
-        reviewed = accepted.get(group.relative_to(scan.root))
+        relative = group.relative_to(scan.root)
+        reviewed = None if _LINE_END_CHARS.search(relative) else accepted.get(relative)
         report = evaluate_group(group, contents, accepted=reviewed == fingerprint(contents))
         in_numbered_folder = _numbered_folder_rule(group, scan.root)
         if in_numbered_folder is not None:
@@ -285,7 +297,7 @@ def fingerprint(contents: Mapping[int, FileContent]) -> str:
 
 
 def read_accept_file(path: Path) -> dict[str, str]:
-    """Read the groups a user accepted after review.
+    """Read requested acceptances, preserving exact paths for validation by `check_folder`.
 
     Each entry is the group's fingerprint, exactly two spaces, and its path relative to the
     scanned folder, as `flagged_report` writes it (backslashes count as forward slashes). The
@@ -367,7 +379,7 @@ def flagged_report(report: FolderReport) -> tuple[str, int, int]:
         shown = _escape_line_ends(relative)
         if not group.acceptable:
             lines.append(f"# cannot be accepted (rule 9), so it has no entry: {shown}")
-        elif shown != relative:
+        elif not group.has_accept_entry(report.scan.root):
             lines.append(
                 "# cannot be accepted through this file (its path holds a character that ends "
                 f"a line, shown escaped), so it has no entry: {shown}"
@@ -523,11 +535,13 @@ def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     skipped = _too_large(contents)
     if contents[kept].kind == "binary" and others:
         labels = ", ".join(copy_label(n) for n in others)
-        return RuleResult(5, Status.RED, f"{labels} UTF-8 text but ({kept}) is not")
+        detail = f"{labels} UTF-8 text but ({kept}) is not"
+        return RuleResult(5, Status.RED, _with_note(detail, skipped))
     binary_copies = [n for n, c in contents.items() if c.kind == "binary"]
     if kept_text is not None and binary_copies:
         labels = ", ".join(copy_label(n) for n in binary_copies)
-        return RuleResult(5, Status.RED, f"{labels} not UTF-8 text but ({kept}) is")
+        detail = f"{labels} not UTF-8 text but ({kept}) is"
+        return RuleResult(5, Status.RED, _with_note(detail, skipped))
     if kept_text is None or not others:
         return RuleResult(5, Status.NA, _no_text(contents))
     most = max(others, key=lambda n: (others[n], n))

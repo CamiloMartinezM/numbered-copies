@@ -261,16 +261,17 @@ def test_find_files_resolved_paths_are_absolute_without_dot_dot(nested_folder: P
     assert by_default == [str(files[0])]
 
 
-def test_find_files_resolve_reports_linked_files_at_their_real_location(
-    nested_folder: Path,
-) -> None:
-    """With ``resolve=True`` a file reached through a link is reported where it really is."""
-    make_folder_link(nested_folder / "link_to_x", nested_folder / "folder_x")
+def test_find_files_resolve_reports_linked_files_at_their_real_location(tmp_path: Path) -> None:
+    """The file outside the walk can only be discovered by following the directory link."""
+    root, target = tmp_path / "root", tmp_path / "target"
+    root.mkdir()
+    target.mkdir()
+    (target / "outside.txt").touch()
+    make_folder_link(root / "link", target)
 
-    files = find_files(nested_folder, name_patterns="x_file.txt", as_path=True)
+    files = find_files(root, name_patterns="outside.txt", as_path=True)
 
-    assert nested_folder.resolve() / "folder_x" / "x_file.txt" in files
-    assert not any("link_to_x" in f.parts for f in files)
+    assert files == [target.resolve() / "outside.txt"]
 
 
 def test_find_files_exclude_dirs_prunes_subtree(nested_folder: Path) -> None:
@@ -443,16 +444,16 @@ def test_find_dirs_resolved_paths_are_absolute_without_dot_dot(nested_folder: Pa
     assert by_default == dirs
 
 
-def test_find_dirs_resolve_reports_linked_dirs_at_their_real_location(
-    nested_folder: Path,
-) -> None:
-    """With ``resolve=True`` a linked folder is reported where it really is."""
-    make_folder_link(nested_folder / "link_to_a", nested_folder / "folder_a")
+def test_find_dirs_resolve_reports_linked_dirs_at_their_real_location(tmp_path: Path) -> None:
+    """The linked folder and its child are listed under their real paths."""
+    root, target = tmp_path / "root", tmp_path / "target"
+    root.mkdir()
+    (target / "child").mkdir(parents=True)
+    make_folder_link(root / "link", target)
 
-    dirs = find_dirs(nested_folder)
+    dirs = find_dirs(root)
 
-    assert nested_folder.resolve() / "folder_a" in dirs
-    assert not any("link_to_a" in d.parts for d in dirs)
+    assert dirs == [target.resolve(), target.resolve() / "child"]
 
 
 def test_find_dirs_onerror_receives_unlistable_dir(tmp_path: Path) -> None:

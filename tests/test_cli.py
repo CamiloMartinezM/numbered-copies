@@ -19,6 +19,7 @@ from numbered_copies import cleanup, cli, copies
 from numbered_copies.cli import app
 from numbered_copies.copies import ScanResult, scan_folder
 from numbered_copies.rules import check_folder, fingerprint, format_time
+from scripts.make_demo_gif import run_command
 from tests.helpers import before_first_call, deny_path, make_dangling_link
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
@@ -93,6 +94,40 @@ def test_scan_lists_groups_without_reading_content(
 
     assert _run("scan", root) == 0
     assert "a.md" in capsys.readouterr().out
+
+
+def test_scan_and_check_show_every_file_sharing_a_copy_number(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Both spellings of copy 1 have metadata, but only one has checked contents."""
+    names = ["x.tar.gz", "x (1).tar.gz", "x.tar (1).gz"]
+    for index, name in enumerate(names):
+        path = root / name
+        path.write_bytes(b"x" * (index + 1))
+        _set_mtime(path, T0 + index * 10**9)
+    report = tmp_path / "report.json"
+    assert _run("scan", root) == 0
+    scan_output = capsys.readouterr().out
+    assert _run("check", root, "--json", report) == 2
+    for output in (scan_output, capsys.readouterr().out):
+        assert "3 files in groups (6.0 B)" in output
+        assert all(name in output for name in names)
+        assert output.count("shared number") == 2
+
+    (group,) = json.loads(report.read_bytes())["groups"]
+    assert group["verdict"] == "red"
+    assert any(r["rule"] == 9 and r["status"] == "red" for r in group["results"])
+    copies = group["copies"]
+    assert [c["name"] for c in copies] == names
+    assert [c.get("collision", False) for c in copies] == [False, True, True]
+    for copy in copies:
+        info = (root / copy["name"]).stat()
+        assert copy["size"] == info.st_size
+        assert copy["mtime_ns"] == info.st_mtime_ns
+    assert copies[1]["sha256"]
+    assert copies[2]["sha256"] is None
+    assert copies[2]["characters"] is None
+    assert copies[2]["kind"] is None
 
 
 def test_scan_shows_the_full_time_of_each_copy(
@@ -524,8 +559,8 @@ def test_check_names_a_report_it_cannot_write_and_exits_2(
 ) -> None:
     """A report that cannot be written ends `check` with exit 2 and a message, not a traceback.
 
-    The message names the option, the path, and why. The other report is written either way, so
-    a report written before the failure stays and one after it is not lost.
+    A successful JSON report survives a later failure. If JSON fails first, no flagged
+    report may be written.
     """
     _ladder(root, "a.md", ["a\n", "a\nb\n"])
     written = tmp_path / "other-report.txt"
@@ -537,7 +572,10 @@ def test_check_names_a_report_it_cannot_write_and_exits_2(
     assert f"{failing}: {read_only_file}: " in out
     assert "Permission denied" in out
     assert read_only_file.read_bytes() == b""
-    assert written.stat().st_size > 0
+    if failing == "--json":
+        assert not written.exists()
+    else:
+        assert json.loads(written.read_bytes())["verdict"] == "green"
     assert "Verdict" in out  # the check itself ran and was shown
 
 
@@ -740,6 +778,26 @@ def test_flagged_file_for_a_name_with_a_line_separator_is_readable_and_accepts_n
     assert code == 2
     assert "Cannot use the accept file" not in out
     assert "flagged" in out
+
+
+def test_handwritten_entry_for_a_line_separator_cannot_authorize_cleanup(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A path omitted from the generated review file stays protected even with a valid hash."""
+    name = "a\u2028b.md"
+    paths = _ladder(root, name, ["longer text", "short"])
+    (group,) = check_folder(scan_folder(root)).groups
+    review = tmp_path / "review.txt"
+    backup = tmp_path / "backup"
+    assert _run("clean", root) == 2
+    assert "--accept" not in capsys.readouterr().out
+    review.write_bytes(f"{fingerprint(group.contents)}  {name}\n".encode())
+
+    assert _run("clean", root, "--accept", review, "--apply", "--yes", "--backup-dir", backup) == 2
+
+    assert "line separator" in " ".join(capsys.readouterr().out.split())
+    assert all(path.exists() for path in paths)
+    assert not backup.exists()
 
 
 def test_check_write_flagged_says_which_groups_cannot_be_accepted(
@@ -1558,6 +1616,23 @@ def test_clean_skip_flagged_leaves_a_group_that_changed_during_the_check(
 
     assert code == 0
     assert all(p.exists() for p in paths)
+
+
+def test_clean_help_names_the_default_backup_folder(
+    capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """The help renderer must preserve both placeholders in the default path."""
+    app(["clean", "--help"], result_action="return_value", exit_on_error=False)
+    assert "~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>" in capsys.readouterr().out
+
+
+def test_demo_stops_on_unexpected_exit_codes_and_includes_stderr(tmp_path: Path) -> None:
+    """An empty demo or a failed cleanup cannot produce a misleading animation."""
+    with pytest.raises(RuntimeError, match="check exited 0, expected 2"):
+        run_command(tmp_path, "check")
+    with pytest.raises(RuntimeError, match="clean exited") as stopped:
+        run_command(tmp_path, "clean", "--unknown")
+    assert "--unknown" in str(stopped.value)
 
 
 def test_folder_must_exist(tmp_path: Path) -> None:

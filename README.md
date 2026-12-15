@@ -91,9 +91,11 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 
 `scan` and `check` name two kinds of folder under the summary, relative to the scanned folder, up to 20 of each followed by "and N more" (`check --json` keeps the full lists, as `numbered_dirs`, `unreadable_dirs` and `lone_files`, all with absolute paths as walked): numbered folders such as `Projects (1)`, which are never renamed or merged (the groups inside them are cleaned only with `--include-warned`), and folders that could not be listed, whose files are missing from the result. Exit codes of `scan`: 0, or 1 when a folder could not be listed, because groups may then be missing from its list; numbered folders alone leave it at 0.
 
+If multiple files share a copy number, `scan` and `check` list each file and mark the shared number. The JSON report marks every affected file with `"collision": true`. Only the first name in sorted order for each number is read. The other files have sizes and times, with `null` for content fields. Rule 9 keeps the group flagged and prevents cleanup.
+
 Before scanning, `check` validates both report paths. Their parent folders must exist. Use different files for `--json`, `--write-flagged` and `--accept`, even when multiple names refer to the same file. Each destination must be new, empty or an earlier report of the same kind. A flagged report is reusable only while all entries remain commented out. Save your review under a separate name before requesting another report.
 
-An invalid path or an unreadable accept file exits with code 2 before scanning. A write failure after the verdict also exits with code 2. The command identifies the affected option, path and reason, and still tries the other validated report.
+An invalid path or an unreadable accept file exits with code 2 before scanning. A write failure after the verdict also exits with code 2. The command identifies the affected option, path and reason. When both reports are requested, JSON is written first. A failed write stops the command and any completed report remains available.
 
 ## Groups and copies
 
@@ -129,7 +131,7 @@ Rules 4, 5 and 8 apply only to files that decode as UTF-8 text (up to 64 MiB, an
 
 A copy whose size or modification time differs from the scan's, or that changes while it is read (a sync client still downloading, an editor saving), *changed during the check*: rule 9 names it, rules 3 to 8 show n/a for that group, and the group cannot be accepted. Run `check` again once the files are stable.
 
-A folder is numbered when its whole name ends in ` (N)`, with N as for copies, whatever dots come before: `Projects (1)`, `1. Projects (1)` and `D.v1 (1)` are numbered, `v1.2`, `Report (final)` and `1. Projects` are not. (The text after a folder's last dot is not an extension, so the rule for files, which puts the number before the last extension, does not apply to folders.)
+A folder counts as numbered if its whole name ends in ` (N)` for a positive number with no leading zeros, even after dots, as in `1. Projects (1)` or `D.v1 (1)`. It also counts if the file parser recognizes a numbered copy, as in `Report (1).pdf` or `archive (1).tar.gz`. Names like `v1.2` and `Report (final)` do not count.
 
 Rule 10 also gives each group inside a numbered folder below the scanned folder, at any depth, a yellow result that names that folder, so `clean` leaves such a group alone unless you pass `--include-warned`, even when you accepted it: an acceptance covers a group's red results, not the folder it lies in. The scanned folder itself does not count, even if its name looks numbered. Rule 10's counts add the folder's own result to one result for each such group.
 
@@ -139,7 +141,7 @@ The verdict is red when any group is flagged, yellow when a group is warned or r
 
 A red result means "look before deleting". To clean a flagged group after you have checked it:
 
-1. `check --write-flagged flagged.txt` writes every flagged group as a commented-out entry, `# <fingerprint>  <relative path>`, after a comment with its red results. The fingerprint identifies the exact copies you are looking at. A group that fails rule 9 cannot be accepted, so it is written as comments only, with its reasons and a note, and has no entry. So is a group whose path holds a character that ends a line (U+2028, U+2029 or U+0085 on Windows; on Linux and macOS also a line feed, a carriage return and other control characters), because an entry could not name it exactly. The file never contains such a character: in the comments it is shown as an escape such as `\u2028`, and a line of the file ends only at a line feed.
+1. `check --write-flagged flagged.txt` writes every flagged group as a commented-out entry, `# <fingerprint>  <relative path>`, after a comment with its red results. The fingerprint identifies the exact copies you are looking at. A group that fails rule 9 cannot be accepted, so it is written as comments only, with its reasons and a note, and has no entry. So is a group whose path holds a character that ends a line (U+2028, U+2029 or U+0085 on Windows; on Linux and macOS also a line feed, a carriage return and other control characters), because editors may split that path across lines. Handwritten entries for these paths cannot authorize cleanup either. The file never contains such a character: in the comments it is shown as an escape such as `\u2028`, and a line of the file ends only at a line feed.
 2. Look at the groups (`check --diff` shows the line differences) and remove the `# ` in front of the entries you accept, leaving the rest of the line as it is (the path is read exactly as written, spaces included). Be careful with groups without a plain file: numbered names without a plain file are often distinct documents.
 3. `clean --accept flagged.txt` treats the accepted groups' red results for rules 2 to 7 as yellow and cleans them (an accepted group inside a numbered folder also needs `--include-warned`). Rule 9 stays red: an entry added by hand for a group that fails it does not accept it, and `check` names the path. If a group's files changed after you reviewed it, its fingerprint no longer matches, the acceptance lapses, and the tool says so.
 
@@ -199,7 +201,7 @@ uv run coverage run -m pytest && uv run coverage report   # coverage, with the l
 git config core.hooksPath .githooks   # once per clone: lint and type gate on commit
 ```
 
-GitHub Actions runs the same checks on every pull request and every push to `main`, with the tests on Linux, macOS and Windows under Python 3.12, 3.13 and 3.14, and keeps the test and coverage badges above up to date.
+GitHub Actions runs the same checks on every pull request and every push to `main`, with the tests on Linux, macOS and Windows under Python 3.12, 3.13 and 3.14, and keeps the test and coverage badges above up to date. The test badge counts successful test runs across the matrix, excluding skips. A failure in any job turns it red.
 
 The animation at the top is drawn by `scripts/make_demo_gif.py`, which runs `check` and `clean` on a demo folder in a temporary folder and draws what they print. After a change to that output, draw it again with `uv run python scripts/make_demo_gif.py`.
 

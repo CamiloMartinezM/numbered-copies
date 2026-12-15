@@ -64,6 +64,7 @@ def test_parse_copy_name_cases(name: str, expected: tuple[str, int] | None) -> N
         "Projects (1)",
         "1. Projects (1)",
         "D.v1 (1)",
+        "D.v1\np (1)",
         "v1.2 (1)",
         "Holiday (2001)",
         # Names that `parse_copy_name` reads as copies stay numbered folders.
@@ -86,6 +87,8 @@ def test_numbered_folder_names(name: str) -> None:
         "Projects (01)",
         "Projects(1)",
         "Projects (1) ",
+        "D.v1 (1)\n",
+        "Projects (1)\n",
         "(1)",
     ],
 )

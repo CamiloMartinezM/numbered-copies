@@ -424,6 +424,19 @@ def test_too_large_middle_copy_is_named_while_the_rest_is_compared(
         assert "(1) too large to compare" in _detail(report, rule)
 
 
+@pytest.mark.parametrize(("plain", "kept"), [(b"\x00", "text"), ("text", b"\x00")])
+def test_rule_5_names_skipped_files_even_when_text_and_binary_differ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plain: str | bytes, kept: str | bytes
+) -> None:
+    """A red kind change still explains that copy 1 was too large for comparison."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
+    _ladder(tmp_path, "a.md", {0: (plain, 0), 1: ("x" * 20, 10), 2: (kept, 20)})
+    report = _evaluate(_group(tmp_path))
+    assert _status(report, 5) is Status.RED
+    assert "UTF-8" in _detail(report, 5)
+    assert "(1) too large to compare" in _detail(report, 5)
+
+
 def test_copy_rewritten_after_the_scan_is_red_for_rule_9_and_not_evaluated(
     tmp_path: Path,
 ) -> None:
@@ -551,7 +564,9 @@ def test_rule10_warns_groups_inside_numbered_folders(tmp_path: Path) -> None:
     assert by_path["plain.md"].verdict is Status.GREEN
 
 
-@pytest.mark.parametrize("folder", ["1. Projects (1)", "D.v1 (1)"])
+@pytest.mark.parametrize(
+    "folder", ["1. Projects (1)", "D.v1 (1)", pytest.param("D.v1\np (1)", marks=posix_only)]
+)
 def test_rule10_warns_groups_inside_numbered_folders_with_a_dot(
     tmp_path: Path, folder: str
 ) -> None:
@@ -562,6 +577,7 @@ def test_rule10_warns_groups_inside_numbered_folders_with_a_dot(
     report = check_folder(scan_folder(tmp_path))
 
     assert [d.name for d in report.scan.numbered_dirs] == [folder]
+    assert plan_cleanup(report, skip_flagged=False)[0] == []
     assert _status(report, 10) is Status.YELLOW
     assert len(report.groups) == 2
     for group in report.groups:
@@ -569,7 +585,10 @@ def test_rule10_warns_groups_inside_numbered_folders_with_a_dot(
         assert group.verdict is Status.YELLOW
 
 
-@pytest.mark.parametrize("folder", ["v1.2", "Report (final)", "1. Projects"])
+@pytest.mark.parametrize(
+    "folder",
+    ["v1.2", "Report (final)", "1. Projects", pytest.param("D.v1 (1)\n", marks=posix_only)],
+)
 def test_rule10_leaves_groups_inside_other_folders_with_a_dot_clear(
     tmp_path: Path, folder: str
 ) -> None:
@@ -580,7 +599,8 @@ def test_rule10_leaves_groups_inside_other_folders_with_a_dot_clear(
 
     assert report.scan.numbered_dirs == []
     assert _status(report, 10) is Status.GREEN
-    assert [r.rule for r in report.groups[0].results] == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert all(r.rule != 10 for r in report.groups[0].results)
+    assert report.groups[0].verdict is Status.GREEN
     assert report.verdict is Status.GREEN
 
 
@@ -590,7 +610,8 @@ def test_rule10_does_not_warn_groups_of_a_numbered_scanned_folder(tmp_path: Path
 
     report = check_folder(scan_folder(tmp_path / "Projects (1)"))
 
-    assert [r.rule for r in report.groups[0].results] == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert all(r.rule != 10 for r in report.groups[0].results)
+    assert report.groups[0].verdict is Status.GREEN
     assert report.verdict is Status.GREEN
 
 

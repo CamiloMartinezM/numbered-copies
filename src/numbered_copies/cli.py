@@ -116,10 +116,7 @@ def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int
     table.add_column("Copies (size, modified)")
     table.add_column("Newest", justify="center")
     for group in result.groups:
-        lines = [
-            _copy_line(copy, kept=copy.number == group.max_number)
-            for copy in group.copies.values()
-        ]
+        lines = [_copy_line(copy, group) for copy in group.all_copies]
         table.add_row(escape(group.relative_to(root)), "\n".join(lines), _newest_label(group))
     _console.print(table)
     return 1 if result.unreadable_dirs else 0
@@ -142,7 +139,7 @@ def check(
     from one another and from --accept. Only empty files and previous reports of the same
     kind can be overwritten. All entries in a flagged report must still be commented out.
     An unusable path or accept file exits 2 before scanning. A write failure after the
-    verdict also exits 2 and the other requested report is still attempted.
+    verdict stops at the first failed write and exits 2. JSON is written first.
 
     Args:
         folder: Folder to check.
@@ -151,7 +148,7 @@ def check(
         accept: Accept file from --write-flagged with the entries of reviewed groups
             uncommented; their red results for rules 2 to 7 count as yellow while their copies
             are unchanged.
-        json_path: Write the full report, with every copy's size, time, and SHA-256, as JSON.
+        json_path: Write metadata for every copy and SHA-256 for each checked file as JSON.
         write_flagged_to: Write the flagged groups as commented-out accept entries, each after
             a comment saying why; groups that fail rule 9 cannot be accepted and get no entry.
         diff: Show line differences between the kept copy and the others for warned and
@@ -171,14 +168,13 @@ def check(
         return 2
     report = _check(root, exclude_dir, accepted)
     _print_report(report, diff=diff, include_warned=False)
-    write_failed = False
     if json_path is not None:
         try:
             text = json.dumps(_report_json(report), indent=2, ensure_ascii=False)
             _write_report(json_path, text, outputs["--json"])
         except (OSError, ValueError) as error:
             _print_write_error("--json", json_path, error)
-            write_failed = True
+            return 2
         else:
             _console.print(f"Report written to {escape(str(json_path))}")
     if write_flagged_to is not None:
@@ -187,7 +183,7 @@ def check(
             _write_report(write_flagged_to, text, outputs["--write-flagged"])
         except (OSError, ValueError) as error:
             _print_write_error("--write-flagged", write_flagged_to, error)
-            write_failed = True
+            return 2
         else:
             note = ""
             if not_acceptable:
@@ -195,7 +191,7 @@ def check(
             _console.print(
                 f"{count} flagged group(s) written to {escape(str(write_flagged_to))}{note}"
             )
-    return 2 if write_failed else int(report.verdict)
+    return int(report.verdict)
 
 
 @app.command
@@ -239,8 +235,9 @@ def clean(
         apply: Actually back up, delete, and rename files.
         yes: Do not ask for confirmation before applying.
         backup_dir: Empty folder outside FOLDER for the backups (in its files folder) and the
-            manifest (at its top); defaults to ~/numbered-copies-backups/<folder name>-<time>, with
-            -2, -3, ... added when that name is taken.
+            manifest (at its top). The default is
+            `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`.
+            Adds -2, -3, ... when that name is taken.
 
     Returns:
         int: 0 when done (or a dry run), 1 when cancelled or a group was skipped, 2 when
@@ -521,10 +518,15 @@ def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) 
     unacceptable = sorted(
         path for path in accepted if path in groups and not groups[path].acceptable
     )
+    omitted = [
+        path
+        for path in accepted
+        if path in groups and groups[path].acceptable and not groups[path].has_accept_entry(root)
+    ]
     stale = sorted(
         path
         for path in accepted
-        if path in groups and groups[path].acceptable and not groups[path].accepted
+        if path in groups and groups[path].has_accept_entry(root) and not groups[path].accepted
     )
     if unknown:
         _console.print(
@@ -535,6 +537,11 @@ def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) 
         _console.print(
             f"[yellow]{len(unacceptable)} accepted group(s) fail rule 9 and cannot be "
             "accepted:[/] " + ", ".join(escape(path) for path in unacceptable)
+        )
+    if omitted:
+        _console.print(
+            f"[yellow]{len(omitted)} group(s) cannot be accepted because their paths contain "
+            "a line separator:[/] " + ", ".join(escape(repr(path)) for path in omitted)
         )
     if stale:
         _console.print(
@@ -550,7 +557,7 @@ def _print_scan_summary(result: ScanResult) -> None:
     Args:
         result: The scan.
     """
-    copies = [c for g in result.groups for c in g.copies.values()]
+    copies = [c for g in result.groups for c in g.all_copies]
     size = sum(c.size for c in copies if c.size is not None)
     _console.print(f"[bold]Folder:[/] {escape(str(result.root))}")
     _console.print(
@@ -669,9 +676,10 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
     elif report.verdict is Status.YELLOW:
         message = _yellow_message(report, counted, include_warned=include_warned)
     else:
-        # Groups that fail rule 9 cannot be accepted, so `--accept` is offered only for others.
         accept = (
-            "accept reviewed groups with --accept, " if any(g.acceptable for g in flagged) else ""
+            "accept reviewed groups with --accept, "
+            if any(g.has_accept_entry(root) for g in flagged)
+            else ""
         )
         message = (
             f"{counted}. Review the flagged ones (--diff), {accept}or leave them out with "
@@ -728,10 +736,11 @@ def _group_table(title: str, reports: list[GroupReport], root: Path) -> Table:
     for report in reports:
         group = report.group
         copies = []
-        for number, copy in group.copies.items():
-            text = report.contents[number].text
+        for copy in group.all_copies:
+            content = report.content_for(copy)
+            text = content.text if content is not None else None
             chars = f", {len(text):,} chars" if text is not None else ""
-            copies.append(_copy_line(copy, kept=number == group.max_number, extra=chars))
+            copies.append(_copy_line(copy, group, extra=chars))
         results = [
             f"{_MARK[r.status]} {r.rule}: {escape(r.detail)}"
             for r in report.results
@@ -872,22 +881,7 @@ def _report_json(report: FolderReport) -> dict[str, object]:
                 "verdict": g.verdict.name.lower(),
                 "accepted": g.accepted,
                 "kept": g.group.max_number,
-                "copies": [
-                    {
-                        "number": number,
-                        "name": copy.path.name,
-                        "size": copy.size,
-                        "mtime_ns": copy.mtime_ns,
-                        "sha256": g.contents[number].sha256,
-                        "kind": g.contents[number].kind,
-                        "characters": (
-                            len(text) if (text := g.contents[number].text) is not None else None
-                        ),
-                        "error": g.contents[number].error,
-                        "changed_during_check": g.contents[number].changed_during_check,
-                    }
-                    for number, copy in g.group.copies.items()
-                ],
+                "copies": [_copy_json(g, copy) for copy in g.group.all_copies],
                 "results": [
                     {"rule": r.rule, "status": r.status.name.lower(), "detail": r.detail}
                     for r in g.results
@@ -896,6 +890,34 @@ def _report_json(report: FolderReport) -> dict[str, object]:
             for g in report.groups
         ],
     }
+
+
+def _copy_json(report: GroupReport, copy: CopyFile) -> dict[str, object]:
+    """Describe a scanned file without borrowing another file's content for the same slot.
+
+    Args:
+        report: The checked group.
+        copy: One of the files in the scan, including any extra file sharing a number.
+
+    Returns:
+        dict[str, object]: Metadata for every file and content fields only where checked.
+    """
+    group = report.group
+    content = report.content_for(copy)
+    data: dict[str, object] = {
+        "number": copy.number,
+        "name": copy.path.name,
+        "size": copy.size,
+        "mtime_ns": copy.mtime_ns,
+        "sha256": content.sha256 if content else None,
+        "kind": content.kind if content else None,
+        "characters": len(content.text) if content and content.text is not None else None,
+        "error": content.error if content else None,
+        "changed_during_check": content.changed_during_check if content else None,
+    }
+    if copy.number in group.slot_collisions:
+        data["collision"] = True
+    return data
 
 
 def _newest_label(group: Group) -> str:
@@ -908,19 +930,23 @@ def _newest_label(group: Group) -> str:
         str: The labels in ascending order, such as ``"(2)"`` or ``"plain, (2)"``, or ``"?"``
             when no copy could be stat'ed.
     """
-    times = {n: c.mtime_ns for n, c in group.copies.items() if c.mtime_ns is not None}
+    times = [copy.mtime_ns for copy in group.all_copies if copy.mtime_ns is not None]
     if not times:
         return "?"
-    newest = max(times.values())
-    return ", ".join(copy_label(n) for n, time in sorted(times.items()) if time == newest)
+    newest = max(times)
+    return ", ".join(
+        escape(copy.path.name) if copy.number in group.slot_collisions else copy_label(copy.number)
+        for copy in group.all_copies
+        if copy.mtime_ns == newest
+    )
 
 
-def _copy_line(copy: CopyFile, *, kept: bool, extra: str = "") -> str:
+def _copy_line(copy: CopyFile, group: Group, *, extra: str = "") -> str:
     """Describe one copy on one line: label, size, modification time, and extras.
 
     Args:
         copy: The copy.
-        kept: Whether it is the kept copy, which gets a marker.
+        group: The group, to distinguish a shared number from a unique kept copy.
         extra: Text appended after the time, such as a character count.
 
     Returns:
@@ -930,7 +956,9 @@ def _copy_line(copy: CopyFile, *, kept: bool, extra: str = "") -> str:
     size = f"{copy.size:,} B" if copy.size is not None else "?"
     when = format_time(copy.mtime_ns) if copy.mtime_ns is not None else "?"
     line = f"{copy_label(copy.number)} {size}, {when}{extra}"
-    return f"[bold]{line}  <- kept[/]" if kept else line
+    if copy.number in group.slot_collisions:
+        return f"{line}  {escape(copy.path.name)} (shared number)"
+    return f"[bold]{line}  <- kept[/]" if copy.number == group.max_number else line
 
 
 def main() -> None:
