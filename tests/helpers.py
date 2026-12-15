@@ -44,18 +44,21 @@ def before_first_call(
     monkeypatch.setattr(owner, name, act_then_call)
 
 
-def deny_path(monkeypatch: pytest.MonkeyPatch, method: str, folder: Path) -> None:
-    """Make a `Path` method fail with `PermissionError` for one path, as missing rights would.
+def deny_path(
+    monkeypatch: pytest.MonkeyPatch, method: str, path: Path, *, children: bool = False
+) -> None:
+    """Simulate denied access to a path or to its immediate children.
 
     Args:
         monkeypatch: Fixture that replaces the method for the test.
         method: Name of the `Path` method, such as ``"stat"`` or ``"iterdir"``.
-        folder: The only path the replacement fails for; any other path works as before.
+        path: The affected file or folder.
+        children: Fail on names directly below the folder instead of the folder itself.
     """
     real_method = getattr(Path, method)
 
     def denied(self: Path, *args: Any, **kwargs: Any) -> Any:
-        """Fail for `folder`, and do what the real method does for any other path.
+        """Fail for the affected paths and delegate other calls to the real method.
 
         Args:
             self: The path the method is called on.
@@ -66,9 +69,9 @@ def deny_path(monkeypatch: pytest.MonkeyPatch, method: str, folder: Path) -> Non
             Any: What the real method returns.
 
         Raises:
-            PermissionError: For `folder`.
+            PermissionError: For an affected path.
         """
-        if self == folder:
+        if (self.parent if children else self) == path:
             raise PermissionError(13, "Permission denied", str(self))
         return real_method(self, *args, **kwargs)
 

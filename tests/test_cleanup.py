@@ -2031,10 +2031,11 @@ def test_a_backup_that_the_flush_damages_skips_its_group_before_any_deletion(
         """Flush for real, then cut the file short, as a flush in text mode would.
 
         Args:
-            path: The file to flush.
+            path: A backup file or a directory containing a newly created entry.
         """
         real_flush(path)
-        path.write_bytes(path.read_bytes()[:-1])
+        if path.is_file():
+            path.write_bytes(path.read_bytes()[:-1])
 
     monkeypatch.setattr(cleanup, "_fsync_file", flush_and_cut_short)
 
@@ -2373,11 +2374,41 @@ def test_file_that_takes_the_plain_name_right_before_the_rename_is_not_replaced(
     assert "rename" not in [a["action"] for a in outcome.actions]
 
 
-def test_rename_without_replacing_moves_a_file_to_a_free_name(tmp_path: Path) -> None:
-    """The rename behaves as `os.rename` does when nothing is in the way."""
+@pytest.fixture
+def native_rename_available(tmp_path: Path) -> bool:
+    """Probe the host independently of the flags and dispatch in the cleanup.
+
+    Args:
+        tmp_path: Same volume as the subsequent rename test.
+
+    Returns:
+        bool: Whether an atomic no-replace rename works on this volume.
+    """
+    if sys.platform == "win32":
+        return True
+    source, target = tmp_path / "probe-source", tmp_path / "probe-target"
+    source.touch()
+    old, new = os.fsencode(source), os.fsencode(target)
+    try:
+        libc = ctypes.CDLL(None)
+        if sys.platform == "linux":
+            return libc.renameat2(-100, old, -100, new, 1) == 0
+        if sys.platform == "darwin":
+            return libc.renamex_np(old, new, 4) == 0
+    except (AttributeError, OSError):
+        return False
+    return False
+
+
+def test_rename_without_replacing_moves_a_file_to_a_free_name(
+    tmp_path: Path, *, native_rename_available: bool
+) -> None:
+    """A free target receives the kept bytes only where the system can rename safely."""
     source, target = tmp_path / "x (1).md", tmp_path / "x.md"
     source.write_text("kept", encoding="utf-8")
 
+    if not native_rename_available:
+        pytest.skip("moving to a free name requires a native no-replace rename")
     cleanup._rename_without_replacing(source, target)
 
     assert not source.exists()
@@ -2386,7 +2417,7 @@ def test_rename_without_replacing_moves_a_file_to_a_free_name(tmp_path: Path) ->
 
 @pytest.mark.parametrize("holder", ["file", "dangling link"])
 def test_rename_without_replacing_refuses_a_name_that_is_taken(
-    tmp_path: Path, holder: str
+    tmp_path: Path, holder: str, *, native_rename_available: bool
 ) -> None:
     """A file, or a link whose target is missing, is never replaced; the source stays."""
     source, target = tmp_path / "x (1).md", tmp_path / "x.md"
@@ -2396,7 +2427,8 @@ def test_rename_without_replacing_refuses_a_name_that_is_taken(
     else:
         make_dangling_link(target, tmp_path)
 
-    with pytest.raises(FileExistsError):
+    expected = FileExistsError if native_rename_available else OSError
+    with pytest.raises(expected):
         cleanup._rename_without_replacing(source, target)
 
     assert source.read_text(encoding="utf-8") == "kept"

@@ -1285,28 +1285,10 @@ def test_clean_exits_2_when_the_backup_folder_cannot_be_listed(
     backup = tmp_path / "bk"
     backup.mkdir()
     questions = _record_confirmations(monkeypatch, answer=True)
-    real_iterdir = Path.iterdir
-
-    def iterdir(self: Path) -> Iterator[Path]:
-        """Fail for the backup folder, as a folder without list permission does.
-
-        Args:
-            self: The folder to list.
-
-        Returns:
-            Iterator[Path]: What `Path.iterdir` returns for any other folder.
-
-        Raises:
-            PermissionError: For the backup folder.
-        """
-        if self == backup:
-            raise PermissionError(13, "Permission denied", str(self))
-        return real_iterdir(self)
-
     if how == "permissions":
         backup.chmod(0)
     else:
-        monkeypatch.setattr(Path, "iterdir", iterdir)
+        deny_path(monkeypatch, "iterdir", backup)
     try:
         code = _run("clean", root, "--apply", "--backup-dir", backup)
     finally:
@@ -1349,30 +1331,10 @@ def test_clean_exits_2_when_the_default_backup_folder_cannot_be_looked_at(
     backups = home / "numbered-copies-backups"
     backups.mkdir(parents=True)
     questions = _record_confirmations(monkeypatch, answer=True)
-    real_stat = Path.stat
-
-    def denied_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
-        """Fail for anything directly below the backups folder, as missing permissions would.
-
-        Args:
-            self: The path to stat.
-            *args: Passed on to `Path.stat`.
-            **kwargs: Passed on to `Path.stat`.
-
-        Returns:
-            os.stat_result: What `Path.stat` returns for any other path.
-
-        Raises:
-            PermissionError: For a path directly below the backups folder.
-        """
-        if self.parent == backups:
-            raise PermissionError(13, "Permission denied", str(self))
-        return real_stat(self, *args, **kwargs)
-
     if how == "permissions":
         backups.chmod(0)
     else:
-        monkeypatch.setattr(Path, "stat", denied_stat)
+        deny_path(monkeypatch, "stat", backups, children=True)
     try:
         code = _run("clean", root, "--apply")
     finally:
