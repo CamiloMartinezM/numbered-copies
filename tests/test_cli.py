@@ -769,8 +769,12 @@ def test_flagged_file_for_a_name_with_a_line_separator_is_readable_and_accepts_n
     """The file written for such a name is not rejected as unreadable; `clean` still refuses."""
     _ladder(root, f"a{chr(0x2028)}b.md", ["longer text", "short"])
     flagged = tmp_path / "flagged.txt"
-    _run("check", root, "--write-flagged", flagged)
-    capsys.readouterr()
+    assert _run("check", root, "--write-flagged", flagged) == 2
+    out = " ".join(capsys.readouterr().out.split())
+    assert "1 without an entry (line separator in path)" in out
+    assert "cannot be accepted (rule 9)" not in out
+    header = flagged.read_text(encoding="utf-8").split("\n\n", 1)[0]
+    assert "line separator" in header
 
     code = _run("clean", root, "--accept", flagged)
 
@@ -803,16 +807,19 @@ def test_handwritten_entry_for_a_line_separator_cannot_authorize_cleanup(
 def test_check_write_flagged_says_which_groups_cannot_be_accepted(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The count of written groups separates the ones that fail rule 9."""
+    """Each omitted entry counts once, even if a rule 9 group also has a line separator."""
     _ladder(root, "e.md", ["", ""])
     _ladder(root, "bad.md", ["longer text", "short"])
+    _ladder(root, "empty\u2028name.md", ["", ""])
+    _ladder(root, "other\u2028name.md", ["longer text", "short"])
     flagged = tmp_path / "flagged.txt"
 
     assert _run("check", root, "--write-flagged", flagged) == 2
 
     out = " ".join(capsys.readouterr().out.split())
-    assert "2 flagged group(s) written" in out
-    assert "1 of them cannot be accepted (rule 9)" in out
+    assert "4 flagged group(s) written" in out
+    assert "2 of them cannot be accepted (rule 9)" in out
+    assert "1 without an entry (line separator in path)" in out
 
 
 def test_check_names_accepted_paths_of_groups_that_fail_rule_9(
@@ -1578,6 +1585,16 @@ def test_clean_skip_flagged_leaves_a_group_that_changed_during_the_check(
 
     assert code == 0
     assert all(p.exists() for p in paths)
+
+
+def test_check_help_explains_both_reasons_for_omitting_an_entry(
+    capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """The rendered help explains why a flagged group may have no entry to uncomment."""
+    app(["check", "--help"], result_action="return_value", exit_on_error=False)
+    help_text = capsys.readouterr().out
+    assert "rule 9" in help_text
+    assert "line separator" in help_text
 
 
 def test_clean_help_names_the_default_backup_folder(

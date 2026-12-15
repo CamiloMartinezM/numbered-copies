@@ -298,9 +298,10 @@ def apply_cleanup(
     name holds the kept copy and is the only file of the group's name left. Any problem before
     the first deletion, a file-system error included, skips the group and the run continues; any
     problem after it stops the run.
-    The manifest is written as soon as the backup folder exists, with the plan of every group in
-    it, and rewritten after each group. Before a group's first deletion its backups are flushed
-    to disk and recorded in the journal, ``journal.jsonl`` at the top of the backup folder, and
+    The manifest starts with the whole plan. The first outcome is saved immediately to catch
+    write failures early. At the end of the run, including an early stop, the manifest lists
+    every outcome so far. Between snapshots, follow ``journal.jsonl`` in the backup folder.
+    Before a group's first deletion its backups are flushed to disk and recorded there, and
     every deletion and rename is recorded there right after it happens, before anything else is
     changed, so the records show where the backup of every deleted file is even when the run
     ends abruptly. A manifest or journal that cannot be written ends the run. An interruption
@@ -318,7 +319,8 @@ def apply_cleanup(
         backup_dir: Empty or missing folder outside `root` for backups and the manifest. The
             backups go to its ``files`` folder, and the manifest to its top. No other run may
             use it.
-        on_group: Called with each group's outcome, for progress output.
+        on_group: Called with each group's outcome, for progress output. The manifest may
+            still show an earlier snapshot at this point.
 
     Returns:
         list[GroupOutcome]: One outcome per group handled, in plan order.
@@ -382,29 +384,28 @@ def apply_cleanup(
             status = "stopped" if _has_deleted(actions) else "skipped"
             outcome = GroupOutcome(name, status, f"{type(error).__name__}: {error}", actions)
         except BaseException as interrupt:
-            # Ctrl+C or similar: record what this group already did, then let it propagate. A
-            # manifest that cannot be written must not hide the interrupt, so the failure is
-            # attached to it as a note instead.
             recorded.append(asdict(GroupOutcome(name, "stopped", "interrupted", actions)))
-            try:
-                _write_manifest(backup_dir, manifest)
-            except OSError as error:
-                interrupt.add_note(
-                    f"manifest.json could not be rewritten after the interruption ({error}), so "
-                    f"it lacks {name}. Look in journal.jsonl for completed records. "
-                    f"The backup folder is {backup_dir}."
-                )
+            _save_interrupted_run(backup_dir, manifest, interrupt)
             raise
         outcomes.append(outcome)
         recorded.append(asdict(outcome))
-        manifest_written = True
-        try:
-            _write_manifest(backup_dir, manifest)
-        except OSError as error:
-            manifest_written = False
-            problem = problem or f"the manifest cannot be written: {error}"
+        # The journal already holds the actions. Rewriting the whole plan and all earlier
+        # outcomes after every group would make the bytes written grow quadratically.
+        ending = journal_failed or outcome.status == "stopped" or len(outcomes) == len(plan)
+        manifest_written = False
+        if len(outcomes) == 1 or ending:
+            try:
+                _write_manifest(backup_dir, manifest)
+                manifest_written = True
+            except OSError as error:
+                problem = problem or f"the manifest cannot be written: {error}"
         if on_group is not None:
-            on_group(outcome)
+            try:
+                on_group(outcome)
+            except BaseException as interrupt:
+                if not manifest_written:
+                    _save_interrupted_run(backup_dir, manifest, interrupt)
+                raise
         if problem is not None:
             raise CleanupStoppedError(
                 f"At {name}, {problem}. No later group was touched. "
@@ -422,6 +423,26 @@ def apply_cleanup(
         if outcome.status == "stopped":
             break
     return outcomes
+
+
+def _save_interrupted_run(
+    backup_dir: Path, manifest: dict[str, object], interrupt: BaseException
+) -> None:
+    """Save completed and partial outcomes without masking an interruption.
+
+    Args:
+        backup_dir: Folder holding the plan and journal.
+        manifest: The latest outcomes, including the interrupted group if there was one.
+        interrupt: Exception to annotate if the snapshot fails.
+    """
+    try:
+        _write_manifest(backup_dir, manifest)
+    except OSError as error:
+        interrupt.add_note(
+            f"manifest.json could not be rewritten after the interruption ({error}). "
+            f"Check journal.jsonl for actions after the last snapshot. "
+            f"The backup folder is {backup_dir}."
+        )
 
 
 def _recovery_guidance(
@@ -458,12 +479,12 @@ def _recovery_guidance(
         )
     elif journal_failed:
         text += (
-            "manifest.json holds the plan and the groups before this one, but not this group; "
+            "manifest.json holds the plan and an earlier snapshot. "
             "journal.jsonl may be missing or lack its last lines. "
         )
     else:
         text += (
-            "manifest.json holds the plan and the groups before this one; journal.jsonl lists the "
+            "manifest.json holds the plan and an earlier snapshot. journal.jsonl lists the "
             "backups, deletions and renames of every group that got as far as its first deletion"
         )
         if skipped:

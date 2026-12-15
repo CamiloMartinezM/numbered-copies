@@ -149,8 +149,8 @@ def check(
             uncommented; their red results for rules 2 to 7 count as yellow while their copies
             are unchanged.
         json_path: Write metadata for every copy and SHA-256 for each checked file as JSON.
-        write_flagged_to: Write the flagged groups as commented-out accept entries, each after
-            a comment saying why; groups that fail rule 9 cannot be accepted and get no entry.
+        write_flagged_to: List flagged groups with reasons and commented-out accept entries.
+            Groups that fail rule 9 or have a line separator in their relative path get no entry.
         diff: Show line differences between the kept copy and the others for warned and
             flagged text groups.
 
@@ -179,15 +179,22 @@ def check(
             _console.print(f"Report written to {escape(str(json_path))}")
     if write_flagged_to is not None:
         try:
-            text, count, not_acceptable = flagged_report(report)
+            text, count, rule_9 = flagged_report(report)
             _write_report(write_flagged_to, text, outputs["--write-flagged"])
         except (OSError, ValueError) as error:
             _print_write_error("--write-flagged", write_flagged_to, error)
             return 2
         else:
             note = ""
-            if not_acceptable:
-                note = f"; {not_acceptable} of them cannot be accepted (rule 9)"
+            if rule_9:
+                note = f"; {rule_9} of them cannot be accepted (rule 9)"
+            if count > rule_9:
+                omitted = sum(
+                    g.verdict is Status.RED and g.acceptable and not g.has_accept_entry(root)
+                    for g in report.groups
+                )
+                if omitted:
+                    note += f"; {omitted} without an entry (line separator in path)"
             _console.print(
                 f"{count} flagged group(s) written to {escape(str(write_flagged_to))}{note}"
             )

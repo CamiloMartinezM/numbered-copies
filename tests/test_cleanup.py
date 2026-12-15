@@ -1738,6 +1738,146 @@ def test_final_manifest_keeps_its_keys_and_adds_the_plan(root: Path, tmp_path: P
     assert [entry["group"] for entry in manifest["plan"]] == ["a.md"]
 
 
+def test_manifest_writes_are_bounded_by_the_final_size(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Writing the whole plan per group used to make total bytes grow quadratically.
+
+    Args:
+        root: Several groups, including a change after the check.
+        tmp_path: Parent of the real backup folder.
+        monkeypatch: Measure published manifest sizes without relying on elapsed time.
+    """
+    names = [f"note-{i:02}.md" for i in range(12)]
+    for name in names:
+        _ladder(root, name, _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    (root / names[5]).write_text("edited after check", encoding="utf-8")
+    backup = tmp_path / "backup"
+    written = 0
+    write = cleanup._write_manifest
+
+    def measure(folder: Path, manifest: dict[str, object]) -> None:
+        """Count the bytes of each installed version of the manifest.
+
+        Args:
+            folder: The run's backup folder.
+            manifest: The snapshot being published.
+        """
+        nonlocal written
+        write(folder, manifest)
+        written += (folder / "manifest.json").stat().st_size
+
+    monkeypatch.setattr(cleanup, "_write_manifest", measure)
+    outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    final = _manifest(backup)
+    assert 0 < written <= 3 * (backup / "manifest.json").stat().st_size
+    assert [entry["group"] for entry in final["plan"]] == names
+    assert [group["group"] for group in final["groups"]] == names
+    expected = ["done"] * 5 + ["skipped"] + ["done"] * 6
+    assert [group["status"] for group in final["groups"]] == expected
+    assert [group["actions"] for group in final["groups"]] == [o.actions for o in outcomes]
+    assert _journal(backup) == [{"group": o.group, **a} for o in outcomes for a in o.actions]
+
+
+def test_interrupted_progress_saves_completed_groups(root: Path, tmp_path: Path) -> None:
+    """Ctrl+C between groups saves the last completed group without starting the next one."""
+    for name in ("a.md", "b.md", "c.md"):
+        _ladder(root, name, _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    def interrupt(outcome: cleanup.GroupOutcome) -> None:
+        """Interrupt the progress callback after the second group.
+
+        Args:
+            outcome: The group just completed.
+
+        Raises:
+            KeyboardInterrupt: After b.md.
+        """
+        if outcome.group == "b.md":
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        apply_cleanup(planned, root=root, backup_dir=backup, on_group=interrupt)
+
+    assert [g["group"] for g in _manifest(backup)["groups"]] == ["a.md", "b.md"]
+    assert (root / "c (1).md").exists()
+
+
+def test_stopping_early_saves_every_group_so_far(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop between the first and last groups publishes all outcomes, including the stop."""
+    for name in ("a.md", "b.md", "c.md", "d.md"):
+        _ladder(root, name, _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    plain = root / "c.md"
+    _after_deleting(monkeypatch, plain, lambda: plain.write_text("arrived", encoding="utf-8"))
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert [o.status for o in outcomes] == ["done", "done", "stopped"]
+    groups = _manifest(backup)["groups"]
+    assert [g["status"] for g in groups] == ["done", "done", "stopped"]
+    assert groups[-1]["actions"] == outcomes[-1].actions
+    assert (root / "d (1).md").exists()
+
+
+@pytest.mark.parametrize("failure", ["manifest", "journal", "both"])
+def test_record_failure_after_several_groups_reports_what_survived(
+    root: Path, tmp_path: Path, failure: str
+) -> None:
+    """A failed final snapshot can leave several groups only in the journal.
+
+    Args:
+        root: Three groups, plus a fourth that a journal failure must leave untouched.
+        tmp_path: Parent of the real backup folder.
+        failure: Block the final manifest, the third group's journal, or both.
+    """
+    for name in ("a.md", "b.md", "c.md", "d.md"):
+        _ladder(root, name, _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    journal = backup / "journal.jsonl"
+
+    def block_writes(outcome: cleanup.GroupOutcome) -> None:
+        """Put directories in the way after the second group.
+
+        Args:
+            outcome: Group whose progress is being reported.
+        """
+        if outcome.group == "b.md":
+            if failure in {"manifest", "both"}:
+                (backup / "manifest.json.tmp").mkdir()
+            if failure in {"journal", "both"}:
+                journal.rename(backup / "saved.jsonl")
+                journal.mkdir()
+
+    with pytest.raises(CleanupStoppedError) as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup, on_group=block_writes)
+
+    groups = _manifest(backup)["groups"]
+    if failure == "journal":
+        assert [g["status"] for g in groups] == ["done", "done", "skipped"]
+        assert "this group included" in str(stopped.value)
+    else:
+        assert [g["group"] for g in groups] == ["a.md"]
+        assert "earlier snapshot" in str(stopped.value)
+    if failure == "manifest":
+        assert [o.status for o in stopped.value.outcomes] == ["done"] * 4
+        assert _journal(backup) == [
+            {"group": o.group, **a} for o in stopped.value.outcomes for a in o.actions
+        ]
+    else:
+        assert "journal.jsonl may be missing" in str(stopped.value)
+        assert (root / "c (1).md").exists()
+        assert not (backup / "files" / "d.md").exists()
+
+
 def test_journal_holds_the_verified_backups_before_the_first_deletion(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1820,18 +1960,22 @@ def test_cleanup_records_round_trip_filesystem_names(
         assert _sha(Path(row["backup"])) == row["sha256"] == originals[row["path"]]
 
 
+@pytest.mark.parametrize("earlier", [0, 2], ids=["first group", "after two groups"])
 def test_run_that_dies_right_after_a_deletion_leaves_its_backup_on_record(
-    root: Path, tmp_path: Path
+    root: Path, tmp_path: Path, earlier: int
 ) -> None:
     """After a hard exit, nothing but the files and the records is left, and they are enough.
 
-    The child process deletes the first file for real and ends at once with `os._exit`, as a
+    The child process deletes a file for real and ends at once with `os._exit`, as a
     killed process or a power loss would, so no handler runs and no manifest is rewritten.
 
     Args:
-        root: Source whose first deletion triggers the abrupt exit.
+        root: Source where deleting copy 1 of a.md triggers the abrupt exit.
         tmp_path: Holds the records inspected by the parent process.
+        earlier: Completed groups before the interrupted one.
     """
+    for i in range(earlier):
+        _ladder(root, f"{i}.md", _growing(2))
     plain, first, kept = _ladder(root, "a.md", _growing(3))
     originals = {path: _sha(path) for path in (plain, first, kept)}
     backup = tmp_path / "backup"
@@ -1845,14 +1989,15 @@ def test_run_that_dies_right_after_a_deletion_leaves_its_backup_on_record(
         from numbered_copies.copies import scan_folder
         from numbered_copies.rules import check_folder
 
-        root, backup = Path(sys.argv[1]), Path(sys.argv[2])
+        root, backup, trigger = map(Path, sys.argv[1:])
         planned, _ = plan_cleanup(check_folder(scan_folder(root), accepted={}), skip_flagged=False)
         real_remove = os.remove
 
         def remove_then_die(path):
             '''Exit immediately after deletion to interrupt the run before its journal entry.'''
             real_remove(path)
-            os._exit(7)
+            if Path(path) == trigger:
+                os._exit(7)
 
         os.remove = remove_then_die
         apply_cleanup(planned, root=root, backup_dir=backup)
@@ -1860,7 +2005,7 @@ def test_run_that_dies_right_after_a_deletion_leaves_its_backup_on_record(
     )
 
     result = subprocess.run(
-        [sys.executable, "-c", script, str(root), str(backup)],
+        [sys.executable, "-c", script, str(root), str(backup), str(first)],
         check=False,
         capture_output=True,
         timeout=120,
@@ -1868,11 +2013,17 @@ def test_run_that_dies_right_after_a_deletion_leaves_its_backup_on_record(
 
     assert result.returncode == 7, result.stderr
     assert not first.exists()
-    deleted = [record for record in _journal(backup) if record.get("path") == str(first)]
+    journal = _journal(backup)
+    deleted = [record for record in journal if record.get("path") == str(first)]
     assert [record["action"] for record in deleted] == ["backup"]
     assert Path(deleted[0]["backup"]).is_file()
     assert _sha(Path(deleted[0]["backup"])) == deleted[0]["sha256"] == originals[first]
-    assert _manifest(backup)["plan"][0]["delete"] == [str(first), str(plain)]
+    assert _manifest(backup)["plan"][earlier]["delete"] == [str(first), str(plain)]
+    for i in range(earlier):
+        rows = [r for r in journal if r["group"] == f"{i}.md"]
+        assert [r["action"] for r in rows] == ["backup", "backup", "delete", "rename"]
+        for row in rows[:2]:
+            assert _sha(Path(row["backup"])) == row["sha256"]
 
 
 def test_backups_and_the_journal_are_flushed_to_disk_before_the_first_deletion(

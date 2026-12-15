@@ -369,7 +369,8 @@ def flagged_report(report: FolderReport) -> tuple[str, int, int]:
         "# keeps (max) for that group. An entry lapses if the group's files change.",
         "# Careful with groups that have no plain file: they may be distinct documents.",
         "# Rule 9 (unreadable, changed, empty, or nested copies, or two files for one copy",
-        "# number) cannot be accepted: such groups are listed without an entry.",
+        "# number) cannot be accepted. These groups have no entry to uncomment.",
+        "# A group with a line separator in its relative path also has no entry.",
         "",
     ]
     for group in flagged:
