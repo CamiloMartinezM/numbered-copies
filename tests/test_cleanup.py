@@ -2392,9 +2392,9 @@ def native_rename_available(tmp_path: Path) -> bool:
     try:
         libc = ctypes.CDLL(None)
         if sys.platform == "linux":
-            return libc.renameat2(-100, old, -100, new, 1) == 0
+            return int(libc.renameat2(-100, old, -100, new, 1)) == 0
         if sys.platform == "darwin":
-            return libc.renamex_np(old, new, 4) == 0
+            return int(libc.renamex_np(old, new, 4)) == 0
     except (AttributeError, OSError):
         return False
     return False
