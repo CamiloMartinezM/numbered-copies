@@ -621,7 +621,11 @@ def _clean_group(
     for copy in [planned.keep, *planned.delete]:
         backup = _backup_path(backup_dir, root, copy.path)
         backup.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(copy.path, backup)
+        try:
+            _copy_backup(copy.path, backup)
+        except FileExistsError:
+            detail = f"backup name already taken: {backup}; nothing deleted"
+            return GroupOutcome(name, "skipped", detail, actions)
         _fsync_file(backup)
         if _sha256(backup) != hashes[copy.number]:
             detail = f"backup of {copy.path.name} differs; nothing deleted"
@@ -698,6 +702,10 @@ def _clean_group(
         except OSError as error:
             # The sync client may have moved the kept copy itself in the meantime.
             if _find_by_hash(planned, kept_sha) != planned.target:
+                if _exists(planned.target, follow_links=False):
+                    return GroupOutcome(
+                        name, "stopped", "another file took the plain name", actions
+                    )
                 return GroupOutcome(
                     name, "stopped", f"renaming failed: {type(error).__name__}: {error}", actions
                 )
@@ -826,6 +834,25 @@ def _fsync_folder(path: Path) -> None:
         return
     with contextlib.suppress(OSError):
         _fsync_file(path)
+
+
+def _copy_backup(source: Path, backup: Path) -> None:
+    """Copy through a newly created file, preserving the source's metadata.
+
+    An NTFS short name or the backup volume's spelling rules can make two paths refer to
+    one file. Opening exclusively keeps an earlier verified backup intact in that case.
+
+    Args:
+        source: The scanned file.
+        backup: Its destination under the backup folder.
+
+    Raises:
+        FileExistsError: If any entry already holds the backup name.
+        OSError: If the file or its metadata cannot be copied.
+    """
+    with source.open("rb") as original, backup.open("xb") as destination:
+        shutil.copyfileobj(original, destination)
+    shutil.copystat(source, backup)
 
 
 def _backup_path(backup_dir: Path, root: Path, path: Path) -> Path:
@@ -993,64 +1020,38 @@ def _windows_delete_error(path: Path) -> int | None:
 
 
 def _rename_without_replacing(source: Path, target: Path) -> None:
-    """Rename a file, failing instead of replacing whatever holds the new name.
+    """Move the kept copy only if the system can reserve the plain name atomically.
 
-    `os.rename` silently replaces an existing file on Linux and macOS, so a file that a sync
-    client wrote to the plain name after the caller looked would be lost without a backup. Both
-    systems can refuse instead, through `ctypes`: ``renameat2`` with ``RENAME_NOREPLACE`` on Linux
-    (glibc 2.28 or later), ``renamex_np`` with ``RENAME_EXCL`` on macOS. Only "the name exists"
-    ends the chain; any other failure moves on towards what `os.rename` did before, because the
-    errors that a missing function, an old kernel, a seccomp filter or a file system or FUSE
-    server without the call or without hard links gives differ by system (``EINVAL``,
-    ``ENOSYS``, ``EPERM``, ``ENOTSUP``, ``EOPNOTSUPP``, ``EXDEV``, ``EIO``). So when the C
-    library cannot be loaded, lacks the function, or the call fails for any reason but the
-    existing name, the file is hard-linked to the new name and the old name removed, which also
-    fails when the name exists. When the link fails for any other reason, `os.rename` is all
-    that is left, and the caller's look at the name just before is the only guard. Windows keeps
-    `os.rename`, which refuses an existing target itself.
-
-    If the link works and removing the old name does not, both names are left and the error
-    propagates; the caller stops the group, which loses nothing.
+    A plain POSIX rename can overwrite an arrival. Linking and then unlinking the source
+    can delete a different file if the source is replaced between those two operations.
 
     Args:
-        source: The file to rename.
-        target: The new name; any entry there, a link whose target is gone included, holds it.
+        source: Where the kept copy was found.
+        target: The plain name.
 
     Raises:
-        FileExistsError: If `target` exists, except where the last fallback, a plain `os.rename`
-            on Linux and macOS, replaces it because the system has no hard links.
-        OSError: For any other failure, as `os.rename` raises it.
+        FileExistsError: If another entry took the plain name.
+        OSError: If the exclusive rename is unavailable or fails.
     """
     if sys.platform == "win32":
         os.rename(source, target)
         return
     old, new = os.fsencode(source), os.fsencode(target)
-    libc: ctypes.CDLL | None
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-    except OSError:
-        libc = None  # no function to ask: `getattr(None, name, None)` is None
+    libc = ctypes.CDLL(None, use_errno=True)
     arguments: tuple[object, ...]
     if sys.platform == "darwin":
         rename = getattr(libc, "renamex_np", None)
         arguments = (old, new, _RENAME_EXCL)
-    else:
+    elif sys.platform == "linux":
         rename = getattr(libc, "renameat2", None)
         arguments = (_AT_FDCWD, old, _AT_FDCWD, new, _RENAME_NOREPLACE)
-    if rename is not None:
-        if rename(*arguments) == 0:
-            return
-        code = ctypes.get_errno()
-        if code == errno.EEXIST:
-            raise FileExistsError(code, os.strerror(code), str(source), None, str(target))
-    try:
-        os.link(source, target, follow_symlinks=False)
-    except FileExistsError:
-        raise
-    except OSError:
-        os.rename(source, target)
     else:
-        os.unlink(source)
+        rename = None
+    if rename is None:
+        raise OSError(errno.ENOSYS, "atomic no-replace rename unavailable", str(source))
+    if rename(*arguments) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(source), None, str(target))
 
 
 def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:

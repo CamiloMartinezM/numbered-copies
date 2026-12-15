@@ -4,7 +4,6 @@ import io
 import json
 import os
 import re
-import shutil
 import stat
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -1198,7 +1197,7 @@ def test_clean_exits_2_when_another_run_takes_the_backup_folder_first(
     ("owner", "function", "broken", "named"),
     [
         (os, "remove", "manifest.json.tmp", "manifest"),
-        (shutil, "copy2", "journal.jsonl", "journal"),
+        (cleanup, "_copy_backup", "journal.jsonl", "journal"),
     ],
     ids=["manifest after a deletion", "journal before a deletion"],
 )
@@ -1384,7 +1383,7 @@ def _before_first_call(
 
     Args:
         monkeypatch: Fixture that replaces the function for the test.
-        owner: Module that holds the function, such as `os` or `shutil`.
+        owner: Module that holds the function, such as `os` or `cleanup`.
         name: Name of the function, such as ``"remove"``.
         action: What happens right before that first call.
     """
