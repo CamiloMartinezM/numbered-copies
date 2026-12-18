@@ -11,13 +11,14 @@ Sync clients sometimes leave several versions of one file side by side as `name.
 - Find every group of numbered copies in a folder tree, deterministically: the same folder state always gives the same groups, results, and report.
 - Check a fixed set of rules and show each as green (fine), yellow (a warning), or red (do not proceed), with counts and the groups that fail.
 - Identify vault notes matching older mirror copies and restore individually reviewed possible reverts from a local mirror before cleanup.
+- Bring a selected numbered folder into its plain sibling while preserving every file for separate review.
 - By default, keep the highest-numbered copy under the plain name. Include clear groups, groups the user approves and content differences backed by a trusted local copy the user explicitly selects. Keep every document separately when a review requests it.
 - Preserve every verified snapshot and every moved original. Record enough information to recover both after an interruption, and stop if a moved file differs or a record cannot be written.
 
 ## Non-goals
 
 - Synchronizing folders, merging edits, inferring the user's intended version or recovering deleted notes from trash.
-- Renaming or merging numbered folders: they are reported and never changed themselves. The groups inside them are warned, and cleaned only when asked.
+- Automatically merging folders during scanning, checking or cleanup.
 - Talking to any cloud API: the tool sees only the local file system.
 
 ## Vocabulary
@@ -55,7 +56,7 @@ Browsers write the number before a compound extension (`archive (1).tar.gz`) and
 | 7 | The newest copy is the largest | red; on a tie for the newest time between copies with different content, red when every tied copy is smaller than the largest copy, yellow otherwise | The latest version should not be smaller than an older one. A tie leaves it open which copy is the newest, so it only warns when the choice decides the outcome: when every tied copy is smaller than the largest copy, any choice gives a smaller newest version |
 | 8 | No missing lines or differing binary or oversized content | yellow | A missing occurrence of a repeated line can be a loss. With no text comparison, two unrelated files can still have the same size and plausible times. |
 | 9 | Every copy is readable and unchanged during the check, `(max)` is not empty, no group is nested in another, and no two files share a copy number | red, never acceptable | Without these, no decision is safe |
-| 10 | Every folder was listed and none is named like a copy | yellow, for the folder and for each group inside a numbered folder | An unlistable folder makes the report incomplete. A numbered folder is often a duplicate of its plain-named sibling, so it is never changed and the groups inside it are warned: they are cleaned only when asked |
+| 10 | Every folder was listed and none is named like a copy | yellow, for the folder and for each group inside a numbered folder | An unlistable folder makes the report incomplete. A numbered folder may duplicate its plain sibling. Cleanup leaves the folder in place and cleans the warned groups inside only when asked |
 
 Rules 4 and 5 count characters in UTF-8 text up to 64 MiB. A NUL byte or invalid UTF-8 makes a file binary. Both directions of a change between text and binary are red. A text error page saved under the name of a binary document is as suspect as a note replaced with unreadable bytes. Empty and oversized copies have no character comparison. An empty kept copy still fails rule 9.
 
@@ -99,6 +100,16 @@ Ignoring an expired keep-all decision could let a clear group or trusted match l
 The copy parser supplies the spelling for each new name. Put ` - N` before the extension, retaining dotfiles and recognized compound archive extensions. Both `a (2).tar.gz` and `a.tar (2).gz` yield `a - 2.tar.gz`. The destination must be unnumbered. Compare all proposed names with each other and with other groups' plain names. A future plain name can itself be a numbered file, so reserve the plain name it would join as well.
 
 Check the folder listing for casefolded and canonically equivalent names and for numbered siblings, including numbers too large for the lone-file list. A free name could otherwise become the plain file of a new group. A separate lookup without following links catches occupied aliases missing from the listing. An unsafe name refuses the entire plan before cleanup. These checks cover local names only. Pause sync and other writers throughout review and cleanup.
+
+## Merging one numbered folder
+
+`merge-folders` uses the same `plain_folder_name` parser as rule 10. Only an explicit numbered source and its exact, unambiguous plain sibling qualify. The command rejects derived `.` and `..` names and a sibling that is itself numbered. It checks ancestors before resolving paths and reads every ordinary file, including destination-only files. Links, junctions, hard links, special files, device changes and incomplete observations block planning.
+
+For each pair of corresponding folders, reserve both listings before assigning new names. Compare spellings with case folding and canonical Unicode normalization. Also look up proposed paths directly to catch aliases absent from the listing. Matching subfolders combine, including empty ones. A file and folder cannot share a name. For an exact plain file collision, try positive numbers in order, preserving the extension used by the copy parser. Reserve copy slots under either archive spelling and check that each generated name parses back to the intended plain name and number. An already numbered collision, duplicate slot or nested group requires manual review. Neither timestamps nor identical bytes decide a winner. A separate `check` judges the resulting groups.
+
+Applying requires confirmation and an external backup folder on the same filesystem. An exclusive, flushed `manifest.json` records both roots, folders to `create` and `remove`, and every file's original `path`, planned `to`, `backup` and `sha256`. Unchanged files have the same original and final path. Snapshots under `files/` retain both root names. Verify the snapshots and manifest and repeat the plan before the first folder change. Recheck names, identities and contents around the same no-replace moves used for cleanup. Remove empty source folders child first with `rmdir`, verify the completed destination and check that the numbered folder has not reappeared.
+
+The manifest describes intent throughout. An interrupted merge may have moved only some files. Inspect both paths, preserve late edits and compare hashes before manual recovery. Each move is atomic and the batch has no rollback. No locks protect the trees. Editors and sync clients must stay paused, and the local result gives no guarantee about later cloud or vault synchronization.
 
 ## Vault comparison and recovery
 
@@ -153,7 +164,7 @@ Writing the complete plan and all earlier outcomes after each group would make t
 
 The journal records the verified backups together before the group-wide recheck. A skipped group can have backup records without any move. Each successful move gets a `from` and `to` record before verification, with no claim about the moved bytes. The expected hash is in the plan and the backup record. The rename is also recorded immediately. A hard exit may leave groups only in the journal and the last action missing or incomplete. Inspect the paths in the plan as well as the records. Both formats use JSON escapes for non-ASCII characters, including unpaired surrogates in filesystem names.
 
-File flushes use `os.fsync`. Windows needs a writable handle in binary mode to preserve a final Ctrl+Z byte. Linux and macOS can flush a read-only backup. Where supported, directory flushes cover newly created folders through the first existing parent, the journal folder and the source and destination of each move. Windows lacks directory flush support. An unsupported directory flush is tolerated, while an I/O failure aborts that step. Flushes cannot guarantee recovery after power loss.
+Snapshots use `os.fsync` on the same binary handle used to write the file. This preserves a final Ctrl+Z byte and lets Windows flush the snapshot even after it inherits a read-only attribute. Where supported, directory flushes cover newly created folders through the first existing parent, the journal folder and the source and destination of each move. Windows lacks directory flush support. An unsupported directory flush is tolerated, while an I/O failure aborts that step. Flushes cannot guarantee recovery after power loss.
 
 A failure before the group's first move gives `skipped` and the run continues. After a successful move, a failure gives `stopped` and the run ends. A journal failure always ends the run with the same distinction for the group. A failed manifest update also ends the run and preserves the outcome. In both cases `CleanupStoppedError` carries the outcomes and the command exits 3. Ctrl+C attempts to save completed and partial outcomes before re-raising the interrupt. The command prints any note about a failed save and exits 130.
 
@@ -170,5 +181,5 @@ The walk uses paths as given and prunes excluded folders, symlinked folders and 
 ## Implementation
 
 - Python 3.12 or later, managed with uv; `cyclopts` for the command line and `rich` for output.
-- `src/numbered_copies/` contains `files.py` (folder walking), `fileops.py` (shared filesystem checks, reads and flushes), `copies.py` (name parsing, groups, file content), `rules.py` (rules, reports, manual and trusted acceptance), `keep_all.py` (destination checks), `cleanup.py` (plan, backups, manifest, journal), `compare.py` (vault comparison and reviewed restores) and `cli.py` (commands).
+- `src/numbered_copies/` contains `files.py` (folder walking), `fileops.py` (shared filesystem checks, reads and flushes), `copies.py` (name parsing, groups, file content), `rules.py` (rules, reports, manual and trusted acceptance), `keep_all.py` (destination checks), `cleanup.py` (plan, backups, manifest, journal), `merge.py` (explicit folder merge), `compare.py` (vault comparison and reviewed restores) and `cli.py` (commands).
 - Tests build their folders in `tmp_path` and never touch real folders; `ruff`, `ruff format`, and strict `mypy` gate every change.

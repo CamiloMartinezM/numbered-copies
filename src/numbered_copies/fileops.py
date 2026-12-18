@@ -1,6 +1,6 @@
 """Shared filesystem checks, regular-file reads and durable folder creation.
 
-Comparison, cleanup and evidence checks use the same path and file identity rules.
+Comparison, cleanup, folder merging and evidence checks share path and file identity rules.
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "check_folders",
-    "fsync_file",
     "fsync_folder",
     "hash_stream",
     "open_regular_file",
@@ -133,28 +132,6 @@ def hash_stream(handle: BinaryIO) -> str:
     return digest.hexdigest()
 
 
-def fsync_file(path: Path) -> None:
-    """Flush a file to disk with `os.fsync`.
-
-    Windows can flush a file only through a handle opened for writing, and it must be opened in
-    binary mode: in the default text mode the C runtime cuts a final Ctrl+Z (0x1A) off the file
-    when it opens it, which would shorten a backup. Linux and macOS open it read-only, which
-    still lets a backup that was copied with its source's read-only mode be flushed.
-
-    Args:
-        path: The file to flush.
-
-    Raises:
-        OSError: If it cannot be opened or flushed.
-    """
-    flags = (os.O_RDWR | getattr(os, "O_BINARY", 0)) if os.name == "nt" else os.O_RDONLY
-    descriptor = os.open(path, flags)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def fsync_folder(path: Path) -> None:
     """Flush a folder to disk, so that the names created in it last, where the system can.
 
@@ -170,7 +147,11 @@ def fsync_folder(path: Path) -> None:
     if os.name == "nt":
         return
     try:
-        fsync_file(path)
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
     except OSError as error:
         if error.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
             raise

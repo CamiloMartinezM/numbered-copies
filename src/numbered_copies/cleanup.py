@@ -42,6 +42,7 @@ __all__ = [
     "copy_verified",
     "default_backup_dir",
     "matches",
+    "move_blocker",
     "needs_include_warned",
     "plan_cleanup",
     "rename_without_replacing",
@@ -444,7 +445,6 @@ def copy_verified(source: Path, backup: Path, sha256: str | None) -> bool:
         OSError: If the name is taken or copying, flushing or reading fails.
     """
     _copy_backup(source, backup)
-    fileops.fsync_file(backup)
     return _sha256(backup) == sha256
 
 
@@ -696,7 +696,8 @@ def _clean_group(
         if not matches(copy, hashes[number]):
             label = "plain file" if number == 0 else f"({number})"
             return GroupOutcome(name, "skipped", f"{label} changed after the check; untouched")
-    blocker = _move_blocker(planned)
+    renaming = [copy.path for copy, _ in planned.rename]
+    blocker = move_blocker(group.folder, renaming + [copy.path for copy in planned.move])
     if not blocker and not planned.report.keep_all:
         blocker = _plain_name_holder(planned)
     if blocker is not None:
@@ -991,10 +992,12 @@ def _flush_backup_folders(backup_dir: Path, files: Path, originals: Path) -> Non
 
 
 def _copy_backup(source: Path, backup: Path) -> None:
-    """Copy through a newly created file, preserving the source's metadata.
+    """Copy and flush a new snapshot, preserving the source's metadata.
 
     An NTFS short name or the backup volume's spelling rules can make two paths refer to
     one file. Opening exclusively keeps an earlier verified backup intact in that case.
+    Flush through the original binary handle. On Windows, copying the read-only attribute
+    can prevent reopening a snapshot with the write access needed by fsync.
 
     Args:
         source: The scanned file.
@@ -1002,11 +1005,13 @@ def _copy_backup(source: Path, backup: Path) -> None:
 
     Raises:
         FileExistsError: If any entry already holds the backup name.
-        OSError: If the file or its metadata cannot be copied.
+        OSError: If the file or its metadata cannot be copied or flushed.
     """
     with fileops.open_regular_file(source) as original, backup.open("xb") as destination:
         shutil.copyfileobj(original, destination)
-    shutil.copystat(source, backup)
+        destination.flush()
+        shutil.copystat(source, backup)
+        os.fsync(destination.fileno())
 
 
 def _has_moved(actions: list[dict[str, object]]) -> bool:
@@ -1048,35 +1053,29 @@ def matches(copy: CopyFile, sha256: str | None, *, path: Path | None = None) -> 
         return False
 
 
-def _move_blocker(planned: PlannedGroup) -> str | None:
-    """Say why the group's files cannot be moved and renamed, before anything is touched.
+def move_blocker(folder: Path, paths: list[Path]) -> str | None:
+    """Say why files cannot be moved and renamed, before anything is touched.
 
-    On POSIX, moving and renaming a file need write and search permission on its folder, not
-    on the file, so only the group's folder is checked. On Windows, the folder does not
-    matter, but every file the group will move or rename, the kept copy included, must not
-    be read-only and must be openable with delete access, which a file that another program
-    holds open without sharing delete access is not. The check is made once, so a file that is
-    locked after it still fails at its move: the group is skipped if nothing was moved
-    yet, and the run stops otherwise.
+    POSIX needs write and search permission on the folder. Windows needs delete access
+    to each file, which can fail if it is read-only or open without delete sharing.
 
     Args:
-        planned: The group's plan.
+        folder: The folder whose entries will change.
+        paths: The files to move out of the folder or rename.
 
     Returns:
         str | None: The reason, or None when nothing stands in the way.
     """
     if sys.platform != "win32":
-        folder = planned.report.group.folder
         if os.access(folder, os.W_OK | os.X_OK):
             return None
         return "its folder is not writable"
-    renaming = [copy for copy, _ in planned.rename]
-    for copy in [*renaming, *planned.move]:
-        name = copy.path.name
-        if not os.access(copy.path, os.W_OK):
+    for path in paths:
+        name = path.name
+        if not os.access(path, os.W_OK):
             return f"{name} is read-only"
         try:
-            handle = fileops.windows_open(copy.path, _DELETE)
+            handle = fileops.windows_open(path, _DELETE)
         except OSError as error:
             if error.winerror == _ERROR_SHARING_VIOLATION:
                 return f"{name} is in use by another program"

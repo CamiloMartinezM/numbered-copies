@@ -31,11 +31,13 @@ __all__ = [
     "FileContent",
     "Group",
     "ScanResult",
+    "copy_suffix",
     "group_key",
     "group_unchanged",
     "groups_in_folder",
     "is_numbered_folder_name",
     "parse_copy_name",
+    "plain_folder_name",
     "read_content",
     "scan_folder",
 ]
@@ -90,9 +92,7 @@ class CopyFile:
         parsed = parse_copy_name(self.path.name)
         assert parsed is not None
         plain, number = parsed
-        # Both archive.tar (1).gz and archive (1).tar.gz keep the full archive suffix.
-        archive = re.search(_ARCHIVE_SUFFIX, plain, re.IGNORECASE)
-        suffix = archive[0] if archive and archive.start() else PurePath(plain).suffix
+        suffix = copy_suffix(plain)
         return self.path.with_name(f"{plain.removesuffix(suffix)} - {number}{suffix}")
 
 
@@ -238,6 +238,12 @@ def parse_copy_name(name: str) -> tuple[str, int] | None:
     return match["stem"] + suffix, int(match["number"])
 
 
+def copy_suffix(plain: str) -> str:
+    """Keep the full archive suffix when generating a new name from a plain name."""
+    archive = re.search(_ARCHIVE_SUFFIX, plain, re.IGNORECASE)
+    return archive[0] if archive and archive.start() else PurePath(plain).suffix
+
+
 def is_numbered_folder_name(name: str) -> bool:
     """Tell whether a folder name is numbered, that is, ends in ``" (N)"``.
 
@@ -259,10 +265,24 @@ def is_numbered_folder_name(name: str) -> bool:
         >>> is_numbered_folder_name("v1.2")
         False
     """
-    if re.fullmatch(r".+ \([1-9][0-9]*\)", name, flags=re.DOTALL):
-        return True
+    return plain_folder_name(name) is not None
+
+
+def plain_folder_name(name: str) -> str | None:
+    """Strip a whole-name folder number first, then try the older file forms.
+
+    Args:
+        name: A single folder name.
+
+    Returns:
+        str | None: The unnumbered spelling, without checking that it is a safe path.
+    """
+    if match := re.fullmatch(r"(.+) \([1-9][0-9]*\)", name, flags=re.DOTALL):
+        return match[1]
     # Retain the older extension forms without admitting a trailing newline as a suffix.
-    return bool(PurePath(name).suffix) and parse_copy_name(name) is not None
+    if PurePath(name).suffix and (parsed := parse_copy_name(name)):
+        return parsed[0]
+    return None
 
 
 def group_key(plain_name: str) -> str:

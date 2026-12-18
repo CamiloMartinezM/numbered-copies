@@ -4,6 +4,7 @@
 rules, and exits with 0, 1, or 2 for a green, yellow, or red folder. `clean` runs the same
 check, prints what it would do, and changes files only with ``--apply``.
 `compare` reports possible reverts and can restore explicitly reviewed notes.
+`merge-folders` brings one numbered folder into its plain sibling for review.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from numbered_copies.cleanup import (
 from numbered_copies.compare import apply_restore, compare_folders, plan_restore
 from numbered_copies.copies import CopyFile, Group, ScanResult, scan_folder
 from numbered_copies.files import format_size_bytes
+from numbered_copies.merge import apply_merge, plan_merge
 from numbered_copies.rules import (
     FLAGGED_HEADER,
     RULES,
@@ -61,7 +63,7 @@ if TYPE_CHECKING:
 
     from numbered_copies.rules import Review
 
-__all__ = ["app", "check", "clean", "compare", "main", "scan"]
+__all__ = ["app", "check", "clean", "compare", "main", "merge_folders", "scan"]
 
 _console = Console(highlight=False)
 
@@ -465,6 +467,90 @@ def compare(
     return 0
 
 
+@app.command
+def merge_folders(
+    source: Path,
+    /,
+    *,
+    apply: bool = False,
+    backup_dir: Path | None = None,
+    yes: bool = False,
+) -> int:
+    """Merge one numbered folder into its existing plain sibling for local review.
+
+    Pause sync and close editors first. Preview by default. Keep both versions of
+    same-name files and review them with check afterwards. Each move is atomic.
+    If interrupted, inspect both trees and the backup manifest.json before recovery.
+    Cleanup and rollback are manual. The command cannot control cloud or vault sync.
+
+    Exits 0 on success, 1 on cancellation, 2 on refusal, 3 if a merge stops and
+    130 on interruption.
+
+    Args:
+        source: Exact numbered folder path, such as "D.v1 (1)" beside "D.v1".
+        apply: Save verified snapshots of both trees and perform the merge.
+        backup_dir: Empty or missing folder outside both trees on the same filesystem.
+            Required with --apply.
+        yes: Skip the confirmation prompt for --apply.
+
+    Returns:
+        int: The preview or merge exit code.
+    """
+    try:
+        if not source.name or source.name == "..":
+            raise ValueError("Specify the numbered folder by name.")
+        backup = _merge_path(backup_dir) if backup_dir else None
+        if apply and backup is None:
+            raise ValueError("--apply requires --backup-dir.")
+        plan = plan_merge(_merge_path(source), backup)
+    except (OSError, ValueError, CleanupRefusedError) as error:
+        _merge_line(f"Refused: {error}")
+        return 2
+    _merge_line(f"Source: {plan.source}")
+    _merge_line(f"Destination: {plan.destination}")
+    for folder in plan.create:
+        _merge_line(f"Create folder: {folder}")
+    for old, new in plan.moves.items():
+        _merge_line(f"Move: {old} -> {new}")
+    for folder in plan.remove:
+        _merge_line(f"Remove empty folder: {folder}")
+    if not apply:
+        _console.print("Dry run. Nothing changed. Add --apply and --backup-dir to merge.")
+        return 0
+    assert backup is not None
+    _merge_line(f"Backup folder: {backup}")
+    if not yes and not _confirm("Keep sync paused. Merge these folders?"):
+        _console.print("Cancelled. Nothing changed.")
+        return 1
+    try:
+        apply_merge(plan, backup)
+    except (OSError, ValueError, CleanupRefusedError, KeyboardInterrupt) as error:
+        interrupted = isinstance(error, KeyboardInterrupt)
+        reason = "Interrupted" if interrupted else f"Stopped: {error}"
+        _merge_line(f"{reason}. Keep sync paused. The merge may be partial.")
+        _merge_line(f"Check {backup} for manifest.json and files/.")
+        _console.print("Compare both paths and hashes before recovery.")
+        return 130 if interrupted else 3
+    _merge_line(f"Merged. Recovery files: {backup}")
+    _merge_line(f"Run check on {plan.destination} and review the copies before cleanup.")
+    return 0
+
+
+def _merge_path(path: Path) -> Path:
+    """Keep recovery paths usable after removal without normalizing away a link."""
+    path = path.absolute()
+    for parent in (path, *path.parents):
+        if parent.name == "..":
+            fileops.check_folders(parent)
+            return Path(os.path.abspath(path))
+    return path
+
+
+def _merge_line(line: str) -> None:
+    """Keep each action on one line even with long paths or embedded line breaks."""
+    _console.print(Text(line if line.isprintable() else repr(line)), soft_wrap=True)
+
+
 def _confirm(question: str) -> bool:
     """Ask a yes/no question, counting the end of input as "no".
 
@@ -762,7 +848,7 @@ def _print_scan_summary(result: ScanResult) -> None:
 def _print_scan_lists(result: ScanResult) -> None:
     """Print what a scan found besides its groups, each list only when it has paths.
 
-    The numbered folders are never renamed or merged, and the groups inside them are warned, so
+    Only `merge-folders` merges numbered folders. The groups inside them are warned, so
     `clean` takes them only with ``--include-warned``. The folders that could not be listed
     have files missing from the groups. A lone numbered file has no plain file and no other
     copy, so it is in no group; that list is for information, it never changes the verdict,
@@ -773,7 +859,7 @@ def _print_scan_lists(result: ScanResult) -> None:
     """
     _print_path_list(
         "Numbered folders",
-        "never renamed or merged; groups inside them are cleaned only with --include-warned",
+        "preview with merge-folders. Cleaning groups inside requires --include-warned",
         result.numbered_dirs,
         result.root,
     )
