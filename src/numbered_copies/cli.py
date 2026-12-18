@@ -17,6 +17,7 @@ import os
 import re
 import sys
 from collections import Counter
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
@@ -105,6 +106,16 @@ _KEEP_ALL_RECOVERY = (
     "rename in manifest.json, even if journal.jsonl lacks the last change. Compare "
     "with files/ before restoring anything."
 )
+
+
+@dataclass(frozen=True)
+class _ReportOutput:
+    """A validated report destination and the file to recheck, if one existed."""
+
+    option: str
+    path: Path
+    previous: os.stat_result | None
+    trust_from: Path | None
 
 
 def _validate_source(_type: type[Path], folder: Path) -> None:
@@ -227,42 +238,24 @@ def check(
         _console.print(Text(f"Cannot use keep-all: {error}"))
         return 2
     _print_report(report, diff=diff, include_warned=False)
-    if json_path is not None:
+    for output in outputs:
+        path = escape(str(output.path))
         try:
-            text = json.dumps(_report_json(report), indent=2, ensure_ascii=False)
-            # UTF-8 leaves ordinary Unicode readable and backslashreplace turns lone
-            # surrogates from filesystem names into JSON \uXXXX escapes.
-            _write_report(
-                json_path, text, outputs["--json"], trust_from, errors="backslashreplace"
-            )
+            if output.option == "--json":
+                text = json.dumps(_report_json(report), indent=2, ensure_ascii=False)
+                message = f"Report written to {path}"
+                # Keep Unicode readable and escape lone surrogates as JSON \uXXXX.
+                errors = "backslashreplace"
+            else:
+                text, message = _flagged_output(report, path)
+                errors = "strict"  # Review entries must name paths exactly.
+            _write_report(output, text, errors=errors)
         except (OSError, ValueError) as error:
-            _print_write_error("--json", json_path, error)
-            return 2
-        else:
-            _console.print(f"Report written to {escape(str(json_path))}")
-    if write_flagged_to is not None:
-        try:
-            text, count, rule_9 = flagged_report(report)
-            _write_report(write_flagged_to, text, outputs["--write-flagged"], trust_from)
-        except (OSError, ValueError) as error:
-            _print_write_error("--write-flagged", write_flagged_to, error)
-            return 2
-        else:
-            note = ""
-            if rule_9:
-                note = f"; {rule_9} of them cannot be accepted (rule 9)"
-            if count > rule_9:
-                omitted = Counter(
-                    review_path_problem(g.group.relative_to(root))
-                    for g in report.groups
-                    if g.verdict is Status.RED and g.acceptable
-                )
-                for reason, total in omitted.items():
-                    if reason is not None:
-                        note += f"; {total} without an entry ({reason} in path)"
             _console.print(
-                f"{count} flagged group(s) written to {escape(str(write_flagged_to))}{note}"
+                f"[bold red]Cannot write {output.option}:[/] {path}: {escape(str(error))}"
             )
+            return 2
+        _console.print(message)
     return int(report.verdict)
 
 
@@ -763,35 +756,21 @@ def _check_inputs(
         return None
 
 
-def _print_write_error(option: str, path: Path, error: OSError | ValueError) -> None:
-    """Print which report could not be written, where, and why.
-
-    Args:
-        option: The option that names the report, such as ``"--json"``.
-        path: The path given for it.
-        error: Why the file could not be written.
-    """
-    _console.print(
-        f"[bold red]Cannot write {option}:[/] {escape(str(path))}: {escape(str(error))}"
-    )
-
-
 def _check_outputs(
     paths: dict[str, Path | None], accept: Path | None, trust_from: Path | None
-) -> dict[str, os.stat_result | None] | None:
+) -> list[_ReportOutput] | None:
     """Check all destinations and their aliases before scanning or writing either report.
 
     Args:
-        paths: Output option names and the paths supplied for them.
+        paths: Output options and paths in write order.
         accept: The input file to protect, if present.
         trust_from: Independent tree to protect, if supplied.
 
     Returns:
-        dict[str, os.stat_result | None] | None: The original file information for each
-            requested report, with None for a free name. Return None on any refusal.
+        list[_ReportOutput] | None: Requested reports in write order, or None on any refusal.
     """
-    checked: dict[str, os.stat_result | None] = {}
-    seen = {"--accept": accept} if accept is not None else {}
+    checked: list[_ReportOutput] = []
+    seen = [("--accept", accept, True)] if accept is not None else []
     ok = True
     for option, path in paths.items():
         if path is None:
@@ -807,11 +786,9 @@ def _check_outputs(
                 if path.is_symlink() or path.is_junction():
                     raise ValueError("the destination is a broken link") from None
                 existing = None
-            for other_option, other in seen.items():
+            for other_option, other, other_exists in seen:
                 if path.resolve() == other.resolve() or (
-                    existing is not None
-                    and (other_option == "--accept" or checked[other_option] is not None)
-                    and os.path.samefile(path, other)
+                    existing is not None and other_exists and os.path.samefile(path, other)
                 ):
                     raise ValueError(f"names the same file as {other_option}")
             if existing is not None:
@@ -819,8 +796,8 @@ def _check_outputs(
                     raise ValueError("expected a regular file")
                 if existing.st_size:
                     _check_previous_report(option, path)
-            checked[option] = existing
-            seen[option] = path
+            checked.append(_ReportOutput(option, path, existing, trust_from))
+            seen.append((option, path, existing is not None))
         except (OSError, ValueError, RuntimeError) as error:
             _console.print(
                 f"[bold red]Cannot use {option}:[/] {escape(str(path))} {escape(str(error))}"
@@ -911,33 +888,51 @@ def _protect_trusted_tree(path: Path, trust_from: Path) -> None:
     fileops.require_separate(path, trust_from)
 
 
-def _write_report(
-    path: Path,
-    text: str,
-    previous: os.stat_result | None,
-    trust_from: Path | None,
-    *,
-    errors: str = "strict",
-) -> None:
+def _flagged_output(report: FolderReport, path: str) -> tuple[str, str]:
+    """Prepare the review file and its summary of omitted entries.
+
+    Args:
+        report: The folder report.
+        path: Destination escaped for display.
+
+    Returns:
+        tuple[str, str]: File contents and the message to print after a successful write.
+    """
+    text, count, rule_9 = flagged_report(report)
+    message = f"{count} flagged group(s) written to {path}"
+    if rule_9:
+        message += f"; {rule_9} of them cannot be accepted (rule 9)"
+    if count > rule_9:
+        omitted = Counter(
+            review_path_problem(g.group.relative_to(report.scan.root))
+            for g in report.groups
+            if g.verdict is Status.RED and g.acceptable
+        )
+        for reason, total in omitted.items():
+            if reason is not None:
+                message += f"; {total} without an entry ({reason} in path)"
+    return text, message
+
+
+def _write_report(output: _ReportOutput, text: str, *, errors: str) -> None:
     """Create a report exclusively or update the unchanged file checked before the scan.
 
     Args:
-        path: Validated output path.
+        output: Destination, pre-scan file information and trusted tree to protect.
         text: Complete contents to write.
-        previous: Pre-scan file information, or None if the name was free.
-        trust_from: Independent tree to protect again after the scan.
-        errors: UTF-8 encoding error handler. Review files require exact, unescaped paths.
+        errors: UTF-8 encoding error handler for this format.
 
     Raises:
         OSError: If opening, writing or truncating the report fails.
         ValueError: If the destination changed or the report cannot be encoded.
     """
+    path, previous, trust_from = output.path, output.previous, output.trust_from
     data = text.replace("\n", os.linesep).encode("utf-8", errors=errors)
     if trust_from is not None:
         _protect_trusted_tree(path.absolute(), trust_from)
     if previous is None:
-        with path.open("xb") as output:
-            output.write(data)
+        with path.open("xb") as new_file:
+            new_file.write(data)
         return
     with path.open("r+b") as existing:
         current = os.fstat(existing.fileno())
