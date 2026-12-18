@@ -12,9 +12,8 @@ from typing import BinaryIO
 import pytest
 
 from numbered_copies import cleanup, compare, fileops
-from numbered_copies.cli import app
 from tests import manifests
-from tests.helpers import before_first_call, deny_path, make_folder_link
+from tests.helpers import before_first_call, deny_path, make_folder_link, run_cli
 
 _T0 = 1_700_000_000
 
@@ -711,9 +710,7 @@ def _contents(root: Path) -> dict[str, bytes]:
 
 def _compare(*tokens: str | Path) -> int:
     """Run the real compare command and return its exit code."""
-    result = app(["compare", *map(str, tokens)], result_action="return_value", exit_on_error=False)
-    assert isinstance(result, int)
-    return result
+    return run_cli("compare", *tokens)
 
 
 def _apply(vault: Path, mirror: Path, backup: Path, *extra: str) -> int:
