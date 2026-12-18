@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -630,6 +631,37 @@ def test_backup_dir_below_a_file_is_refused(root: Path, tmp_path: Path, below: s
     assert not_a_folder.read_text(encoding="utf-8") == "x"
 
 
+@pytest.mark.parametrize("when", ["before check", "after check"])
+def test_link_above_backup_cannot_redirect_reservation(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """A linked ancestor must not receive the run folder or even its parents.
+
+    Args:
+        root: Source to clean.
+        tmp_path: Parent of the proposed backup tree and the link target.
+        monkeypatch: Inserts a link between the backup check and reservation.
+        when: Whether the link is already present at the check.
+    """
+    paths = _ladder(root, "a.md", _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    link, other = tmp_path / "parent", tmp_path / "other"
+    other.mkdir()
+    backup = link / "new" / "backup"
+    if when == "before check":
+        make_folder_link(link, other)
+        with pytest.raises(CleanupRefusedError, match="link"):
+            check_backup_dir(root, backup)
+    else:
+        _after_backup_check(monkeypatch, lambda: make_folder_link(link, other))
+
+    with pytest.raises(CleanupRefusedError, match="link"):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert not list(other.iterdir())
+    assert all(p.exists() for p in paths)
+
+
 def test_backup_dir_in_missing_parent_folders_is_created(root: Path, tmp_path: Path) -> None:
     """Parent folders that do not exist yet are no reason to refuse a backup folder."""
     _ladder(root, "a.md", _growing(2))
@@ -1131,15 +1163,7 @@ def test_a_change_during_the_backup_journal_flush_skips_the_group(
     original = plain.read_bytes()
     planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
-    append = cleanup._append_journal
-
-    def append_then_change(folder: Path, group: str, actions: list[dict[str, object]]) -> None:
-        """Write and flush the real backups before simulating a change."""
-        append(folder, group, actions)
-        if actions[0]["action"] == "backup":
-            (root / changed).write_bytes(b"incoming")
-
-    monkeypatch.setattr(cleanup, "_append_journal", append_then_change)
+    _after_journal(monkeypatch, "backup", lambda: (root / changed).write_bytes(b"incoming"))
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
 
     assert outcome.status == "skipped"
@@ -1148,6 +1172,218 @@ def test_a_change_during_the_backup_journal_flush_skips_the_group(
     assert kept.exists()
     assert (root / changed).read_bytes() == b"incoming"
     assert [row["action"] for row in _journal(backup)] == ["backup", "backup"]
+
+
+@pytest.mark.parametrize("when", ["before backup", "journal flush", "last listing"])
+def test_link_to_matching_group_skips_before_first_move(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """Identical files and times in another tree cannot authorize a move there.
+
+    Args:
+        root: Source containing the reviewed group.
+        tmp_path: Also holds the second tree and the backup.
+        monkeypatch: Redirects the folder during cleanup.
+        when: Replace the group folder during the flush or an ancestor on either side.
+    """
+    folder = root / "notes"
+    sub = Path(".") if when == "journal flush" else Path("sub")
+    paths = _ladder(folder / sub, "a.md", _growing(2))
+    expected = {p.name: p.read_bytes() for p in paths}
+    _ladder(root / "z", "later.md", _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    other = tmp_path / "other"
+    _ladder(other / sub, "a.md", _growing(2))
+    saved = tmp_path / "saved"
+
+    def redirect() -> None:
+        """Substitute a second tree with matching bytes and times."""
+        folder.rename(saved)
+        make_folder_link(folder, other)
+
+    if when == "before backup":
+        redirect()
+    elif when == "last listing":
+        before_first_call(monkeypatch, cleanup, "_other_group_files", redirect)
+    else:
+        _after_journal(monkeypatch, "backup", redirect)
+
+    outcome, later = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "skipped"
+    assert "link" in outcome.detail
+    assert later.status == "done"
+    for tree in (saved, other):
+        assert {p.name: p.read_bytes() for p in (tree / sub).iterdir()} == expected
+    if when == "before backup":
+        assert not outcome.actions
+        assert not (backup / "files" / folder.name).exists()
+    else:
+        rows = [row for row in _journal(backup) if row["group"] == outcome.group]
+        assert [row["action"] for row in rows] == ["backup", "backup"]
+
+
+@pytest.mark.parametrize("tree", ["files", "originals"])
+@pytest.mark.parametrize("when", ["before backup", "journal flush", "at file name"])
+def test_link_in_recovery_tree_skips_before_first_move(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tree: str, when: str
+) -> None:
+    """A link in either recovery path must be caught before moving even the first copy.
+
+    Args:
+        root: Source with two older originals.
+        tmp_path: Also holds the backup and the link target.
+        monkeypatch: Substitutes the recovery path.
+        tree: Snapshots or retained originals.
+        when: Link an ancestor before or after backup, or take the plain file's recovery name.
+    """
+    paths = _ladder(root / "sub", "a.md", _growing(3))
+    expected = {p: p.read_bytes() for p in paths}
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup, other = tmp_path / "backup", tmp_path / "other"
+    other.mkdir()
+    link = backup / tree
+    if when == "at file name":
+        link = link / "sub" / "a.md"
+
+    def redirect() -> None:
+        """Replace an existing recovery tree or take its name before creation."""
+        if link.exists():
+            link.rename(tmp_path / "saved")
+        if when == "journal flush":
+            (other / "sub").mkdir()
+        make_folder_link(link, other)
+
+    if when == "before backup":
+        before_first_call(monkeypatch, cleanup, "_clean_group", redirect)
+    else:
+        _after_journal(monkeypatch, "backup", redirect)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "skipped"
+    assert str(link) in outcome.detail
+    assert {p: p.read_bytes() for p in paths} == expected
+    target = other / "sub" if when == "journal flush" else other
+    assert not list(target.iterdir())
+    if when == "before backup":
+        assert not outcome.actions
+    else:
+        assert [row["action"] for row in _journal(backup)] == ["backup"] * 3
+
+
+@pytest.mark.parametrize("tree", ["source", "files", "originals"])
+@pytest.mark.parametrize("when", ["move", "before rename", "rename"])
+def test_link_after_source_change_stops_with_exact_records(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tree: str, when: str
+) -> None:
+    """A matching replacement after a move or rename must not pass verification.
+
+    Args:
+        root: Source containing the group and another that must remain untouched.
+        tmp_path: Also holds the backup and both versions of the redirected tree.
+        monkeypatch: Redirects the chosen tree after at least one move.
+        tree: Source, snapshots or retained originals.
+        when: After the first move, during the kept copy search or after the rename.
+    """
+    folder = root / "notes"
+    contents = _growing(3)
+    plain, first, kept = _ladder(folder, "a.md", contents)
+    later = _ladder(root / "z", "later.md", _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup, saved, other = tmp_path / "backup", tmp_path / "saved", tmp_path / "other"
+    link = folder if tree == "source" else backup / tree / folder.name
+
+    def redirect() -> None:
+        """Leave the same names, contents and times reachable via a link."""
+        link.rename(saved)
+        shutil.copytree(saved, other)
+        make_folder_link(link, other)
+
+    if when == "move":
+        _after_journal(monkeypatch, "move", redirect)
+    elif when == "before rename":
+        before_first_call(monkeypatch, cleanup, "_find_by_hash", redirect)
+    else:
+        flush = fileops.fsync_folder
+
+        def flush_then_redirect(path: Path) -> None:
+            """Switch trees during the final directory flush."""
+            flush(path)
+            if path == folder and not kept.exists():
+                redirect()
+
+        monkeypatch.setattr(fileops, "fsync_folder", flush_then_redirect)
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "stopped"
+    assert str(link) in outcome.detail
+    assert all(p.exists() for p in later)
+    assert {p.name: p.read_bytes() for p in saved.iterdir()} == {
+        p.name: p.read_bytes() for p in other.iterdir()
+    }
+    originals = backup / "originals" / folder.name
+    assert (originals / first.name).read_bytes() == contents[1].encode()
+    assert not first.exists()
+    assert kept.exists() == (when != "rename")
+    old_plain = plain if when == "move" else originals / plain.name
+    assert old_plain.read_bytes() == contents[0].encode()
+    assert (plain if when == "rename" else kept).read_bytes() == contents[2].encode()
+    (record,) = _manifest(backup)["groups"]
+    assert record["status"] == "stopped"
+    assert record["actions"] == outcome.actions
+    actions = ["backup"] * 3 + ["move"]
+    if when != "move":
+        actions.append("move")
+    if when == "rename":
+        actions.append("rename")
+    assert [row["action"] for row in outcome.actions] == actions
+    assert _journal(backup) == [{"group": "notes/a.md", **row} for row in outcome.actions]
+
+
+@pytest.mark.parametrize("when", ["after backup", "after move"])
+def test_redirected_backup_cannot_receive_records(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """Keep the plan and journal in the reserved folder even when recording must stop.
+
+    Args:
+        root: Source with a single group.
+        tmp_path: Parent of the backup and replacement.
+        monkeypatch: Redirects the backup during cleanup.
+        when: After the initial journal flush or before recording the move.
+    """
+    plain, kept = _ladder(root, "a.md", _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup, saved, other = tmp_path / "backup", tmp_path / "saved", tmp_path / "other"
+    other.mkdir()
+
+    def redirect() -> None:
+        """Replace the run folder before the next record write."""
+        backup.rename(saved)
+        make_folder_link(backup, other)
+
+    if when == "after backup":
+        _after_journal(monkeypatch, "backup", redirect)
+    else:
+        _after_moving(monkeypatch, plain, redirect)
+
+    with pytest.raises(CleanupStoppedError, match="link") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    (outcome,) = stopped.value.outcomes
+    assert outcome.status == ("skipped" if when == "after backup" else "stopped")
+    assert not list(other.iterdir())
+    assert not _manifest(saved)["groups"]
+    assert [row["action"] for row in _journal(saved)] == ["backup", "backup"]
+    assert kept.exists()
+    assert plain.exists() == (when == "after backup")
+    if when == "after move":
+        assert outcome.actions[-1]["action"] == "move"
+        assert (saved / "originals" / plain.name).read_bytes() == (
+            saved / "files" / plain.name
+        ).read_bytes()
 
 
 @pytest.mark.parametrize("when", ["before move", "after move"])
@@ -3100,6 +3336,28 @@ def test_files_sharing_a_copy_number_are_never_cleaned(root: Path) -> None:
 
     assert plan.selected == []
     assert [g.group.plain_name for g in plan.flagged] == ["archive.tar.gz"]
+
+
+def _after_journal(
+    monkeypatch: pytest.MonkeyPatch, kind: str, action: Callable[[], object]
+) -> None:
+    """Run an action after the first real journal flush of a given kind.
+
+    Args:
+        monkeypatch: Wraps cleanup's journal append.
+        kind: Backup, move or rename.
+        action: Change to the filesystem after that flush.
+    """
+    append = cleanup._append_journal
+
+    def append_then_act(folder: Path, group: str, actions: list[dict[str, object]]) -> None:
+        """Record all the actions before changing any paths."""
+        append(folder, group, actions)
+        if actions[0]["action"] == kind:
+            monkeypatch.setattr(cleanup, "_append_journal", append)
+            action()
+
+    monkeypatch.setattr(cleanup, "_append_journal", append_then_act)
 
 
 def _after_moving(
