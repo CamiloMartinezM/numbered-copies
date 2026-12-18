@@ -303,7 +303,7 @@ For `notes/a.md`, `notes/a (1).md` and `notes/a (2).md`, the tool compares `~/Kn
 
 A red result calls for review before cleanup. To clean a flagged group after you have checked it:
 
-1. Run `check --write-flagged flagged.txt`. The file lists each flagged group and its red results. For groups you can accept, it includes a commented entry `# <fingerprint>  <relative path>`. The fingerprint identifies the exact copies you are reviewing. Groups that fail rule 9 or have a line separator in their relative path get a note with no entry to uncomment. Editors can split such paths across lines, so the file shows the separator as an escape such as `\u2028`. A handwritten entry cannot authorize cleanup of these groups either. The command counts each omitted entry once, under rule 9 if both reasons apply.
+1. Run `check --write-flagged flagged.txt`. The file lists each flagged group and its red results. For groups you can accept, it includes a commented entry `# <fingerprint>  <relative path>`. The fingerprint identifies the exact copies you are reviewing.
 2. Inspect the files. Use `check --diff` to compare text. Leave unreviewed entries commented out. For each reviewed group, choose one of the two edits below. Keep the fingerprint, two spaces and exact relative path, including any spaces in the name.
 3. Preview with `clean --accept flagged.txt`. A review turns red results for rules 2 to 7 yellow. Groups inside numbered folders still require `--include-warned`. Check the proposed names before adding `--apply`.
 
@@ -312,7 +312,11 @@ A red result calls for review before cleanup. To clean a flagged group after you
 | Only the highest copy, under the plain name | Remove the leading `# ` | `c844c9858db1c51b  notes.md` |
 | Every document in the group | Replace the leading `# ` with `keep-all ` | `keep-all c844c9858db1c51b  notes.md` |
 
-Use your own generated fingerprint. An ordinary acceptance lapses if the copy numbers or contents change. **An invalid keep-all request blocks the whole cleanup.** This includes a missing group, changed fingerprint, rule 9 failure or line separator in the path. Duplicate decisions are rejected. Neither `--skip-flagged`, `--include-warned` nor `--trust-from` can turn an invalid keep-all request into an ordinary cleanup. Generate a fresh review after a change or after applying the renames.
+**Use `/` as the directory separator.** Windows also accepts `\`. On Linux and macOS, the file named `sub\a.md` and the file `a.md` inside `sub` can be different files. Both `check` and `clean` refuse the entire review if an active ordinary or `keep-all` path contains a backslash on these systems. Generate a fresh file with `check --write-flagged new-review.txt` and review the `sub/a.md` entry again. Simply changing the slash in an old entry could approve the wrong group.
+
+Some groups get an explanation with no entry to uncomment. This applies to rule 9 failures, line separators in relative paths and literal backslashes in file or folder names on Linux and macOS. A handwritten entry cannot authorize these groups either. Editors can split a path at a line separator, so the file shows it as an escape such as `\u2028`. The summary counts each omission once, in the order above.
+
+Use your own generated fingerprint. An ordinary acceptance lapses if the copy numbers or contents change. **An invalid keep-all request blocks the whole cleanup.** This includes a missing group, changed fingerprint or a group ineligible for a review entry. Duplicate decisions are rejected. Neither `--skip-flagged`, `--include-warned` nor `--trust-from` can turn an invalid keep-all request into an ordinary cleanup. Generate a fresh review after a change or after applying the renames.
 
 ### Keeping distinct documents
 

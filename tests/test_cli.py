@@ -1476,6 +1476,68 @@ def test_accept_file_round_trip_for_names_with_a_leading_space(
     assert "match no group" not in capsys.readouterr().out
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX allows literal backslashes")
+@pytest.mark.parametrize("removed", [None, "literal", "nested"])
+@pytest.mark.parametrize("prefix", ["", "keep-all "])
+def test_backslash_review_is_refused_even_after_either_group_disappears(
+    root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    removed: str | None,
+    prefix: str,
+) -> None:
+    """A handwritten or stale entry must never authorize cleanup of the other group."""
+    groups = {
+        "literal": _ladder(root, r"sub\a.md", ["longer", "short"]),
+        "nested": _ladder(root / "sub", "a.md", ["longer", "short"]),
+    }
+    first, second = check_folder(scan_folder(root)).groups
+    fp = fingerprint(first.contents)
+    assert fp == fingerprint(second.contents)
+    review, backup = tmp_path / "review", tmp_path / "backup"
+    review.write_bytes(f"# old review\n{prefix}{fp}  sub\\a.md\r\n".encode())
+    if removed is not None:
+        for path in groups.pop(removed):
+            path.unlink()
+
+    args = (root, "--accept", review)
+    assert _run("check", *args) == 2
+    out = " ".join(capsys.readouterr().out.split())
+    assert "line 2" in out
+    assert "backslash" in out
+    assert "check --write-flagged" in out
+    assert "use /" in out
+    assert _run("clean", *args, "--skip-flagged", "--apply", "--yes", "--backup-dir", backup) == 2
+    assert "backslash" in capsys.readouterr().out
+    assert not backup.exists()
+    for plain, copy in groups.values():
+        assert plain.read_bytes() == b"longer"
+        assert copy.read_bytes() == b"short"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX allows literal backslashes")
+def test_literal_backslashes_are_reported_separately_from_rule_9_and_line_separators(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unreviewable folder name leaves no entry and no suggestion to use --accept."""
+    folder = root / r"sub\dir"
+    _ladder(folder, "a.md", ["longer", "short"])
+    _ladder(folder, "empty.md", ["", ""])
+    _ladder(folder, "b\u2028c.md", ["longer", "short"])
+    review = tmp_path / "review"
+
+    assert _run("check", root, "--write-flagged", review) == 2
+    out = " ".join(capsys.readouterr().out.split())
+    assert "1 of them cannot be accepted (rule 9)" in out
+    assert "1 without an entry (line separator in path)" in out
+    assert "1 without an entry (backslash in path)" in out
+    assert "--accept" not in out
+    assert _run("clean", root, "--accept", review) == 2
+    refusal = capsys.readouterr().out
+    assert "backslash" in refusal
+    assert "--accept" not in refusal
+
+
 def test_flagged_file_for_a_name_with_a_line_separator_is_readable_and_accepts_nothing(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2503,7 +2565,7 @@ def test_clean_skip_flagged_leaves_a_group_that_changed_during_the_check(
     assert all(p.exists() for p in paths)
 
 
-def test_check_help_explains_both_reasons_for_omitting_an_entry(
+def test_check_help_explains_reasons_for_omitting_an_entry(
     capsys: pytest.CaptureFixture[str], wide_console: None
 ) -> None:
     """The rendered help explains why a flagged group may have no entry to uncomment."""
@@ -2511,6 +2573,7 @@ def test_check_help_explains_both_reasons_for_omitting_an_entry(
     help_text = capsys.readouterr().out
     assert "rule 9" in help_text
     assert "line separator" in help_text
+    assert "backslash" in help_text
 
 
 @pytest.mark.parametrize("command", ["check", "clean"])

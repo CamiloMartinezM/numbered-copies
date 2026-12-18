@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
@@ -61,6 +62,7 @@ from numbered_copies.rules import (
     flagged_report,
     format_time,
     read_accept_file,
+    review_path_problem,
 )
 
 if TYPE_CHECKING:
@@ -188,6 +190,7 @@ def check(
             for more.
         accept: Review file from --write-flagged. Uncomment entries to keep (max), or
             use `keep-all <fingerprint>  <relative path>` for separate documents.
+            Use / as the directory separator. Only Windows accepts backslashes.
             A stale or unsafe keep-all request blocks cleanup.
         trust_from: Independent local folder of intended versions. Accept content differences
             on a complete ladder when the same relative plain file matches the strictly
@@ -195,7 +198,8 @@ def check(
             Pause sync. Keep reports outside this read-only tree.
         json_path: Write metadata for every copy and SHA-256 for each checked file as JSON.
         write_flagged_to: List flagged groups with reasons and commented-out accept entries.
-            Groups that fail rule 9 or have a line separator in their relative path get no entry.
+            No entry for rule 9 failures, line separators in relative paths, or literal
+            backslashes in names on Linux and macOS.
         diff: Show line differences between the kept copy and the others for warned and
             flagged text groups.
 
@@ -244,12 +248,14 @@ def check(
             if rule_9:
                 note = f"; {rule_9} of them cannot be accepted (rule 9)"
             if count > rule_9:
-                omitted = sum(
-                    g.verdict is Status.RED and g.acceptable and not g.has_accept_entry(root)
+                omitted = Counter(
+                    review_path_problem(g.group.relative_to(root))
                     for g in report.groups
+                    if g.verdict is Status.RED and g.acceptable
                 )
-                if omitted:
-                    note += f"; {omitted} without an entry (line separator in path)"
+                for reason, total in omitted.items():
+                    if reason is not None:
+                        note += f"; {total} without an entry ({reason} in path)"
             _console.print(
                 f"{count} flagged group(s) written to {escape(str(write_flagged_to))}{note}"
             )
@@ -302,6 +308,7 @@ def clean(
         accept: Review file from --write-flagged. Uncomment an entry to keep (max).
             Use `keep-all <fingerprint>  <relative path>` to leave the plain file in
             place and rename each numbered file, e.g. note (2).md to note - 2.md.
+            Use / as the directory separator. Only Windows accepts backslashes.
             Pause sync. Stale decisions or unsafe names block keep-all cleanup.
         trust_from: Independent local folder of intended versions. Accept content differences
             on a complete ladder when the same relative plain file matches the strictly
