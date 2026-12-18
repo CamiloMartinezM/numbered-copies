@@ -30,7 +30,7 @@ if sys.platform == "win32" or TYPE_CHECKING:
     from ctypes import wintypes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from numbered_copies.copies import CopyFile
     from numbered_copies.rules import FolderReport, GroupReport
@@ -1429,16 +1429,15 @@ def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
     return None
 
 
-def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
-    """List where the kept copy may be after the moves, most likely place first.
+def _kept_copy_candidates(planned: PlannedGroup) -> Iterator[Path]:
+    """Yield possible paths for the kept copy after a fresh nesting check.
 
     Args:
         planned: The group's plan.
 
-    Returns:
-        list[Path]: The kept copy's own path, the plain name, then every file in the group's
-            folder whose name parses as a copy of the group's plain name, under any number, in
-            number order. Plain names are compared by `group_key`.
+    Yields:
+        Path: The kept copy's own path, then the plain name. Only if both fail, parse the
+        same listing for other copies of this group and try them in number order.
 
     Raises:
         OSError: If the group is nested or the folder cannot be checked for nesting.
@@ -1446,13 +1445,15 @@ def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
     group = planned.report.group
     names = os.listdir(group.folder)
     check_nesting(group, names)
-    copies = _copy_names(names, group_key(group.plain_name))
-    others = [group.folder / name for _number, name in copies]
-    candidates: list[Path] = []
-    for path in [group.kept.path, group.plain_path, *others]:
-        if path not in candidates:  # the kept copy's own name is also among the copy names
-            candidates.append(path)
-    return candidates
+    expected = (group.kept.path, group.plain_path)
+    yield from expected
+
+    seen = set(expected)
+    for _number, name in _copy_names(names, group_key(group.plain_name)):
+        path = group.folder / name
+        if path not in seen:
+            seen.add(path)
+            yield path
 
 
 def _other_group_files(planned: PlannedGroup, known: set[str]) -> list[str]:

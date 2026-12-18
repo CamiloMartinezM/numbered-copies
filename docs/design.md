@@ -204,12 +204,25 @@ The first three steps are common to both decisions. Steps 4 to 6 describe ordina
 2. Starting with the kept copy, create a snapshot of each file exclusively under `files/`, preserving the relative path. This protects verified backups against aliases such as NTFS short names. Flush each snapshot before checking its hash. Prepare the separate `originals/` tree and flush the folders and verified backup records.
 3. Check every copy again after all preparatory writes. List the folder for additional copies under any number. Skip on a change, an extra file or a listing error. Ignore names that have vanished and real directories named like numbered copies. A folder holding the plain name, a junction or a symlink counts as occupied even if its target is missing. A case-only rename counts as the same file when the previous spelling is absent and `os.path.samefile` confirms its identity. Two listed hard links count separately.
 4. Move older originals from the highest number down to the plain file. This keeps the plain name stable for as long as possible when a sync client renumbers siblings. Check each file immediately before moving it. Record the move, flush the affected folders and check the moved file against the same size, time and hash. A mismatch stops the run before another change. A reappearing source name also stops the run unless the kept copy has moved there.
-5. Find the kept copy by hash under its own name, the plain name or another copy number in the group. If the sync client already gave it the plain name, record that. Otherwise check the plain name again and use the exclusive rename. A failed rename leaves the kept copy numbered unless the client already moved it to the plain name.
+5. List the folder again to check for nesting under rule 9. Try the kept copy's hash at its own path, then at the plain name. Only if neither matches, parse that listing for other numbers and try them in ascending order. If the sync client already gave the kept copy the plain name, record that. Otherwise check the plain name again and use the exclusive rename. A failed rename leaves the kept copy numbered unless the client already moved it to the plain name.
 6. Verify that only the plain name remains and holds the kept copy's contents. A case change is allowed under the same conditions as in step 3. Report any remaining extra name and stop.
 
 For `keep-all`, rebuild the group after the backup and journal flush, then check every destination again. Rename the numbered files in ascending order using the same exclusive operation. Each rename gets a journal entry before the directory flush and verification. Check the exact names after each rename, verify the renamed file and recheck all final contents, including any plain file. A failure after a rename stops the run, even though no file went into `originals/`. Each individual rename is atomic. The group can be partially renamed and automatic rollback could overwrite a later edit.
 
 When backing up or verifying a copy, cleanup reads only regular files. It checks the entry without following the last link and checks the open descriptor before reading. POSIX opens use `O_NOFOLLOW` and `O_NONBLOCK` so a link or FIFO substituted during the open cannot redirect or block it. Windows opens the entry itself with `FILE_FLAG_OPEN_REPARSE_POINT`.
+
+### Cost of searching other copy numbers
+
+For [#124](https://github.com/CamiloMartinezM/numbered-copies/issues/124), each disposable group had a plain Markdown file and a newer copy 1 with one extra line. In both versions, each group needed three fresh listings. Steps 3 and 6 checked membership independently. Step 5 checked nesting and used the same listing to look for other numbers. No listing crossed a write.
+
+| Layout | Names listed in steps 3 and 6 | Names listed in step 5 | Names parsed for other numbers, before → after | Time spent on that parsing before | Total apply time, before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 groups in one folder | 30,000 | 14,950 | 14,950 → 0 | 35 ms | 2.68 → 2.52 s |
+| 100 groups in separate subfolders | 300 | 100 | 100 → 0 | 0.8 ms | 2.59 → 2.46 s |
+| 100 groups and 2,000 other files in one folder | 430,000 | 214,950 | 214,950 → 0 | 434 ms | 4.69 → 4.00 s |
+| 500 groups in one folder | 750,000 | 374,750 | 374,750 → 0 | 843 ms | 16.31 → 14.46 s |
+
+Times are medians of three local runs on Windows with Python 3.12.14, timing `apply_cleanup` including backups and journal flushes. Disk timings varied, so the parsing column gives a better estimate of the work saved. In a separate ten-group run that moved each kept copy to copy 7, both versions parsed all 145 names in step 5. All runs verified the final files, snapshots and retained originals by SHA-256 and checked the manifest and journal against the recorded actions.
 
 ### Recording and recovering changes
 

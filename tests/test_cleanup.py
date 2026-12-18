@@ -1976,20 +1976,51 @@ def test_rename_race_with_sync_client_counts_as_done(
     assert _sha(plain) == kept_sha
 
 
+@pytest.mark.parametrize("expected", ["x (1).md", "x.md"])
+def test_search_uses_known_names_before_parsing_other_numbers(
+    root: Path, monkeypatch: pytest.MonkeyPatch, expected: str
+) -> None:
+    """Prefer the kept name, then the plain name, even if another number also matches."""
+    plain, kept = _ladder(root, "x.md", ["same\n", "same\n"])
+    (planned,) = plan_cleanup(_check(root), skip_flagged=False).selected
+    digest = _sha(kept)
+    (root / "x (2).md").write_bytes(kept.read_bytes())
+    if expected == plain.name:
+        kept.unlink()
+    parse_numbers = Mock(wraps=cleanup._copy_names)
+    monkeypatch.setattr(cleanup, "_copy_names", parse_numbers)
+
+    assert cleanup._find_by_hash(planned, digest) == root / expected
+    parse_numbers.assert_not_called()
+
+
 def test_apply_finds_renumbered_kept_copy_by_hash(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """If the sync client renumbers the kept copy into a freed slot, it is found by hash."""
     plain, first, kept = _ladder(root, "a.md", _growing(3))
-    kept_sha = _sha(kept)
+    hashes = {p.name: _sha(p) for p in (plain, first, kept)}
     planned = plan_cleanup(_check(root), skip_flagged=False)
-    _after_moving(monkeypatch, first, lambda: kept.rename(first))
+    _after_journal(monkeypatch, "move", lambda: kept.rename(first))
+    backup = tmp_path / "backup"
 
-    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
 
     assert outcome.status == "done"
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
-    assert _sha(plain) == kept_sha
+    assert _sha(plain) == hashes[kept.name]
+    assert {p.name: _sha(p) for p in (backup / "files").iterdir()} == hashes
+    assert {p.name: _sha(p) for p in (backup / "originals").iterdir()} == {
+        p.name: hashes[p.name] for p in (plain, first)
+    }
+    assert outcome.actions[-1] == {
+        "action": "rename",
+        "from": str(first),
+        "to": str(plain),
+        "sha256": hashes[kept.name],
+    }
+    assert _manifest(backup)["groups"][0]["actions"] == outcome.actions
+    assert _journal(backup) == [{"group": "a.md", **a} for a in outcome.actions]
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
