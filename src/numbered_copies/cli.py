@@ -18,6 +18,7 @@ import re
 import sys
 from collections import Counter
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Annotated
@@ -1243,24 +1244,26 @@ def _print_diffs(report: GroupReport, root: Path) -> None:
     if kept_text is None:
         return
     _console.rule(Text(group.relative_to(root)))
+    kept_lines = None
     for number, content in report.contents.items():
         if number == group.max_number or content.text is None:
             continue
-        lines = list(
-            difflib.unified_diff(
-                content.text.splitlines(),
-                kept_text.splitlines(),
-                fromfile=copy_label(number),
-                tofile=copy_label(group.max_number),
-                lineterm="",
-                n=1,
-            )
+        if kept_lines is None:
+            kept_lines = kept_text.splitlines()
+        lines = difflib.unified_diff(
+            content.text.splitlines(),
+            kept_lines,
+            fromfile=copy_label(number),
+            tofile=copy_label(group.max_number),
+            lineterm="",
+            n=1,
         )
-        for line in lines[:_DIFF_LINES]:
+        for line in islice(lines, _DIFF_LINES):
             style = {"+": "green", "-": "red", "@": "cyan"}.get(line[:1], "")
             _console.print(Text(line, style=style))
-        if len(lines) > _DIFF_LINES:
-            _console.print(f"[dim]... {len(lines) - _DIFF_LINES} more diff lines[/]")
+        omitted = sum(1 for _ in lines)
+        if omitted:
+            _console.print(f"[dim]... {omitted} more diff lines[/]")
 
 
 def _plan_summary(planned: list[PlannedGroup]) -> str:

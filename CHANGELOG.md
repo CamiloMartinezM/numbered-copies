@@ -42,6 +42,8 @@
 
 - `scan`, `check` and `clean` now count each path once in the file and byte totals, even when it belongs to two nested groups. Both groups still list the shared file (#114).
 
+- `check --diff` uses less memory for large rewrites. It still shows the first 40 lines of each diff and counts the rest without storing them (#123).
+
 - For Python callers, `plan_cleanup` now returns a `CleanupPlan` to pass to `apply_cleanup`. The plan records the absolute scan path, whether any folders were unreadable and which groups were selected or left out. Applying an incomplete plan or using a different root raises `CleanupRefusedError` before backup, even with no selected groups (#95).
 
 - `compare --apply` rechecks every staged replacement and vault snapshot after preparation. Damage detected in a later selection now stops the restore before the first note moves. Changes during installation can still stop a restore partway through (#113).
