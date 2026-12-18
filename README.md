@@ -383,6 +383,8 @@ Each group in `check --json` and each `plan` entry in `manifest.json` has an `ac
 - `manifest.json` starts with the entire `plan` before cleanup touches any group. Each copy has a source `path`, a snapshot `backup`, size, modification time (`mtime_ns`) and SHA-256. The ordered `move` list pairs each older file's `from` path with its `to` path under `originals/`. Ordinary groups list the kept copy and its new plain name (`target`). For `keep-all`, `move` is empty and `rename` lists the `from` and `to` paths of every numbered file. Cleanup saves the first outcome immediately and all outcomes in `groups` when the run finishes or stops.
 - `journal.jsonl` records one group action per line. The `backup` lines identify verified snapshots with their paths, sizes, times and hashes. Cleanup flushes them together before moving any file in the group. Each successful `move` gets its own `from` and `to` record immediately, even if verification then fails. Each `rename` or `renamed by sync client` line gives the old and new names and expected hash.
 
+If `manifest.json.tmp` already exists when cleanup tries to save the manifest, cleanup stops and leaves that entry alone. It may belong to another program. For recovery, use the last saved `manifest.json` and check `journal.jsonl` for later actions. If the initial plan could not be saved, no copies have changed.
+
 Cleanup also flushes the affected directories where supported. Windows and some network volumes cannot flush directories. No flush guarantees recovery after power loss.
 
 ### Recovering after an interruption

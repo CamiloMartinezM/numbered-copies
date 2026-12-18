@@ -28,6 +28,7 @@
 
 - `clean --apply` saves verified snapshots under `files/` and atomically moves older originals to `originals/` without replacing existing entries. Late writes survive separately from the snapshots. A mismatch after a move stops cleanup. The backup folder must be on the same filesystem and needs space for both trees. The plan and journal now describe moves for recovery after interruption (#48).
 - `clean --apply` writes the full manifest before cleanup, after the first group and at the end of the run. The journal records verified backups before the first move and each move and rename immediately afterward. After an abrupt exit, check the journal for groups beyond the last manifest snapshot (#47).
+- `clean --apply` now stops if `manifest.json.tmp` is taken, leaving that entry and the last saved manifest intact. This protects unrelated files linked to the temporary name (#104).
 - The help and header for `--write-flagged` now explain why a line separator in a path prevents an entry. The summary counts these omissions separately from rule 9 failures (#73).
 
 - `clean --help` shows the default backup name and timestamp. Rule 5 names oversized copies even when the kept copy changes between text and binary. The demo checks the commands' exit codes, and the test badge covers every CI test job (#52).

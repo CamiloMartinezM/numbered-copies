@@ -720,20 +720,27 @@ def test_parent_folder_that_cannot_be_created_is_not_blamed_on_another_run(
     assert blocker.read_text(encoding="utf-8") == "x"
 
 
+@pytest.mark.parametrize("occupant", ["file", "folder"])
 def test_first_manifest_that_cannot_be_written_is_refused(
-    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, occupant: str
 ) -> None:
-    """A failed first write of `manifest.json` is a refusal that names the folder and what to do.
+    """Refuse the run without disturbing an entry that arrived after the folder check.
 
-    Nothing has been copied or moved yet, so the run is refused as a whole. The failed write
-    leaves the empty claim behind, and the message says so.
+    Args:
+        root: Source with a single group.
+        tmp_path: Parent of the empty backup folder.
+        monkeypatch: Occupies the temporary name before the first write.
+        occupant: Kind of entry at the temporary name.
     """
     paths = _ladder(root, "a.md", _growing(2))
     backup = tmp_path / "backup"
     backup.mkdir()
     planned = plan_cleanup(_check(root), skip_flagged=False)
-    # A folder in the place of the temporary file makes the write fail on every platform.
-    _after_backup_check(monkeypatch, (backup / "manifest.json.tmp").mkdir)
+    temporary = backup / "manifest.json.tmp"
+    if occupant == "file":
+        _after_backup_check(monkeypatch, lambda: temporary.write_bytes(b"other writer"))
+    else:
+        _after_backup_check(monkeypatch, temporary.mkdir)
 
     with pytest.raises(CleanupRefusedError, match="manifest") as refused:
         apply_cleanup(planned, root=root, backup_dir=backup)
@@ -742,6 +749,11 @@ def test_first_manifest_that_cannot_be_written_is_refused(
     assert "remove" in str(refused.value)
     assert all(p.exists() for p in paths)
     assert not (backup / "files").exists()
+    assert (backup / "manifest.json").read_bytes() == b""
+    if occupant == "file":
+        assert temporary.read_bytes() == b"other writer"
+    else:
+        assert temporary.is_dir()
 
 
 @pytest.mark.parametrize("probe", ["stat", "iterdir"])
@@ -2287,6 +2299,7 @@ def test_manifest_writes_are_bounded_by_the_final_size(
     outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
 
     final = _manifest(backup)
+    assert not (backup / "manifest.json.tmp").exists()
     assert 0 < written <= 3 * (backup / "manifest.json").stat().st_size
     assert [entry["group"] for entry in final["plan"]] == names
     assert [group["group"] for group in final["groups"]] == names
@@ -2294,6 +2307,51 @@ def test_manifest_writes_are_bounded_by_the_final_size(
     assert [group["status"] for group in final["groups"]] == expected
     assert [group["actions"] for group in final["groups"]] == [o.actions for o in outcomes]
     assert _journal(backup) == [{"group": o.group, **a} for o in outcomes for a in o.actions]
+
+
+def test_hard_link_between_groups_preserves_sentinel_and_first_manifest(
+    root: Path, tmp_path: Path
+) -> None:
+    """The last update must leave another file and the published snapshot intact.
+
+    Args:
+        root: Source with two groups that both finish before the failed update.
+        tmp_path: Parent of the backup and an unrelated file.
+    """
+    for name in ("a.md", "b.md"):
+        _ladder(root, name, _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    manifest = backup / "manifest.json"
+    temporary = backup / "manifest.json.tmp"
+    sentinel = tmp_path / "unrelated"
+    sentinel.write_bytes(b"unrelated data")
+    link = tmp_path / "link"
+    try:
+        link.hardlink_to(sentinel)
+    except OSError as error:
+        pytest.skip(f"cannot create a hard link here: {error}")
+    published = b""
+
+    def occupy_after_first_group(outcome: cleanup.GroupOutcome) -> None:
+        """Take the temporary name once the first outcome is on disk."""
+        nonlocal published
+        if outcome.group == "a.md":
+            published = manifest.read_bytes()
+            link.rename(temporary)
+
+    with pytest.raises(CleanupStoppedError, match="earlier snapshot") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup, on_group=occupy_after_first_group)
+
+    assert sentinel.read_bytes() == b"unrelated data"
+    assert temporary.samefile(sentinel)
+    assert manifest.read_bytes() == published
+    assert [entry["group"] for entry in _manifest(backup)["plan"]] == ["a.md", "b.md"]
+    assert [group["group"] for group in _manifest(backup)["groups"]] == ["a.md"]
+    outcomes = stopped.value.outcomes
+    assert [outcome.status for outcome in outcomes] == ["done", "done"]
+    assert _journal(backup) == [{"group": o.group, **a} for o in outcomes for a in o.actions]
+    assert "journal.jsonl" in str(stopped.value)
 
 
 def test_interrupted_progress_saves_completed_groups(root: Path, tmp_path: Path) -> None:
@@ -2759,6 +2817,46 @@ def test_a_backup_that_the_flush_damages_skips_its_group_before_any_move(
     assert all(path.exists() for path in paths)
 
 
+def test_swapped_temporary_manifest_cannot_replace_the_plan_after_a_move(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the plan and the partial outcome if another file takes the name after close.
+
+    Args:
+        root: Source where the plain file reappears after its move.
+        tmp_path: Parent of the backup.
+        monkeypatch: Switches files during the folder recheck before publication.
+    """
+    plain, kept = _ladder(root, "a.md", _growing(2))
+    _ladder(root, "b.md", _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    temporary = backup / "manifest.json.tmp"
+    original = backup / "originals" / plain.name
+    check = fileops.check_folders
+
+    def swap_after_write(folder: Path, **options: bool) -> None:
+        """Replace the closed temporary file while the backup folder still checks out."""
+        check(folder, **options)
+        if folder == backup and original.exists() and temporary.exists():
+            temporary.rename(backup / "unpublished")
+            temporary.write_bytes(b"other writer")
+
+    monkeypatch.setattr(fileops, "check_folders", swap_after_write)
+    _after_moving(monkeypatch, plain, lambda: plain.write_bytes(b"arrived"))
+
+    with pytest.raises(CleanupStoppedError, match="earlier snapshot") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    (outcome,) = stopped.value.outcomes
+    assert outcome.status == "stopped"
+    assert temporary.read_bytes() == b"other writer"
+    assert _manifest(backup)["groups"] == []
+    assert _journal(backup)[-1]["to"] == str(original)
+    assert kept.exists()
+    assert not (backup / "files" / "b.md").exists()
+
+
 def test_a_manifest_that_cannot_be_written_after_a_move_ends_the_run(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2799,6 +2897,7 @@ def test_failed_manifest_after_a_skip_does_not_imply_a_move(
     b_paths = _ladder(root, "b.md", _growing(2))
     planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
+    temporary = backup / "manifest.json.tmp"
     real_copy = cleanup._copy_backup
 
     def copy_and_break_the_manifest(src: Path, dst: Path) -> None:
@@ -2815,12 +2914,12 @@ def test_failed_manifest_after_a_skip_does_not_imply_a_move(
             PermissionError: For the first backup when no backup is to be made.
         """
         if not backups_made:
-            (backup / "manifest.json.tmp").mkdir()
+            temporary.write_bytes(b"other writer")
             raise PermissionError(13, "Permission denied", str(src))
         real_copy(src, dst)
         if src == paths[0]:
             src.write_text("edited after its backup", encoding="utf-8")
-            (backup / "manifest.json.tmp").mkdir()
+            temporary.write_bytes(b"other writer")
 
     monkeypatch.setattr(cleanup, "_copy_backup", copy_and_break_the_manifest)
 
@@ -2828,6 +2927,8 @@ def test_failed_manifest_after_a_skip_does_not_imply_a_move(
         apply_cleanup(planned, root=root, backup_dir=backup)
 
     message = str(stopped.value)
+    assert temporary.read_bytes() == b"other writer"
+    assert _manifest(backup)["groups"] == []
     (outcome,) = stopped.value.outcomes
     assert (outcome.group, outcome.status) == ("a.md", "skipped")
     if backups_made:
@@ -2913,6 +3014,7 @@ def test_an_interrupt_is_not_hidden_by_a_manifest_that_cannot_be_written(
     _, first, _ = _ladder(root, "a.md", _growing(3))
     planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
+    temporary = backup / "manifest.json.tmp"
 
     def break_the_manifest_then_interrupt() -> None:
         """Make the next manifest write fail, then interrupt like Ctrl+C.
@@ -2920,7 +3022,7 @@ def test_an_interrupt_is_not_hidden_by_a_manifest_that_cannot_be_written(
         Raises:
             KeyboardInterrupt: Always.
         """
-        (backup / "manifest.json.tmp").mkdir()
+        temporary.write_bytes(b"other writer")
         raise KeyboardInterrupt
 
     _after_moving(monkeypatch, first, break_the_manifest_then_interrupt)
@@ -2930,7 +3032,11 @@ def test_an_interrupt_is_not_hidden_by_a_manifest_that_cannot_be_written(
 
     (note,) = interrupted.value.__notes__
     assert "manifest.json could not be rewritten" in note
+    assert "journal.jsonl" in note
     assert str(backup) in note
+    assert temporary.read_bytes() == b"other writer"
+    assert _manifest(backup)["groups"] == []
+    assert (backup / "originals" / first.name).exists()
     assert {record["action"] for record in _journal(backup)} == {"backup"}
 
 
