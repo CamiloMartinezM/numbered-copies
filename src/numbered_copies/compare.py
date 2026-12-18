@@ -24,7 +24,7 @@ from numbered_copies.copies import (
     parse_copy_name,
     read_content,
 )
-from numbered_copies.rules import Status, evaluate_group
+from numbered_copies.rules import RuleResult, Status, evaluate_group
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -40,6 +40,7 @@ class Restore:
     sha256: str
     group: Group
     hashes: dict[int, str]
+    warnings: tuple[RuleResult, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -344,7 +345,9 @@ def _compare_note(vault: Path, path: str, group: Group) -> Finding:
             return Finding(
                 path, "possible revert", f"{detail}, restore blocked by {', '.join(red)}"
             )
-        return Finding(path, "possible revert", detail, Restore(note, live.sha256, group, hashes))
+        warnings = tuple(r for r in report.results if r.status is Status.YELLOW)
+        candidate = Restore(note, live.sha256, group, hashes, warnings)
+        return Finding(path, "possible revert", detail, candidate)
     if all(
         c.mtime_ns is not None and info.st_mtime_ns > c.mtime_ns for c in group.copies.values()
     ):
