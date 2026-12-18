@@ -1539,7 +1539,7 @@ def test_clean_exits_2_when_another_run_takes_the_backup_folder_first(
 @pytest.mark.parametrize(
     ("owner", "function", "broken", "named"),
     [
-        (cleanup, "_rename_without_replacing", "manifest.json.tmp", "manifest"),
+        (cleanup, "rename_without_replacing", "manifest.json.tmp", "manifest"),
         (cleanup, "_copy_backup", "journal.jsonl", "journal"),
     ],
     ids=["manifest after a move", "journal before a move"],
@@ -1598,7 +1598,7 @@ def test_clean_prints_what_an_interrupt_left_and_exits_130(
     """
     _ladder(root, "a.md", ["a\n", "a\nb\n"])
     backup = tmp_path / "bk"
-    rename = cleanup._rename_without_replacing
+    rename = cleanup.rename_without_replacing
 
     def move_then_interrupt(source: Path, target: Path) -> None:
         """Move for real, break the manifest if requested, and interrupt like Ctrl+C.
@@ -1615,7 +1615,7 @@ def test_clean_prints_what_an_interrupt_left_and_exits_130(
             (backup / "manifest.json.tmp").mkdir()
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(cleanup, "_rename_without_replacing", move_then_interrupt)
+    monkeypatch.setattr(cleanup, "rename_without_replacing", move_then_interrupt)
 
     code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
 

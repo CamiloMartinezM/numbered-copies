@@ -1,8 +1,9 @@
-"""Command line: ``numbered-copies scan | check | clean <folder>``.
+"""Command line for scanning, checking, cleaning and comparing local folders.
 
 `scan` lists the groups from metadata alone. `check` reads every copy, evaluates the ten
 rules, and exits with 0, 1, or 2 for a green, yellow, or red folder. `clean` runs the same
 check, prints what it would do, and changes files only with ``--apply``.
+`compare` reports possible reverts and can restore explicitly reviewed notes.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from numbered_copies.cleanup import (
     needs_include_warned,
     plan_cleanup,
 )
+from numbered_copies.compare import apply_restore, compare_folders, plan_restore
 from numbered_copies.copies import CopyFile, Group, ScanResult, scan_folder
 from numbered_copies.files import format_size_bytes
 from numbered_copies.rules import (
@@ -55,7 +57,7 @@ from numbered_copies.rules import (
 if TYPE_CHECKING:
     from rich.console import JustifyMethod
 
-__all__ = ["app", "check", "clean", "main", "scan"]
+__all__ = ["app", "check", "clean", "compare", "main", "scan"]
 
 _console = Console(highlight=False)
 
@@ -63,7 +65,8 @@ app = App(
     name="numbered-copies",
     help=(
         "Find numbered copies such as 'name (1).ext' left by sync clients, check whether the "
-        "highest-numbered copy is clearly the one to keep, and clean up safely."
+        "highest-numbered copy is clearly the one to keep, and clean up safely. "
+        "Compare a vault with a local mirror before cleanup to find possible reverts."
     ),
     version=__version__,
     default_parameter=Parameter(negative=()),
@@ -339,6 +342,82 @@ def clean(
         return 3
     if "skipped" in statuses:
         return 1
+    return 0
+
+
+@app.command
+def compare(
+    vault: Path,
+    mirror: Path,
+    /,
+    *,
+    restore: Annotated[list[str] | None, Parameter(consume_multiple=False)] = None,
+    apply: bool = False,
+    backup_dir: Path | None = None,
+    yes: bool = False,
+) -> int:
+    """Compare local Markdown notes with mirror groups before cleaning the mirror.
+
+    Pause sync and close editors first. A match to an older copy is a possible revert.
+    Review each note before selecting it. Times alone never permit a restore.
+    Preview by default. The mirror stays unchanged.
+
+    Exits 0 on completion, 1 for an incomplete report or cancellation, 2 on refusal,
+    3 if a restore stops and 130 on interruption.
+
+    Args:
+        vault: Folder containing the live notes.
+        mirror: Separate local folder containing numbered copies.
+        restore: Exact relative vault path to restore from the kept copy. Repeat per note.
+        apply: Restore the selected notes, keeping snapshots and moved originals.
+        backup_dir: Empty or missing folder outside both trees on the vault's filesystem.
+            Required with --apply.
+        yes: Skip the confirmation prompt for --apply.
+
+    Returns:
+        int: The report or restore exit code.
+    """
+    vault, mirror = vault.absolute(), mirror.absolute()
+    backup = Path(os.path.abspath(backup_dir)) if backup_dir else None
+    try:
+        if apply and (not restore or backup is None):
+            raise ValueError("--apply requires --restore and --backup-dir.")
+        findings = compare_folders(vault, mirror)
+        for finding in findings:
+            detail = f" ({finding.detail})" if finding.detail else ""
+            _console.print(Text(f"{finding.status}  {finding.path}{detail}"))
+        if not restore:
+            _console.print(f"Read-only comparison. {len(findings)} result(s).")
+            return int(any(f.incomplete for f in findings))
+        plan = plan_restore(findings, restore, vault, mirror, backup)
+    except (OSError, ValueError, CleanupRefusedError) as error:
+        _console.print(Text(f"Refused: {error}"))
+        return 2
+    for item in plan:
+        name = item.note.path.relative_to(vault).as_posix()
+        source = item.group.kept.path.relative_to(mirror).as_posix()
+        _console.print(Text(f"Restore {name} from {source}"))
+    if not apply:
+        _console.print("Dry run. Nothing changed. Add --apply and --backup-dir to restore.")
+        return 0
+    assert backup is not None
+    question = f"Backup folder: {escape(str(backup))}\nRestore {len(plan)} note(s). Proceed?"
+    if not yes and not _confirm(question):
+        _console.print("Cancelled. Nothing changed.")
+        return 1
+    try:
+        apply_restore(plan, vault, mirror, backup)
+    except (OSError, ValueError, CleanupRefusedError, KeyboardInterrupt) as error:
+        interrupted = isinstance(error, KeyboardInterrupt)
+        reason = "Interrupted" if interrupted else f"Stopped: {error}"
+        _console.print(
+            Text(
+                f"{reason}. Keep sync paused. Check the vault and {backup} "
+                "for manifest.json, originals/, files/ and staged/ before retrying."
+            )
+        )
+        return 130 if interrupted else 3
+    _console.print(Text(f"Restored {len(plan)} note(s). Recovery files: {backup}"))
     return 0
 
 

@@ -1271,7 +1271,7 @@ def test_a_failing_move_stops_the_run_only_once_something_is_moved(
     _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    rename = cleanup._rename_without_replacing
+    rename = cleanup.rename_without_replacing
 
     def fail_one_move(source: Path, target: Path) -> None:
         """Fail the selected move and run the others for real."""
@@ -1279,7 +1279,7 @@ def test_a_failing_move_stops_the_run_only_once_something_is_moved(
             raise OSError(failure, os.strerror(failure), str(source))
         rename(source, target)
 
-    monkeypatch.setattr(cleanup, "_rename_without_replacing", fail_one_move)
+    monkeypatch.setattr(cleanup, "rename_without_replacing", fail_one_move)
 
     outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
@@ -1413,7 +1413,7 @@ def test_rename_race_with_sync_client_counts_as_done(
     _ladder(root, "b.md", _growing(2))
     kept_sha = _sha(kept)
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    rename = cleanup._rename_without_replacing
+    rename = cleanup.rename_without_replacing
 
     def client_wins_the_race(src: Path, dst: Path) -> None:
         """Let the client move the kept copy first, so the real rename fails."""
@@ -1421,7 +1421,7 @@ def test_rename_race_with_sync_client_counts_as_done(
             src.rename(dst)
         rename(src, dst)
 
-    monkeypatch.setattr(cleanup, "_rename_without_replacing", client_wins_the_race)
+    monkeypatch.setattr(cleanup, "rename_without_replacing", client_wins_the_race)
 
     outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
@@ -1454,7 +1454,7 @@ def test_search_skips_a_candidate_that_fails_while_it_is_read(
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
     kept_sha = _sha(kept)
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    real_open = cleanup._open_regular_file
+    real_open = cleanup.open_regular_file
 
     def open_after_the_client_moved_the_file(path: Path) -> BinaryIO:
         """Move the kept copy during the search, then fail to open its old name.
@@ -1477,7 +1477,7 @@ def test_search_skips_a_candidate_that_fails_while_it_is_read(
         monkeypatch,
         plain,
         lambda: monkeypatch.setattr(
-            cleanup, "_open_regular_file", open_after_the_client_moved_the_file
+            cleanup, "open_regular_file", open_after_the_client_moved_the_file
         ),
     )
 
@@ -1649,7 +1649,7 @@ def test_changed_original_survives_beside_snapshot_and_stops_before_another_move
             first.write_bytes(new)
         os.utime(first, ns=(mtime, mtime))
 
-    before_first_call(monkeypatch, cleanup, "_rename_without_replacing", write_late)
+    before_first_call(monkeypatch, cleanup, "rename_without_replacing", write_late)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
 
@@ -1720,7 +1720,7 @@ def test_special_entry_swapped_in_at_move_is_retained_and_stops_the_run(
         else:
             pytest.skip("requires a POSIX FIFO")
 
-    before_first_call(monkeypatch, cleanup, "_rename_without_replacing", swap_entry)
+    before_first_call(monkeypatch, cleanup, "rename_without_replacing", swap_entry)
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
 
     assert outcome.status == "stopped"
@@ -1743,7 +1743,7 @@ def test_occupied_original_name_never_overwrites_or_discards_either_file(
     old = source.read_bytes()
     occupied = backup / "originals" / source.name
     before_first_call(
-        monkeypatch, cleanup, "_rename_without_replacing", lambda: occupied.write_bytes(b"other")
+        monkeypatch, cleanup, "rename_without_replacing", lambda: occupied.write_bytes(b"other")
     )
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
@@ -1783,7 +1783,7 @@ def test_swap_before_move_never_loses_the_kept_copy(
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
     kept_sha = _sha(kept)
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    rename = cleanup._rename_without_replacing
+    rename = cleanup.rename_without_replacing
 
     def swap_then_move(source: Path, target: Path) -> None:
         """Swap the plain file and the kept copy just before the plain file moves."""
@@ -1794,7 +1794,7 @@ def test_swap_before_move_never_loses_the_kept_copy(
             swap.rename(kept)
         rename(source, target)
 
-    monkeypatch.setattr(cleanup, "_rename_without_replacing", swap_then_move)
+    monkeypatch.setattr(cleanup, "rename_without_replacing", swap_then_move)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
@@ -1809,7 +1809,7 @@ def test_interrupt_records_partial_group_in_manifest(
     """Ctrl+C in the middle of a group still leaves that group's actions in the manifest."""
     plain, _, _ = _ladder(root, "a.md", _growing(3))
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    rename = cleanup._rename_without_replacing
+    rename = cleanup.rename_without_replacing
 
     def interrupt_before_plain(source: Path, target: Path) -> None:
         """Interrupt the second move after the first was recorded."""
@@ -1817,7 +1817,7 @@ def test_interrupt_records_partial_group_in_manifest(
             raise KeyboardInterrupt
         rename(source, target)
 
-    monkeypatch.setattr(cleanup, "_rename_without_replacing", interrupt_before_plain)
+    monkeypatch.setattr(cleanup, "rename_without_replacing", interrupt_before_plain)
 
     with pytest.raises(KeyboardInterrupt):
         apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -2034,7 +2034,7 @@ def test_journal_holds_the_verified_backups_before_the_first_move(
     backup = tmp_path / "backup"
     seen: list[list[dict[str, Any]]] = []
     before_first_call(
-        monkeypatch, cleanup, "_rename_without_replacing", lambda: seen.append(_journal(backup))
+        monkeypatch, cleanup, "rename_without_replacing", lambda: seen.append(_journal(backup))
     )
 
     apply_cleanup(planned, root=root, backup_dir=backup)
@@ -2140,7 +2140,7 @@ def test_run_that_dies_right_after_a_move_leaves_its_backup_on_record(
 
         root, backup, trigger = map(Path, sys.argv[1:])
         planned, _ = plan_cleanup(check_folder(scan_folder(root), accepted={}), skip_flagged=False)
-        real_rename = cleanup._rename_without_replacing
+        real_rename = cleanup.rename_without_replacing
 
         def move_then_die(source, target):
             '''Exit between a real move and the first chance to record it.'''
@@ -2150,7 +2150,7 @@ def test_run_that_dies_right_after_a_move_leaves_its_backup_on_record(
             if source == trigger:
                 os._exit(7)
 
-        cleanup._rename_without_replacing = move_then_die
+        cleanup.rename_without_replacing = move_then_die
         apply_cleanup(planned, root=root, backup_dir=backup)
         """
     )
@@ -2213,7 +2213,7 @@ def test_backups_and_the_journal_are_flushed_to_disk_before_the_first_move(
     monkeypatch.setattr(os, "fsync", fsync_and_note)
     seen: list[list[bool]] = []
     before_first_call(
-        monkeypatch, cleanup, "_rename_without_replacing", lambda: seen.append(flushed_files())
+        monkeypatch, cleanup, "rename_without_replacing", lambda: seen.append(flushed_files())
     )
 
     apply_cleanup(planned, root=root, backup_dir=backup)
@@ -2230,9 +2230,9 @@ def test_backup_parents_are_flushed_before_the_first_move(
     backup = tmp_path / "one" / "two" / "backup"
     flushed: list[Path] = []
     before: list[Path] = []
-    monkeypatch.setattr(cleanup, "_fsync_folder", flushed.append)
+    monkeypatch.setattr(cleanup, "fsync_folder", flushed.append)
     before_first_call(
-        monkeypatch, cleanup, "_rename_without_replacing", lambda: before.extend(flushed)
+        monkeypatch, cleanup, "rename_without_replacing", lambda: before.extend(flushed)
     )
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
@@ -2265,9 +2265,9 @@ def test_folder_flush_ignores_only_unsupported_operations(
         posix.setattr(os, "name", "posix")
         if error == errno.EIO:
             with pytest.raises(OSError, match=os.strerror(error)):
-                cleanup._fsync_folder(tmp_path)
+                cleanup.fsync_folder(tmp_path)
         else:
-            cleanup._fsync_folder(tmp_path)
+            cleanup.fsync_folder(tmp_path)
 
 
 @pytest.mark.parametrize("stage", ["parent", "backups", "journal"])
@@ -2296,7 +2296,7 @@ def test_directory_io_error_preserves_the_originals(
         ):
             raise OSError(errno.EIO, "disk error")
 
-    monkeypatch.setattr(cleanup, "_fsync_folder", fail_flush)
+    monkeypatch.setattr(cleanup, "fsync_folder", fail_flush)
     if stage == "backups":
         (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
         assert outcome.status == "skipped"
@@ -2318,7 +2318,7 @@ def test_failed_folder_flush_after_a_move_stops_before_the_next_one(
     backup = tmp_path / "backup"
     original = backup / "originals" / first.name
     folder = root if tree == "source" else original.parent
-    flush = cleanup._fsync_folder
+    flush = cleanup.fsync_folder
 
     def fail_after_move(path: Path) -> None:
         """Simulate a disk error only after the retained original exists."""
@@ -2326,7 +2326,7 @@ def test_failed_folder_flush_after_a_move_stops_before_the_next_one(
             raise OSError(errno.EIO, "disk error")
         flush(path)
 
-    monkeypatch.setattr(cleanup, "_fsync_folder", fail_after_move)
+    monkeypatch.setattr(cleanup, "fsync_folder", fail_after_move)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
 
@@ -2693,7 +2693,7 @@ def test_file_that_takes_the_plain_name_right_before_the_rename_is_not_replaced(
     """
     _plain, _first, kept = _ladder(root, "x.md", _growing(3))
     planned, _ = plan_cleanup(_check(root), skip_flagged=True)
-    real_rename = cleanup._rename_without_replacing
+    real_rename = cleanup.rename_without_replacing
 
     def file_arrives_then_rename(source: Path, target: Path) -> None:
         """Let a "sync client" write the plain name, then do the real rename.
@@ -2706,7 +2706,7 @@ def test_file_that_takes_the_plain_name_right_before_the_rename_is_not_replaced(
             target.write_text("a file that came in the meantime", encoding="utf-8")
         real_rename(source, target)
 
-    monkeypatch.setattr(cleanup, "_rename_without_replacing", file_arrives_then_rename)
+    monkeypatch.setattr(cleanup, "rename_without_replacing", file_arrives_then_rename)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
@@ -2752,7 +2752,7 @@ def test_rename_without_replacing_moves_a_file_to_a_free_name(
 
     if not native_rename_available:
         pytest.skip("moving to a free name requires a native no-replace rename")
-    cleanup._rename_without_replacing(source, target)
+    cleanup.rename_without_replacing(source, target)
 
     assert not source.exists()
     assert target.read_text(encoding="utf-8") == "kept"
@@ -2772,7 +2772,7 @@ def test_rename_without_replacing_refuses_a_name_that_is_taken(
 
     expected = FileExistsError if native_rename_available else OSError
     with pytest.raises(expected):
-        cleanup._rename_without_replacing(source, target)
+        cleanup.rename_without_replacing(source, target)
 
     assert source.read_text(encoding="utf-8") == "kept"
     if holder == "file":
@@ -2810,9 +2810,9 @@ def test_rename_asks_the_system_not_to_replace_on_linux_and_macos(
 
     if taken:
         with pytest.raises(FileExistsError):
-            cleanup._rename_without_replacing(source, target)
+            cleanup.rename_without_replacing(source, target)
     else:
-        cleanup._rename_without_replacing(source, target)
+        cleanup.rename_without_replacing(source, target)
 
     assert source.exists() == taken
     assert target.read_text(encoding="utf-8") == ("already there" if taken else "kept")
@@ -2857,7 +2857,7 @@ def test_failed_exclusive_rename_leaves_the_kept_copy_numbered_and_stops(
     later = _ladder(root, "b.md", _growing(2))
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
-    rename = cleanup._rename_without_replacing
+    rename = cleanup.rename_without_replacing
 
     def fail_kept_rename(source: Path, target: Path) -> None:
         """Move the older file for real, then fail the native kept-copy rename."""
@@ -2872,7 +2872,7 @@ def test_failed_exclusive_rename_leaves_the_kept_copy_numbered_and_stops(
             native.setattr(os, "rename", os.replace)
             rename(source, target)
 
-    monkeypatch.setattr(cleanup, "_rename_without_replacing", fail_kept_rename)
+    monkeypatch.setattr(cleanup, "rename_without_replacing", fail_kept_rename)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
 
@@ -2977,7 +2977,7 @@ def _after_moving(
         path: The source name to react to.
         action: What the client does once the file has moved.
     """
-    rename = cleanup._rename_without_replacing
+    rename = cleanup.rename_without_replacing
 
     def move_then_react(source: Path, target: Path) -> None:
         """Move for real, then react when the selected source name is free."""
@@ -2985,7 +2985,7 @@ def _after_moving(
         if source == path:
             action()
 
-    monkeypatch.setattr(cleanup, "_rename_without_replacing", move_then_react)
+    monkeypatch.setattr(cleanup, "rename_without_replacing", move_then_react)
 
 
 def _manifest(backup: Path) -> dict[str, Any]:
@@ -3157,7 +3157,7 @@ def _stand_in_c_library(
     error: int = 0,
     loadable: bool = True,
 ) -> None:
-    """Make `_rename_without_replacing` run as on Linux or macOS, with a stand-in C library.
+    """Make `rename_without_replacing` run as on Linux or macOS, with a stand-in C library.
 
     Args:
         monkeypatch: Fixture that replaces `sys.platform` and the `ctypes` functions for the test.

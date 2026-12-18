@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `compare VAULT MIRROR` reports possible Markdown note reverts before mirror cleanup. Preview individually reviewed paths with `--restore`. Applying requires `--apply` and an external `--backup-dir` for verified snapshots, moved originals and a recovery manifest. The mirror stays unchanged (#53).
+
 - The scan collects files and folders in one walk. If any folder could not be listed, `clean --apply` refuses with exit 2 before confirmation or backup, even with nothing planned. A dry run shows a partial plan and exits 1 unless another refusal takes precedence. The exit codes of `scan` and `check` are unchanged (#59).
 
 - `clean --apply` saves verified snapshots under `files/` and atomically moves older originals to `originals/` without replacing existing entries. Late writes survive separately from the snapshots. A mismatch after a move stops cleanup. The backup folder must be on the same filesystem and needs space for both trees. The plan and journal now describe moves for recovery after interruption (#48).
