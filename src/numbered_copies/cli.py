@@ -1011,12 +1011,13 @@ def _print_scan_summary(result: ScanResult) -> None:
     Args:
         result: The scan.
     """
-    copies = [c for g in result.groups for c in g.all_copies]
-    size = sum(c.size for c in copies if c.size is not None)
+    # Nested groups can share a path. Compare strings since Path ignores case on Windows.
+    sizes = {str(copy.path): copy.size for group in result.groups for copy in group.all_copies}
+    total = sum(size for size in sizes.values() if size is not None)
     _console.print(f"[bold]Folder:[/] {escape(str(result.root))}")
     _console.print(
         f"{result.files_scanned:,} files scanned, {len(result.groups):,} groups, "
-        f"{len(copies):,} files in groups ({format_size_bytes(size)})"
+        f"{len(sizes):,} files in groups ({format_size_bytes(total)})"
     )
 
 
