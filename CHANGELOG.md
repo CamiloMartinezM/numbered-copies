@@ -59,6 +59,7 @@
 
 - `check` protects existing files and reviewed acceptances from report writes. Only empty files and earlier reports of the requested kind can be reused. Aliased paths and permission failures are reported before scanning. The Python helper `flagged_report` returns the report text and counts so that both outputs use the same write checks (#41, #68).
 - `check --json` now checks both the versioned tool name and the report fields before replacing a nonempty file. This protects unrelated JSON files that name `numbered-copies` or a similarly named tool (#98).
+- `check --json` now preserves filenames containing non-UTF-8 bytes on POSIX. The report escapes those bytes and keeps ordinary Unicode readable (#115).
 - A carriage return at the end of an accept file is no longer silently stripped from a path unless a line feed follows it (#72).
 
 - Cleanup flushes newly created backup parents where supported and reports disk errors. It rechecks the group after flushing the journal, catches extra hard links and directory links, and refuses broken backup paths before confirmation (#64–#67, #71).
