@@ -14,11 +14,12 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING
 
-from numbered_copies import cleanup
+from numbered_copies import cleanup, fileops
 from numbered_copies.copies import (
     CopyFile,
     Group,
     group_key,
+    group_unchanged,
     groups_in_folder,
     parse_copy_name,
     read_content,
@@ -71,10 +72,10 @@ def compare_folders(vault: Path, mirror: Path) -> list[Finding]:
         ValueError: If the roots overlap or include trash.
     """
     for root in (vault, mirror):
-        _check_folders(root)
+        fileops.check_folders(root)
         if any(part.casefold() == ".trash" for part in root.parts):
             raise ValueError(f"Choose a live folder outside .trash: {root}")
-    _require_separate(vault, mirror)
+    fileops.require_separate(vault, mirror)
 
     vault_errors: list[Finding] = []
     mirror_errors: list[Finding] = []
@@ -186,7 +187,7 @@ def apply_restore(plan: list[Restore], vault: Path, mirror: Path, backup: Path) 
         }
         for item, name in zip(plan, paths, strict=True)
     ]
-    _check_folders(backup, create=True)
+    fileops.check_folders(backup, create=True)
     manifest = backup / "manifest.json"
     recovery = {"vault": str(vault), "mirror": str(mirror), "plan": records}
     contents = json.dumps(recovery, indent=2).encode()
@@ -194,82 +195,31 @@ def apply_restore(plan: list[Restore], vault: Path, mirror: Path, backup: Path) 
         handle.write(contents)
         handle.flush()
         os.fsync(handle.fileno())
-    cleanup.fsync_folder(backup)
+    fileops.fsync_folder(backup)
 
     for item, record in zip(plan, records, strict=True):
-        _check_folders(Path(record["original"]).parent, create=True)
+        fileops.check_folders(Path(record["original"]).parent, create=True)
         for file, target, digest in (
             (item.note, Path(record["backup"]), item.sha256),
             (item.group.kept, Path(record["staged"]), record["source_sha256"]),
         ):
-            _check_folders(file.path.parent)
-            _check_folders(target.parent, create=True)
+            fileops.check_folders(file.path.parent)
+            fileops.check_folders(target.parent, create=True)
             if not cleanup.copy_verified(file.path, target, digest):
                 raise OSError(f"Verification failed: {target}")
-            cleanup.fsync_folder(target.parent)
+            fileops.fsync_folder(target.parent)
 
     # Recheck the whole selection after confirmation, staging and flushing. Even a
     # newly ambiguous path in the last selection must stop the first move.
     current = plan_restore(compare_folders(vault, mirror), paths, vault, mirror, None)
     if current != plan:
         raise ValueError("The reviewed notes or mirror groups changed. Compare again.")
-    _check_folders(backup)
-    with cleanup.open_regular_file(manifest) as saved:
+    fileops.check_folders(backup)
+    with fileops.open_regular_file(manifest) as saved:
         if saved.read(len(contents) + 1) != contents:
             raise OSError(f"Recovery record changed: {manifest}")
     for item, record in zip(plan, records, strict=True):
         _install(item, record)
-
-
-def _require_separate(first: Path, second: Path) -> None:
-    """Reject overlap even on a case-insensitive volume with case-sensitive paths.
-
-    Args:
-        first: A checked root or proposed backup folder.
-        second: Another checked root.
-
-    Raises:
-        ValueError: If either folder contains the other.
-        OSError: If a folder's identity cannot be checked.
-    """
-    for root, other in ((first, second), (second, first)):
-        try:
-            identity = root.lstat()
-        except FileNotFoundError:
-            continue
-        path = other.resolve()
-        for folder in (path, *path.parents):
-            try:
-                if os.path.samestat(identity, folder.lstat()):
-                    raise ValueError(f"Choose separate folders: {first} and {second}")
-            except FileNotFoundError:
-                continue
-
-
-def _check_folders(folder: Path, *, missing_ok: bool = False, create: bool = False) -> None:
-    """Check each component before traversing it.
-
-    Args:
-        folder: Absolute folder path, including any ancestors outside a scan root.
-        missing_ok: Allow missing backup folders.
-        create: Create missing backup folders and flush each new name.
-
-    Raises:
-        OSError: If a component is a link, junction, non-folder or inaccessible.
-    """
-    for path in (*reversed(folder.parents), folder):
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            if missing_ok:
-                return
-            if create:
-                path.mkdir()
-                cleanup.fsync_folder(path.parent)
-                continue
-            raise
-        if not S_ISDIR(info.st_mode) or path.is_junction():
-            raise OSError(f"Expected a folder without links: {path}")
 
 
 def _check_backup(vault: Path, mirror: Path, backup: Path) -> None:
@@ -285,12 +235,12 @@ def _check_backup(vault: Path, mirror: Path, backup: Path) -> None:
         ValueError: If two trees overlap.
         CleanupRefusedError: If the folder cannot be used for recovery.
     """
-    _check_folders(vault)
-    _check_folders(mirror)
-    _require_separate(vault, mirror)
-    _check_folders(backup, missing_ok=True)
-    _require_separate(backup, mirror)
-    _require_separate(backup, vault)
+    fileops.check_folders(vault)
+    fileops.check_folders(mirror)
+    fileops.require_separate(vault, mirror)
+    fileops.check_folders(backup, missing_ok=True)
+    fileops.require_separate(backup, mirror)
+    fileops.require_separate(backup, vault)
     cleanup.check_backup_dir(vault, backup)
 
 
@@ -310,7 +260,7 @@ def _note_folders(root: Path, findings: list[Finding]) -> Iterator[tuple[Path, s
         folder = pending.pop()
         names = set()
         try:
-            _check_folders(folder)
+            fileops.check_folders(folder)
             for path in sorted(folder.iterdir()):
                 if path.name.casefold() == ".trash":
                     continue
@@ -345,8 +295,8 @@ def _compare_note(vault: Path, path: str, group: Group) -> Finding:
     if group.nested or group.slot_collisions:
         return Finding(path, "ambiguous", "rule 9: nested groups or shared copy number")
     target = vault / path
-    _check_folders(target.parent)
-    _check_folders(group.folder)
+    fileops.check_folders(target.parent)
+    fileops.check_folders(group.folder)
     info = target.lstat()
     note = CopyFile(target, 0, info.st_size, info.st_mtime_ns)
     contents = {
@@ -354,7 +304,7 @@ def _compare_note(vault: Path, path: str, group: Group) -> Finding:
             file.path,
             scanned_size=file.size,
             scanned_mtime_ns=file.mtime_ns,
-            opener=cleanup.open_regular_file,
+            opener=fileops.open_regular_file,
         )
         for n, file in group.copies.items()
     }
@@ -362,7 +312,7 @@ def _compare_note(vault: Path, path: str, group: Group) -> Finding:
         target,
         scanned_size=note.size,
         scanned_mtime_ns=note.mtime_ns,
-        opener=cleanup.open_regular_file,
+        opener=fileops.open_regular_file,
     )
     hashes = {n: c.sha256 for n, c in contents.items() if c.sha256 is not None}
     if (
@@ -410,7 +360,7 @@ def _install(item: Restore, record: dict[str, str]) -> None:
     source = item.group.kept
     _check_group(item)
     for folder in (original.parent, note.path.parent, staged.parent, snapshot.parent):
-        _check_folders(folder)
+        fileops.check_folders(folder)
     if not cleanup.matches(source, record["source_sha256"], path=staged):
         raise OSError(f"Staged file changed: {staged}")
     if not cleanup.matches(note, item.sha256, path=snapshot) or not cleanup.matches(
@@ -418,20 +368,20 @@ def _install(item: Restore, record: dict[str, str]) -> None:
     ):
         raise OSError(f"Note or snapshot changed: {note.path}")
     cleanup.rename_without_replacing(note.path, original)
-    cleanup.fsync_folder(original.parent)
-    cleanup.fsync_folder(note.path.parent)
+    fileops.fsync_folder(original.parent)
+    fileops.fsync_folder(note.path.parent)
 
     _check_group(item)
-    _check_folders(note.path.parent)
-    _check_folders(original.parent)
-    _check_folders(staged.parent)
+    fileops.check_folders(note.path.parent)
+    fileops.check_folders(original.parent)
+    fileops.check_folders(staged.parent)
     if not cleanup.matches(note, item.sha256, path=original):
         raise OSError(f"Original changed during move: {original}")
     if not cleanup.matches(source, record["source_sha256"], path=staged):
         raise OSError(f"Staged file changed: {staged}")
     cleanup.rename_without_replacing(staged, note.path)
-    cleanup.fsync_folder(note.path.parent)
-    cleanup.fsync_folder(staged.parent)
+    fileops.fsync_folder(note.path.parent)
+    fileops.fsync_folder(staged.parent)
     if not cleanup.matches(source, record["source_sha256"], path=note.path):
         raise OSError(f"Installed file differs: {note.path}")
     if not cleanup.matches(note, item.sha256, path=original):
@@ -448,14 +398,7 @@ def _check_group(item: Restore) -> None:
         OSError: If the group no longer matches the review.
     """
     group = item.group
-    _check_folders(group.folder)
-    names = {
-        p.name
-        for p in group.folder.iterdir()
-        if p.suffix.casefold() == ".md" and (not S_ISDIR(p.lstat().st_mode) or p.is_junction())
-    }
-    current, _ = groups_in_folder(group.folder, names, follow_symlinks=False)
-    if group not in current or any(
+    if not group_unchanged(group) or any(
         not cleanup.matches(file, item.hashes[n]) for n, file in group.copies.items()
     ):
         raise OSError(f"Mirror group changed: {group.plain_path}")

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import hashlib
 import json
 import os
 import shutil
@@ -22,16 +21,12 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Literal
 
-from numbered_copies import __version__
-from numbered_copies.copies import group_key, parse_copy_name
-from numbered_copies.rules import Status
-
-if sys.platform == "win32":
-    import msvcrt
+from numbered_copies import __version__, fileops
+from numbered_copies.copies import group_key, group_unchanged, parse_copy_name
+from numbered_copies.rules import Status, trusted_match
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from typing import BinaryIO
 
     from numbered_copies.copies import CopyFile
     from numbered_copies.rules import FolderReport, GroupReport
@@ -43,17 +38,14 @@ __all__ = [
     "PlannedGroup",
     "apply_cleanup",
     "check_backup_dir",
+    "check_trust_from",
     "copy_verified",
     "default_backup_dir",
-    "fsync_folder",
     "matches",
     "needs_include_warned",
-    "open_regular_file",
     "plan_cleanup",
     "rename_without_replacing",
 ]
-
-_HASH_CHUNK = 1024 * 1024
 
 # Keep snapshots and originals apart from each other and the records at the top level.
 _BACKUP_FILES = "files"
@@ -65,12 +57,7 @@ _MANIFEST = "manifest.json"
 # The journal beside the manifest: one JSON object per line, appended and flushed as the run goes.
 _JOURNAL = "journal.jsonl"
 
-# Win32 values for the delete access probe and opening files without following links.
-_GENERIC_READ = 0x8000_0000
 _DELETE = 0x0001_0000
-_FILE_SHARE_ALL = 0x7  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-_OPEN_EXISTING = 3
-_FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000
 _ERROR_SHARING_VIOLATION = 32
 
 # Values for the no-replace rename in `rename_without_replacing`, from the system headers.
@@ -88,12 +75,14 @@ class PlannedGroup:
         move: Older originals, from the highest number down to the plain file.
         keep: The kept copy, `(max)`.
         target: The plain file's path, which the kept copy takes.
+        trust_from: Independent tree to keep separate from the backup.
     """
 
     report: GroupReport
     move: list[CopyFile]
     keep: CopyFile
     target: Path
+    trust_from: Path | None
 
 
 @dataclass(frozen=True)
@@ -177,7 +166,9 @@ def plan_cleanup(
         move = [
             copy for number, copy in reversed(group.copies.items()) if number != group.max_number
         ]
-        planned.append(PlannedGroup(group_report, move, group.kept, group.plain_path))
+        planned.append(
+            PlannedGroup(group_report, move, group.kept, group.plain_path, report.trust_from)
+        )
     return planned, flagged
 
 
@@ -231,6 +222,28 @@ def default_backup_dir(root: Path, now: datetime) -> Path:
     except OSError as error:
         raise _cannot_check(backup_dir, error) from error
     return backup_dir
+
+
+def check_trust_from(root: Path, trust_from: Path, backup_dir: Path | None = None) -> None:
+    """Keep the trusted tree separate from the data and any proposed backup.
+
+    Args:
+        root: Scanned folder.
+        trust_from: User's read-only folder of intended versions.
+        backup_dir: Proposed backup folder, if known.
+
+    Raises:
+        CleanupRefusedError: If roots overlap or a path is linked or inaccessible.
+    """
+    try:
+        fileops.check_folders(root)
+        fileops.check_folders(trust_from)
+        fileops.require_separate(root, trust_from)
+        if backup_dir is not None:
+            fileops.check_folders(backup_dir, missing_ok=True)
+            fileops.require_separate(backup_dir, trust_from)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CleanupRefusedError(f"Cannot use --trust-from {trust_from}: {error}") from error
 
 
 def check_backup_dir(root: Path, backup_dir: Path) -> None:
@@ -327,6 +340,8 @@ def apply_cleanup(
             still raised, with a note about it. Any other exception that is not an ``OSError``
             is recorded and re-raised the same way.
     """
+    for trust_from in {p.trust_from for p in plan if p.trust_from is not None}:
+        check_trust_from(root, trust_from, backup_dir)
     try:
         existed = _exists(backup_dir)
     except OSError as error:
@@ -427,7 +442,7 @@ def copy_verified(source: Path, backup: Path, sha256: str | None) -> bool:
         OSError: If the name is taken or copying, flushing or reading fails.
     """
     _copy_backup(source, backup)
-    _fsync_file(backup)
+    fileops.fsync_file(backup)
     return _sha256(backup) == sha256
 
 
@@ -575,7 +590,7 @@ def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
                 f"The backup folder is in use by another run: {backup_dir}"
             ) from error
         for parent in parents_to_flush:
-            fsync_folder(parent)
+            fileops.fsync_folder(parent)
     except OSError as error:
         raise CleanupRefusedError(
             f"The backup folder cannot be used: {backup_dir}: {error}"
@@ -598,6 +613,7 @@ def _plan_entry(planned: PlannedGroup, root: Path, backup_dir: Path) -> dict[str
     files, originals = _backup_folders(backup_dir, root, group.folder)
     return {
         "group": group.relative_to(root),
+        "acceptance": planned.report.acceptance,
         "copies": [
             {
                 "number": number,
@@ -648,6 +664,8 @@ def _clean_group(
 
     # 1. Every copy must still be exactly what the check saw, the group must be changeable, and
     # the plain name must be free for the kept copy.
+    if planned.trust_from is not None:
+        fileops.check_folders(group.folder)
     for number, copy in group.copies.items():
         if not matches(copy, hashes[number]):
             label = "plain file" if number == 0 else f"({number})"
@@ -694,6 +712,8 @@ def _clean_group(
     # 3. Every copy, the kept one too, must still be what the check saw, now that it is backed up,
     # and the folder must hold no other file of the group's name, such as a newer copy that a sync
     # client added since the check.
+    if planned.trust_from is not None:
+        fileops.check_folders(group.folder)
     for number, copy in group.copies.items():
         if not matches(copy, hashes[number]):
             detail = f"{copy.path.name} changed after its backup; nothing moved"
@@ -702,6 +722,15 @@ def _clean_group(
     if unseen:
         detail = f"{', '.join(unseen)} appeared after the check; nothing moved"
         return GroupOutcome(name, "skipped", detail, actions)
+    trusted = planned.report.trusted_path
+    if trusted is not None and (
+        planned.trust_from is None
+        or not trusted_match(planned.trust_from, trusted, planned.report)
+        or not group_unchanged(group)
+    ):
+        return GroupOutcome(
+            name, "skipped", "trusted file or group changed; nothing moved", actions
+        )
 
     # 4. Move the actual originals, even when they match. An editor may still hold one open.
     for copy in planned.move:
@@ -725,8 +754,8 @@ def _clean_group(
             actions,
             {"action": "move", "from": str(copy.path), "to": str(original)},
         )
-        fsync_folder(originals)
-        fsync_folder(group.folder)
+        fileops.fsync_folder(originals)
+        fileops.fsync_folder(group.folder)
         if not matches(copy, hashes[copy.number], path=original):
             detail = (
                 f"{copy.path.name} changed during the move. Compare {original} with the verified "
@@ -800,7 +829,7 @@ def _finish_group(
         actions,
         {"action": action, "from": str(source), "to": str(planned.target), "sha256": kept_sha},
     )
-    fsync_folder(planned.target.parent)
+    fileops.fsync_folder(planned.target.parent)
 
     if _sha256(planned.target) != kept_sha:
         return GroupOutcome(
@@ -856,7 +885,7 @@ def _append_journal(backup_dir: Path, group: str, actions: list[dict[str, object
             journal.write(lines)
             journal.flush()
             os.fsync(journal.fileno())
-        fsync_folder(backup_dir)
+        fileops.fsync_folder(backup_dir)
     except (OSError, TypeError, ValueError, OverflowError) as error:
         raise _RecordError(f"the journal cannot be written: {error}") from error
 
@@ -881,52 +910,9 @@ def _flush_backup_folders(backup_dir: Path, files: Path, originals: Path) -> Non
     for tree in (files, originals):
         folder = tree
         while folder != backup_dir:
-            fsync_folder(folder)
+            fileops.fsync_folder(folder)
             folder = folder.parent
-    fsync_folder(backup_dir)
-
-
-def _fsync_file(path: Path) -> None:
-    """Flush a file to disk with `os.fsync`.
-
-    Windows can flush a file only through a handle opened for writing, and it must be opened in
-    binary mode: in the default text mode the C runtime cuts a final Ctrl+Z (0x1A) off the file
-    when it opens it, which would shorten a backup. Linux and macOS open it read-only, which
-    still lets a backup that was copied with its source's read-only mode be flushed.
-
-    Args:
-        path: The file to flush.
-
-    Raises:
-        OSError: If it cannot be opened or flushed.
-    """
-    flags = (os.O_RDWR | getattr(os, "O_BINARY", 0)) if os.name == "nt" else os.O_RDONLY
-    descriptor = os.open(path, flags)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
-def fsync_folder(path: Path) -> None:
-    """Flush a folder to disk, so that the names created in it last, where the system can.
-
-    Windows cannot open folders for flushing. Some network and FUSE volumes explicitly
-    reject directory flushes. Other failures, including a disk error, must reach the caller.
-
-    Args:
-        path: The folder to flush.
-
-    Raises:
-        OSError: If opening or flushing the folder fails for another reason.
-    """
-    if os.name == "nt":
-        return
-    try:
-        _fsync_file(path)
-    except OSError as error:
-        if error.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
-            raise
+    fileops.fsync_folder(backup_dir)
 
 
 def _copy_backup(source: Path, backup: Path) -> None:
@@ -943,7 +929,7 @@ def _copy_backup(source: Path, backup: Path) -> None:
         FileExistsError: If any entry already holds the backup name.
         OSError: If the file or its metadata cannot be copied.
     """
-    with open_regular_file(source) as original, backup.open("xb") as destination:
+    with fileops.open_regular_file(source) as original, backup.open("xb") as destination:
         shutil.copyfileobj(original, destination)
     shutil.copystat(source, backup)
 
@@ -1014,7 +1000,7 @@ def _move_blocker(planned: PlannedGroup) -> str | None:
         if not os.access(copy.path, os.W_OK):
             return f"{name} is read-only"
         try:
-            handle = _windows_open(copy.path, _DELETE)
+            handle = fileops.windows_open(copy.path, _DELETE)
         except OSError as error:
             if error.winerror == _ERROR_SHARING_VIOLATION:
                 return f"{name} is in use by another program"
@@ -1056,82 +1042,6 @@ def _plain_name_holder(planned: PlannedGroup) -> str | None:
     else:
         kind = "another file"
     return f"the plain name {target.name} is taken by {kind}"
-
-
-def _windows_open(path: Path, access: int) -> int:
-    """Open the entry itself, sharing all access, for a delete access probe or a read.
-
-    Args:
-        path: The file to open.
-        access: DELETE to check for a lock, or GENERIC_READ to verify the contents.
-
-    Returns:
-        int: A Windows handle that the caller must close.
-
-    Raises:
-        OSError: If the entry cannot be opened with the requested access.
-        NotImplementedError: If called outside Windows.
-    """
-    if sys.platform != "win32":
-        raise NotImplementedError("Windows file handles require Windows")
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateFileW.argtypes = [
-        ctypes.c_wchar_p,  # file name
-        ctypes.c_uint32,  # desired access
-        ctypes.c_uint32,  # share mode
-        ctypes.c_void_p,  # security attributes
-        ctypes.c_uint32,  # creation disposition
-        ctypes.c_uint32,  # flags and attributes
-        ctypes.c_void_p,  # template file
-    ]
-    kernel32.CreateFileW.restype = ctypes.c_void_p
-    handle = kernel32.CreateFileW(
-        str(path),
-        access,
-        _FILE_SHARE_ALL,
-        None,
-        _OPEN_EXISTING,
-        _FILE_FLAG_OPEN_REPARSE_POINT,
-        None,
-    )
-    if handle == ctypes.c_void_p(-1).value:  # INVALID_HANDLE_VALUE
-        raise ctypes.WinError(ctypes.get_last_error())
-    return int(handle)
-
-
-def open_regular_file(path: Path) -> BinaryIO:
-    """Open only a regular file, even if another entry takes its place before the open.
-
-    Do not follow a link at the final name. On POSIX, a FIFO swapped in after lstat
-    must not block the open before we can check the descriptor.
-
-    Args:
-        path: File to copy or verify.
-
-    Returns:
-        BinaryIO: The open file.
-
-    Raises:
-        OSError: If the file cannot be opened or is no longer a regular file.
-    """
-    if not S_ISREG(path.lstat().st_mode):
-        raise OSError(errno.EINVAL, "expected a regular file", str(path))
-    if sys.platform == "win32":
-        handle = _windows_open(path, _GENERIC_READ)
-        try:
-            descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-        except OSError:
-            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
-            raise
-    else:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        if not S_ISREG(os.fstat(descriptor).st_mode):
-            raise OSError(errno.EINVAL, "expected a regular file", str(path))
-        return os.fdopen(descriptor, "rb")
-    except OSError:
-        os.close(descriptor)
-        raise
 
 
 def rename_without_replacing(source: Path, target: Path) -> None:
@@ -1329,11 +1239,8 @@ def _cannot_check(backup_dir: Path, error: OSError | RuntimeError) -> CleanupRef
 
 def _sha256(path: Path) -> str:
     """Return the SHA-256 hex digest of a file, read in chunks."""
-    digest = hashlib.sha256()
-    with open_regular_file(path) as handle:
-        while chunk := handle.read(_HASH_CHUNK):
-            digest.update(chunk)
-    return digest.hexdigest()
+    with fileops.open_regular_file(path) as handle:
+        return fileops.hash_stream(handle)
 
 
 def _write_manifest(backup_dir: Path, manifest: dict[str, object]) -> None:

@@ -12,17 +12,21 @@ from __future__ import annotations
 import enum
 import hashlib
 import itertools
+import os
 import re
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from stat import S_ISREG
 from typing import TYPE_CHECKING
 
+from numbered_copies import fileops
 from numbered_copies.copies import (
     CopyFile,
     FileContent,
     Group,
     ScanResult,
+    group_key,
     is_numbered_folder_name,
     read_content,
 )
@@ -30,6 +34,7 @@ from numbered_copies.copies import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
+    from typing import BinaryIO
 
 __all__ = [
     "ACCEPTABLE_RULES",
@@ -39,6 +44,7 @@ __all__ = [
     "GroupReport",
     "RuleResult",
     "Status",
+    "accept_trusted",
     "check_folder",
     "copy_label",
     "evaluate_group",
@@ -46,6 +52,7 @@ __all__ = [
     "flagged_report",
     "format_time",
     "read_accept_file",
+    "trusted_match",
 ]
 
 RULES: dict[int, str] = {
@@ -56,7 +63,7 @@ RULES: dict[int, str] = {
     5: "(max) has at least as many characters as every other copy",
     6: "(max) is the newest copy",
     7: "The newest copy is the largest",
-    8: "No line of another copy is missing from (max)",
+    8: "No missing lines or differing binary or oversized content",
     9: "Safe to act on: every copy readable and unchanged during the check, (max) not empty, "
     "no nested copies, one file per copy number",
     10: "Every folder was listed and none is a numbered copy",
@@ -64,6 +71,9 @@ RULES: dict[int, str] = {
 
 # Rules whose red result turns yellow once the user has reviewed and accepted the group.
 ACCEPTABLE_RULES = frozenset({2, 3, 4, 5, 6, 7})
+
+# Independent bytes can settle only disagreements about content.
+_CONTENT_RULES = {3, 4, 5, 7, 8}
 
 FLAGGED_HEADER = "# Groups flagged red by `numbered-copies check` in:"
 
@@ -114,14 +124,24 @@ class GroupReport:
         contents: What reading each copy gave, keyed by copy number.
         results: Results of rules 2 to 9, in rule order, then rule 10 when the group lies inside
             a numbered folder below the scanned folder.
-        accepted: Whether the user accepted the group after reviewing it. Never true for a
-            group that fails rule 9.
+        accepted: Whether a manual review or independent match accepted this group.
+        trusted_path: The independent plain file used for automatic acceptance, if any.
     """
 
     group: Group
     contents: dict[int, FileContent]
     results: list[RuleResult]
     accepted: bool
+    trusted_path: Path | None = None
+
+    @property
+    def acceptance(self) -> dict[str, str] | None:
+        """Return the same acceptance record for the JSON report and the cleanup plan."""
+        if self.trusted_path is None:
+            return {"method": "accept"} if self.accepted else None
+        digest = self.contents[self.group.max_number].sha256
+        assert digest is not None
+        return {"method": "trust-from", "path": str(self.trusted_path), "sha256": digest}
 
     @property
     def verdict(self) -> Status:
@@ -152,11 +172,13 @@ class FolderReport:
         scan: The scan the report is based on.
         groups: One report per group, in scan order.
         global_results: Results of rules 1 and 10.
+        trust_from: Independent tree to protect, even when no evidence matched.
     """
 
     scan: ScanResult
     groups: list[GroupReport]
     global_results: list[RuleResult]
+    trust_from: Path | None = None
 
     @property
     def verdict(self) -> Status:
@@ -228,7 +250,7 @@ def evaluate_group(
             _all_chars_rule(kept, contents),
             _newest_rule(kept, mtimes, hashes),
             _newest_largest_rule(mtimes, sizes, hashes),
-            _lost_lines_rule(kept, contents),
+            _content_rule(kept, contents),
         ]
     results.append(_safety_rule(group, unreadable, changed))
 
@@ -247,6 +269,7 @@ def check_folder(
     scan: ScanResult,
     *,
     accepted: Mapping[str, str] | None = None,
+    opener: Callable[[Path], BinaryIO] | None = None,
     on_group: Callable[[GroupReport], None] | None = None,
 ) -> FolderReport:
     """Read every copy of every group and evaluate all ten rules.
@@ -259,6 +282,7 @@ def check_folder(
         accepted: Groups the user reviewed and accepted: relative path (as in
             `Group.relative_to`) mapped to the `fingerprint` of the copies they reviewed. An
             acceptance applies only while the group's copies still have that fingerprint.
+        opener: Optional file opener for checks that must refuse links and special files.
         on_group: Called with each group's report as soon as it is ready, for progress output.
 
     Returns:
@@ -268,7 +292,9 @@ def check_folder(
     reports = []
     for group in scan.groups:
         contents = {
-            number: read_content(copy.path, scanned_size=copy.size, scanned_mtime_ns=copy.mtime_ns)
+            number: read_content(
+                copy.path, scanned_size=copy.size, scanned_mtime_ns=copy.mtime_ns, opener=opener
+            )
             for number, copy in group.copies.items()
         }
         relative = group.relative_to(scan.root)
@@ -281,6 +307,81 @@ def check_folder(
         if on_group is not None:
             on_group(report)
     return FolderReport(scan, reports, [_same_max_rule(scan), _folders_rule(scan)])
+
+
+def accept_trusted(report: FolderReport, trust_from: Path) -> FolderReport:
+    """Accept content disagreements backed by an independent copy of the kept bytes.
+
+    Args:
+        report: The original check, including any manual reviews.
+        trust_from: Separate local folder validated by `check_trust_from`.
+
+    Returns:
+        FolderReport: Accepted groups retain all details, with red content results yellow.
+    """
+    root = report.scan.root
+    groups = []
+    for checked in report.groups:
+        path = trust_from / checked.group.relative_to(root)
+        if not _eligible_for_trust(checked, root) or not trusted_match(trust_from, path, checked):
+            groups.append(checked)
+            continue
+        results = [
+            replace(r, status=Status.YELLOW)
+            if r.rule in _CONTENT_RULES and r.status is Status.RED
+            else r
+            for r in checked.results
+        ]
+        groups.append(replace(checked, results=results, accepted=True, trusted_path=path))
+    return replace(report, groups=groups, trust_from=trust_from)
+
+
+def trusted_match(trust_from: Path, path: Path, report: GroupReport) -> bool:
+    """Verify an independent regular file at the group's plain path.
+
+    Args:
+        trust_from: Independent folder of intended versions.
+        path: The proposed evidence file.
+        report: The group and its original hashes.
+
+    Returns:
+        bool: False on any uncertainty about the file, its identity or its bytes.
+    """
+    try:
+        fileops.check_folders(path.parent)
+        fileops.check_folders(report.group.folder)
+        # A case-insensitive lookup or a Windows short name can open a different spelling.
+        folder = trust_from
+        for part in path.relative_to(trust_from).parts:
+            key = group_key(part)
+            spellings = [name for name in os.listdir(folder) if group_key(name) == key]
+            if spellings != [part]:
+                return False
+            folder /= part
+        with fileops.open_regular_file(path) as source:
+            before = os.fstat(source.fileno())
+            if before.st_nlink != 1 or before.st_size != report.group.kept.size:
+                return False
+            for copy in report.group.copies.values():
+                info = copy.path.lstat()
+                if not S_ISREG(info.st_mode) or os.path.samestat(info, before):
+                    return False
+            digest = fileops.hash_stream(source)
+            after = os.fstat(source.fileno())
+        fileops.check_folders(path.parent)
+        current = path.lstat()
+    except OSError:
+        return False
+    return (
+        digest == report.contents[report.group.max_number].sha256
+        and os.path.samestat(before, current)
+        and all(
+            info.st_nlink == 1
+            and info.st_size == before.st_size
+            and info.st_mtime_ns == before.st_mtime_ns
+            for info in (after, current)
+        )
+    )
 
 
 def fingerprint(contents: Mapping[int, FileContent]) -> str:
@@ -414,6 +515,32 @@ def format_time(mtime_ns: int) -> str:
         return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
     except (OSError, OverflowError, ValueError):
         return moment.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _eligible_for_trust(report: GroupReport, root: Path) -> bool:
+    """Require a complete, safe ladder with one strictly newest copy and a content concern.
+
+    Args:
+        report: Results after any manual review.
+        root: Scanned root for the relative path check.
+
+    Returns:
+        bool: Whether independent bytes could settle the group's remaining concerns.
+    """
+    if report.accepted or not report.has_accept_entry(root):
+        return False
+    status = {r.rule: r.status for r in report.results}
+    if any(status[n] is not Status.GREEN for n in (2, 6, 9)):
+        return False
+    if not any(status[n] >= Status.YELLOW for n in _CONTENT_RULES):
+        return False
+    # Rule 6 allows equal timestamps for identical bytes. Require strict ordering here.
+    kept = report.group.kept
+    return all(
+        c.mtime_ns is not None and kept.mtime_ns is not None and c.mtime_ns < kept.mtime_ns
+        for c in report.group.copies.values()
+        if c != kept
+    )
 
 
 def _escape_line_ends(text: str) -> str:
@@ -636,8 +763,38 @@ def _newest_largest_rule(
     return RuleResult(7, Status.GREEN, f"newest {copy_label(newest_number)} is also the largest")
 
 
-def _lost_lines_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
-    """Rule 8: every non-blank line of the other copies also appears in the kept copy.
+def _content_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
+    """Rule 8: compare text by line and other nonempty content by hash.
+
+    Args:
+        kept: The kept copy's number.
+        contents: What reading each copy gave, keyed by copy number.
+
+    Returns:
+        RuleResult: A warning for lost lines or differences we cannot compare as text.
+    """
+    lines = _lost_lines(kept, contents)
+    latest = contents[kept]
+    different = [
+        copy_label(n)
+        for n, other in contents.items()
+        if other.sha256 != latest.sha256
+        and "empty" not in (latest.kind, other.kind)
+        and (latest.kind != "text" or other.kind != "text")
+    ]
+    if not different:
+        return lines
+    kind = "binary" if any(c.kind == "binary" for c in contents.values()) else "oversized"
+    detail = f"{kind} content differs between ({kept}) and {', '.join(different)}"
+    if lines.status is Status.YELLOW:
+        detail = _with_note(lines.detail, detail)
+    else:
+        detail = _with_note(detail, _too_large(contents))
+    return RuleResult(8, Status.YELLOW, detail)
+
+
+def _lost_lines(kept: int, contents: dict[int, FileContent]) -> RuleResult:
+    """Check that every non-blank line of the other text copies appears in the kept copy.
 
     Lines are compared exactly, so a line that was edited in the kept copy counts as lost. Lines
     are counted, not only listed: a line that another copy repeats more often than the kept

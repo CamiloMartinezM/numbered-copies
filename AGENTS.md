@@ -8,7 +8,8 @@ Instructions for anyone, human or coding agent, who changes this repository.
 
 - `src/numbered_copies/files.py`: folder walking (`find_files`, `find_dirs`, `format_size_bytes`).
 - `src/numbered_copies/copies.py`: copy-name parsing, groups, and file content.
-- `src/numbered_copies/rules.py`: the ten rules, group and folder reports, accept files.
+- `src/numbered_copies/rules.py`: the ten rules, group and folder reports, accept files and trusted copies.
+- `src/numbered_copies/fileops.py`: shared folder checks, regular-file reads and disk flushes.
 - `src/numbered_copies/cleanup.py`: cleanup plan, backups, manifest.
 - `src/numbered_copies/compare.py`: local vault comparison and recovery of reviewed notes.
 - `src/numbered_copies/cli.py`: the `scan`, `check`, `clean`, and `compare` commands (cyclopts and rich).

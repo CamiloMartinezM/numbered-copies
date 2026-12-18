@@ -10,7 +10,7 @@ from typing import BinaryIO
 
 import pytest
 
-from numbered_copies import cleanup
+from numbered_copies import cleanup, fileops
 from numbered_copies.cli import app
 from tests.helpers import before_first_call, deny_path, make_folder_link
 
@@ -213,7 +213,7 @@ def test_incomplete_listing_or_unreadable_note_blocks_restore(
         assert "mirror only" not in out
         assert "no mirror group" not in out
         assert _apply(vault, mirror, backup) == 2
-    real_open = cleanup.open_regular_file
+    real_open = fileops.open_regular_file
     unreadable = [vault / "Note.md", mirror / "note.md"][side]
 
     def deny_read(path: Path) -> BinaryIO:
@@ -232,7 +232,7 @@ def test_incomplete_listing_or_unreadable_note_blocks_restore(
             raise PermissionError(str(path))
         return real_open(path)
 
-    monkeypatch.setattr(cleanup, "open_regular_file", deny_read)
+    monkeypatch.setattr(fileops, "open_regular_file", deny_read)
     assert _compare(vault, mirror) == 1
     assert _apply(vault, mirror, backup) == 2
     assert not backup.exists()

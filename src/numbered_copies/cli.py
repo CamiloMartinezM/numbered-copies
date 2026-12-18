@@ -26,7 +26,7 @@ from rich.prompt import Confirm
 from rich.table import Table
 from rich.text import Text
 
-from numbered_copies import __version__
+from numbered_copies import __version__, fileops
 from numbered_copies.cleanup import (
     CleanupRefusedError,
     CleanupStoppedError,
@@ -34,6 +34,7 @@ from numbered_copies.cleanup import (
     PlannedGroup,
     apply_cleanup,
     check_backup_dir,
+    check_trust_from,
     default_backup_dir,
     needs_include_warned,
     plan_cleanup,
@@ -47,6 +48,7 @@ from numbered_copies.rules import (
     FolderReport,
     GroupReport,
     Status,
+    accept_trusted,
     check_folder,
     copy_label,
     flagged_report,
@@ -91,6 +93,7 @@ _PATH_LIST_LIMIT = 20
 _ExistingFolder = Annotated[
     Path, Parameter(validator=validators.Path(exists=True, file_okay=False, dir_okay=True))
 ]
+_TrustFrom = Annotated[Path | None, Parameter(metavar="FOLDER")]
 # One value per flag, so a folder argument after the option is never taken as a pattern.
 _ExcludeDirs = Annotated[list[str] | None, Parameter(name="--exclude-dir", consume_multiple=False)]
 
@@ -132,6 +135,7 @@ def check(
     *,
     exclude_dir: _ExcludeDirs = None,
     accept: Path | None = None,
+    trust_from: _TrustFrom = None,
     json_path: Annotated[Path | None, Parameter(name="--json")] = None,
     write_flagged_to: Annotated[Path | None, Parameter(name="--write-flagged")] = None,
     diff: bool = False,
@@ -154,6 +158,10 @@ def check(
         accept: Accept file from --write-flagged with the entries of reviewed groups
             uncommented; their red results for rules 2 to 7 count as yellow while their copies
             are unchanged.
+        trust_from: Independent local folder of intended versions. Accept content differences
+            on a complete ladder when the same relative plain file matches the strictly
+            newest kept copy by SHA-256.
+            Pause sync. Keep reports outside this read-only tree.
         json_path: Write metadata for every copy and SHA-256 for each checked file as JSON.
         write_flagged_to: List flagged groups with reasons and commented-out accept entries.
             Groups that fail rule 9 or have a line separator in their relative path get no entry.
@@ -166,18 +174,21 @@ def check(
             cannot be written).
     """
     root = Path(os.path.abspath(folder))
-    accepted = _read_accept(accept)
+    trust_from = trust_from.absolute() if trust_from else None
+    accepted = _check_inputs(folder, accept, trust_from)
     if accepted is None:
         return 2
-    outputs = _check_outputs({"--json": json_path, "--write-flagged": write_flagged_to}, accept)
+    outputs = _check_outputs(
+        {"--json": json_path, "--write-flagged": write_flagged_to}, accept, trust_from
+    )
     if outputs is None:
         return 2
-    report = _check(root, exclude_dir, accepted)
+    report = _check(root, exclude_dir, accepted, trust_from)
     _print_report(report, diff=diff, include_warned=False)
     if json_path is not None:
         try:
             text = json.dumps(_report_json(report), indent=2, ensure_ascii=False)
-            _write_report(json_path, text, outputs["--json"])
+            _write_report(json_path, text, outputs["--json"], trust_from)
         except (OSError, ValueError) as error:
             _print_write_error("--json", json_path, error)
             return 2
@@ -186,7 +197,7 @@ def check(
     if write_flagged_to is not None:
         try:
             text, count, rule_9 = flagged_report(report)
-            _write_report(write_flagged_to, text, outputs["--write-flagged"])
+            _write_report(write_flagged_to, text, outputs["--write-flagged"], trust_from)
         except (OSError, ValueError) as error:
             _print_write_error("--write-flagged", write_flagged_to, error)
             return 2
@@ -214,6 +225,7 @@ def clean(
     *,
     exclude_dir: _ExcludeDirs = None,
     accept: Path | None = None,
+    trust_from: _TrustFrom = None,
     skip_flagged: bool = False,
     include_warned: bool = False,
     apply: bool = False,
@@ -247,6 +259,10 @@ def clean(
             for more.
         accept: Accept file from --write-flagged with the entries of reviewed groups
             uncommented; those groups are cleaned despite red results for rules 2 to 7.
+        trust_from: Independent local folder of intended versions. Accept content differences
+            on a complete ladder when the same relative plain file matches the strictly
+            newest kept copy by SHA-256.
+            Pause sync. Keep backups outside this read-only tree.
         skip_flagged: Clean the groups that are not flagged and leave flagged ones untouched.
         include_warned: Also clean warned (yellow) groups that were not accepted, and accepted
             groups inside numbered folders.
@@ -263,10 +279,11 @@ def clean(
             3 when the run stopped part-way, 130 when interrupted with Ctrl+C.
     """
     root = Path(os.path.abspath(folder))
-    accepted = _read_accept(accept)
+    trust_from = trust_from.absolute() if trust_from else None
+    accepted = _check_inputs(folder, accept, trust_from, backup_dir)
     if accepted is None:
         return 2
-    report = _check(root, exclude_dir, accepted)
+    report = _check(root, exclude_dir, accepted, trust_from)
     _print_report(report, diff=False, include_warned=include_warned)
     incomplete = bool(report.scan.unreadable_dirs)
     if apply and incomplete:
@@ -302,6 +319,8 @@ def clean(
             if backup_dir is not None
             else default_backup_dir(root, datetime.now(tz=UTC).astimezone())
         )
+        if trust_from is not None:
+            check_trust_from(root, trust_from, backup)
         check_backup_dir(root, backup)
     except CleanupRefusedError as error:
         _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
@@ -438,16 +457,28 @@ def _confirm(question: str) -> bool:
         return False
 
 
-def _read_accept(accept: Path | None) -> dict[str, str] | None:
-    """Read the accept file, printing why when it is malformed or cannot be read.
+def _check_inputs(
+    folder: Path, accept: Path | None, trust_from: Path | None, backup_dir: Path | None = None
+) -> dict[str, str] | None:
+    """Validate the independent tree and read any manual acceptances before scanning.
 
     Args:
+        folder: Scanned folder as given, before collapsing any linked ancestors.
         accept: The accept file, or None.
+        trust_from: Absolute path of the independent tree, if present.
+        backup_dir: User-specified backup path, if present.
 
     Returns:
-        dict[str, str] | None: Accepted groups (empty without a file), or None when the file
-            is malformed or cannot be read.
+        dict[str, str] | None: Manual acceptances or None on refusal.
     """
+    if trust_from is not None:
+        try:
+            check_trust_from(
+                folder.absolute(), trust_from, backup_dir.absolute() if backup_dir else None
+            )
+        except CleanupRefusedError as error:
+            _console.print(Text(str(error)))
+            return None
     if accept is None:
         return {}
     try:
@@ -478,13 +509,14 @@ def _print_write_error(option: str, path: Path, error: OSError | ValueError) -> 
 
 
 def _check_outputs(
-    paths: dict[str, Path | None], accept: Path | None
+    paths: dict[str, Path | None], accept: Path | None, trust_from: Path | None
 ) -> dict[str, os.stat_result | None] | None:
     """Check all destinations and their aliases before scanning or writing either report.
 
     Args:
         paths: Output option names and the paths supplied for them.
         accept: The input file to protect, if present.
+        trust_from: Independent tree to protect, if supplied.
 
     Returns:
         dict[str, os.stat_result | None] | None: The original file information for each
@@ -497,6 +529,8 @@ def _check_outputs(
         if path is None:
             continue
         try:
+            if trust_from is not None:
+                _protect_trusted_tree(path.absolute(), trust_from)
             if not S_ISDIR(path.parent.stat().st_mode):
                 raise ValueError("its parent is not a folder")
             try:
@@ -559,19 +593,47 @@ def _check_previous_report(option: str, path: Path) -> None:
             raise ValueError("refusing to overwrite a flagged report with uncommented entries")
 
 
-def _write_report(path: Path, text: str, previous: os.stat_result | None) -> None:
+def _protect_trusted_tree(path: Path, trust_from: Path) -> None:
+    """Keep reports outside the trusted folder, including aliases to existing files.
+
+    Args:
+        path: Absolute report destination.
+        trust_from: The read-only trusted tree.
+
+    Raises:
+        ValueError: If a destination overlaps or could refer to a trusted file.
+        OSError: If an ancestor is linked or cannot be checked.
+    """
+    fileops.check_folders(trust_from)
+    fileops.check_folders(path.parent)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("expected an unlinked regular report file with --trust-from")
+    fileops.require_separate(path, trust_from)
+
+
+def _write_report(
+    path: Path, text: str, previous: os.stat_result | None, trust_from: Path | None
+) -> None:
     """Create a report exclusively or update the unchanged file checked before the scan.
 
     Args:
         path: Validated output path.
         text: Complete contents to write.
         previous: Pre-scan file information, or None if the name was free.
+        trust_from: Independent tree to protect again after the scan.
 
     Raises:
         OSError: If opening, writing or truncating the report fails.
         ValueError: If the destination changed or the report cannot be encoded.
     """
     data = text.replace("\n", os.linesep).encode("utf-8")
+    if trust_from is not None:
+        _protect_trusted_tree(path.absolute(), trust_from)
     if previous is None:
         with path.open("xb") as output:
             output.write(data)
@@ -580,6 +642,7 @@ def _write_report(path: Path, text: str, previous: os.stat_result | None) -> Non
         current = os.fstat(existing.fileno())
         if (
             not os.path.samestat(previous, current)
+            or (trust_from is not None and current.st_nlink != 1)
             or previous.st_size != current.st_size
             or previous.st_mtime_ns != current.st_mtime_ns
         ):
@@ -588,7 +651,9 @@ def _write_report(path: Path, text: str, previous: os.stat_result | None) -> Non
         existing.truncate()
 
 
-def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) -> FolderReport:
+def _check(
+    root: Path, exclude_dir: list[str] | None, accepted: dict[str, str], trust_from: Path | None
+) -> FolderReport:
     """Scan `root`, read every copy with a progress bar, and evaluate the rules.
 
     Accepted paths that match no group, accepted groups that fail rule 9 (which cannot be
@@ -598,6 +663,7 @@ def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) 
         root: Absolute folder to check.
         exclude_dir: Folder-name patterns to skip.
         accepted: Accepted groups, relative path mapped to the reviewed fingerprint.
+        trust_from: Optional independent local tree, separate from the scan.
 
     Returns:
         FolderReport: The report.
@@ -606,7 +672,10 @@ def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) 
     with Progress(console=_console, transient=True) as progress:
         task = progress.add_task("Reading copies", total=len(result.groups))
         report = check_folder(
-            result, accepted=accepted, on_group=lambda _report: progress.advance(task)
+            result,
+            accepted=accepted,
+            opener=fileops.open_regular_file if trust_from else None,
+            on_group=lambda _report: progress.advance(task),
         )
     groups = {g.group.relative_to(root): g for g in report.groups}
     unknown = sorted(path for path in accepted if path not in groups)
@@ -640,10 +709,10 @@ def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) 
         )
     if stale:
         _console.print(
-            f"[yellow]{len(stale)} accepted group(s) changed since the review and are not "
-            "accepted:[/] " + ", ".join(escape(path) for path in stale)
+            f"[yellow]{len(stale)} group(s) changed since the review. "
+            "Ignoring their --accept entries:[/] " + ", ".join(escape(path) for path in stale)
         )
-    return report
+    return accept_trusted(report, trust_from) if trust_from is not None else report
 
 
 def _print_scan_summary(result: ScanResult) -> None:
@@ -760,6 +829,11 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
         _console.print(_group_table(f"Flagged groups ({len(flagged)})", flagged, root))
     if warned:
         _console.print(_group_table(f"Warned groups ({len(warned)})", warned, root))
+        for checked in warned:
+            if checked.trusted_path is not None:
+                name = checked.group.relative_to(root)
+                reason = f"kept SHA-256 matches {checked.trusted_path}"
+                _console.print(Text(f"Automatically accepted {name}: {reason}"))
     if diff:
         for group_report in flagged + warned:
             _print_diffs(group_report, root)
@@ -990,6 +1064,7 @@ def _report_json(report: FolderReport) -> dict[str, object]:
                 "group": g.group.relative_to(root),
                 "verdict": g.verdict.name.lower(),
                 "accepted": g.accepted,
+                "acceptance": g.acceptance,
                 "kept": g.group.max_number,
                 "copies": [_copy_json(g, copy) for copy in g.group.all_copies],
                 "results": [

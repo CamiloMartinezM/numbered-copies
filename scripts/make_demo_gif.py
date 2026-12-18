@@ -491,7 +491,7 @@ def timeline(
         WHOLE_VIEW,
         2600,
         marks=tuple(Mark(group, "amber") for group in groups),
-        caption="Each plain file and its copies form a group:\n"
+        caption="Each plain file and its copies form a group\n"
         "name.ext, name (1).ext, name (2).ext …",
     )
     thesis = groups[2]
@@ -512,8 +512,7 @@ def timeline(
             Mark(cell_box(before, "thesis (2).tex", "date"), "blue", "newest", "right"),
             Mark(cell_box(before, "thesis (1).tex", "size"), "red", "largest", "left"),
         ),
-        caption="thesis (2).tex is the newest, yet (1) is larger:\n"
-        "keeping only (2) could lose work",
+        caption="Copy 2 is newer, but copy 1 is larger.\nKeeping only copy 2 could lose work.",
     )
 
     caption = "numbered-copies check reads every copy and tests ten rules"
@@ -538,8 +537,20 @@ def timeline(
             Mark(check.box(larger_row, larger_column + 2, larger_row, larger_column + 14), "red"),
             Mark(check.box(kept_row - 1, kept_column, kept_row - 1, kept_column + 12), "amber"),
         ),
-        caption="thesis.tex is flagged red: the kept copy (2) is smaller\n"
-        "than (1), in bytes and in characters",
+        caption="The thesis is flagged red because copy 2 has\n"
+        "fewer bytes and characters than copy 1.",
+    )
+    warned, _column = check.find("Warned groups")
+    bottom, end = check.find("┘", warned)
+    budget = check.box(warned, 0, bottom, end + 1)
+    yield Shot(
+        check.scene,
+        fit(budget, check.scene),
+        2900,
+        move_ms=600,
+        marks=(Mark(budget, "amber"),),
+        caption="The spreadsheets differ. Size and date alone\n"
+        "can't tell you which version to keep.",
     )
     verdict_row, _column = check.find("Verdict:")
     _row, verdict_end = check.find("clear groups.", verdict_row)
@@ -550,7 +561,7 @@ def timeline(
         2600,
         move_ms=600,
         marks=(Mark(verdict, "red"),),
-        caption="Review flagged groups before cleanup. check only reads the files.",
+        caption="Only the meeting notes are clear for cleanup.",
     )
 
     yield from _typing(CLEAN_COMMAND, "clean leaves the flagged group out with --skip-flagged")
@@ -568,7 +579,7 @@ def timeline(
         caption="It keeps the highest copy of each clear group\n"
         "under the plain name and moves the rest to originals/",
     )
-    done_row, _column = clean.find("groups cleaned")
+    done_row, _column = clean.find("1 group cleaned")
     _row, backups_end = clean.find(SHOWN_BACKUPS, done_row)
     result = clean.box(done_row, 0, done_row + 1, backups_end + len(SHOWN_BACKUPS))
     yield Shot(
@@ -577,7 +588,7 @@ def timeline(
         2800,
         move_ms=600,
         marks=(Mark(result, "green"),),
-        caption="Every copy is backed up first, with a manifest of hashes",
+        caption="Every copy of the meeting notes was backed up first.",
     )
 
     cleaned = draw_folder(after)
@@ -588,11 +599,11 @@ def timeline(
         move_ms=360,
         fade=True,
         marks=(
-            Mark(row_box(after, "budget.xlsx"), "green", "kept (1)", "right"),
+            Mark(row_box(after, "budget.xlsx", "budget (1).xlsx"), "amber", "warned", "right"),
             Mark(row_box(after, "meeting-notes.md"), "green", "kept (3)", "right"),
             Mark(row_box(after, "thesis.tex", "thesis (2).tex"), "red", "flagged", "right"),
         ),
-        caption="Two groups cleaned. thesis.tex waits for your review",
+        caption="The notes are cleaned up. The budget and thesis\nare still there for review.",
     )
 
 

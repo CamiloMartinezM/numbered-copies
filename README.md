@@ -18,13 +18,14 @@
   <a href="#usage">Usage</a> ·
   <a href="#comparing-a-vault-with-a-mirror">Compare a vault</a> ·
   <a href="#rules">Rules</a> ·
+  <a href="#using-a-trusted-local-copy">Trusted copies</a> ·
   <a href="#reviewing-flagged-groups">Reviewing flagged groups</a> ·
   <a href="#cleanup">Cleanup</a> ·
   <a href="#development">Development</a>
 </p>
 
 <p align="center">
-  <img src="docs/demo.gif" alt="A synced folder holds thesis.tex, thesis (1).tex and thesis (2).tex: copy 2 is the newest, but copy 1 is larger. numbered-copies check flags that group red; clean moves the older copies of the two clear groups into the backup folder and leaves thesis.tex for review.">
+  <img src="docs/demo.gif" alt="The check flags a shorter thesis revision and warns about two differing budget spreadsheets. Cleanup backs up the meeting notes and keeps copy 3 under the plain name. The thesis and budget stay untouched for review.">
 </p>
 
 Sync clients sometimes leave several versions of one file side by side: `notes.md`, `notes (1).md`, `notes (2).md`. The highest number is usually the latest version, but not always: in the animation above, `thesis (2).tex` is the newest copy and still smaller than `thesis (1).tex`. `numbered-copies` finds these groups in any folder (a synced drive, a notes folder, a downloads folder), checks each one against ten rules, and keeps the highest-numbered copy under the plain name only where the check finds nothing wrong, after backing up every copy.
@@ -34,7 +35,7 @@ Sync clients sometimes leave several versions of one file side by side: `notes.m
 - **Every group in a folder tree.** A plain file and its copies form a group, compared ignoring case, so `Notes.md` and `notes (1).md` belong together, and `archive (1).tar.gz` is a copy of `archive.tar.gz`.
 - **Ten cleanup rules.** `check` compares the copies' sizes, characters, modification times and lines, and shows each rule as green, yellow or red.
 - **Dry run by default.** With `--apply`, cleanup saves a verified snapshot of every copy, then moves older originals into a separate folder so late edits survive too.
-- **Doubtful groups wait for you.** A flagged group stays as it is until you review it (`check --diff`) and accept it (`--accept`).
+- **Review before cleanup.** Inspect flagged groups with `check --diff` and approve reviewed copies with `--accept`. If you have an independent local copy of the intended version, `--trust-from` can accept matching content automatically.
 - **Handles renumbering.** It moves older copies from the highest number down and finds the kept copy by its hash when the sync client renumbers the files.
 - **Read-only by default.** `scan` reads metadata. `check` reads the copies and only writes reports you request with `--json` or `--write-flagged`.
 - **Find possible reverts.** Before cleanup, `compare` checks vault notes against the mirror's numbered copies. You can restore individual notes after review.
@@ -160,11 +161,13 @@ A group is **clear** with no yellow or red result, **warned** with yellow but no
 | 5 | `(max)` has at least as many characters as every other copy | red |
 | 6 | `(max)` is the newest copy | red; yellow when it shares its time with a copy of different content |
 | 7 | The newest copy is the largest | red; when copies with different content share the newest time, red if every one of them is smaller than the largest copy, yellow otherwise |
-| 8 | No line of another copy is missing from `(max)` | yellow |
+| 8 | No missing lines or differing binary or oversized content | yellow |
 | 9 | Safe to act on: every copy readable and unchanged during the check, `(max)` not empty, no nested copies (`a (1) (1).md`, or `a (2) (1).md` next to `a.md` even without `a (2).md`), no two files for one copy number (`a (1).md` and `A (1).md` on a case-sensitive file system) | red, never acceptable |
 | 10 | Every folder was listed and none is named like a numbered copy | yellow (numbered folders are reported and never renamed or merged, and each group inside one is warned) |
 
-Rules 4, 5 and 8 apply only to files that decode as UTF-8 text (up to 64 MiB, and without a NUL byte, which marks a file as binary) and show n/a otherwise, for example for PDFs; when `(max)` is text and the plain file (rule 4) or another copy (rule 5) is binary, or the other way round, those rules are red. These rules compare only text and binary copies: an empty copy and a copy above 64 MiB (too large to compare) are left out, neither makes these rules red or yellow, and their detail names the copies that were too large, and the empty ones too when no comparison is left. Characters are Unicode code points; lines are compared exactly, ignoring blank lines, so an edited line counts as missing, and they are counted, so a line that another copy has twice and `(max)` once (`---`, a code fence, `- [ ] todo`) is missing once. Order does not matter: a moved line is not missing.
+Rules 4 and 5 count Unicode code points in UTF-8 text up to 64 MiB. A NUL byte or invalid UTF-8 makes a file binary. A change between text and binary in either direction is red. Empty and oversized copies are left out of the character counts.
+
+Rule 8 compares nonblank lines exactly, including repeated lines. An edited line counts as missing, a moved line is preserved, and two occurrences reduced to one count as one loss. If either file in a comparison with `(max)` is binary or exceeds 64 MiB, rule 8 warns when their SHA-256 hashes differ, even at the same size. Identical bytes add no warning. Rule 8 skips empty files. An empty kept copy still fails rule 9.
 
 A copy whose size or modification time differs from the scan's, or that changes while it is read (a sync client still downloading, an editor saving), *changed during the check*: rule 9 names it, rules 3 to 8 show n/a for that group, and the group cannot be accepted. Run `check` again once the files are stable.
 
@@ -173,6 +176,22 @@ A folder counts as numbered if its whole name ends in ` (N)` for a positive numb
 Rule 10 also gives each group inside a numbered folder below the scanned folder, at any depth, a yellow result that names that folder, so `clean` leaves such a group alone unless you pass `--include-warned`, even when you accepted it: an acceptance covers a group's red results, not the folder it lies in. The scanned folder itself does not count, even if its name looks numbered. Rule 10's counts add the folder's own result to one result for each such group.
 
 The verdict is red when any group is flagged, yellow when a group is warned or rule 1 or 10 fails, and green otherwise. An incomplete scan blocks cleanup regardless of the verdict. After a complete scan, a yellow verdict suggests `--include-warned` only when warned groups exist that cleanup would leave out. When only rule 1 or 10 is yellow, it names the folder rule.
+
+## Using a trusted local copy
+
+Use `--trust-from FOLDER` only if you have a separate local tree that you know contains the intended versions. **Pause sync and close editors first.** A hash proves that two files have the same bytes. Only you can establish that the source is independent and current. A copy made from the damaged tree can repeat the same mistake.
+
+```sh
+numbered-copies check ~/Sync --trust-from ~/KnownGood --json report.json
+numbered-copies clean ~/Sync --trust-from ~/KnownGood
+numbered-copies clean ~/Sync --trust-from ~/KnownGood --apply
+```
+
+For `notes/a.md`, `notes/a (1).md` and `notes/a (2).md`, the tool compares `~/KnownGood/notes/a.md` with copy 2. A match with an older copy alone proves nothing about copy 2. Repeat the option on each command. The tool reads the source locally and never writes to it.
+
+- Use separate, non-overlapping roots and keep reports and backups outside the trusted tree. Linked roots and ancestors are refused. Each relative name must match exactly and unambiguously. Missing, unreadable, linked, multiply linked or differing files leave the ordinary verdict in place.
+- The ladder must be complete and unambiguous. The kept copy must be strictly newer than every other copy. A match can accept differences under rules 3, 4, 5, 7 and 8. Rule 9 and the restriction on line separators in relative paths still apply.
+- An accepted group stays yellow so you can see the differences. Both commands explain the SHA-256 match. Cleanup includes the group by default unless it lies inside a numbered folder, which still requires `--include-warned`. An incomplete scan always blocks `--apply`. A valid `--accept` review takes precedence.
 
 ## Reviewing flagged groups
 
@@ -214,7 +233,7 @@ For each group, cleanup takes these steps.
 
 1. Check size, modification time and SHA-256 for each copy. Check for obstacles such as locks or an occupied plain name. Windows checks for read-only files and for programs that deny delete access. Linux and macOS require write and search permission on the group's folder.
 2. Save every copy, including the kept copy, under `files/`. Create each snapshot exclusively, flush it, verify its hash and record the verified backups in the journal.
-3. After the journal flush, check all copies again and list the folder. A change or an extra file skips the group. Links count even if they point to directories or missing targets. A numbered folder alone does not count.
+3. After the journal flush, check all copies again and list the folder. For an automatic acceptance, recheck the trusted file and rebuild the ladder before the first move. A change, lost match or extra file skips the group. Links count even if they point to directories or missing targets. A numbered folder alone does not count.
 4. Move the other files into `originals/` from the highest number down to the plain file. Check each file immediately before the move, record the move, then verify the moved file. A mismatch stops the run before the next change. Keep both versions for comparison.
 5. Find the kept copy by hash, even if a sync client has renumbered it, and give it the plain name. Record the rename and verify that the plain file holds the kept copy's contents and no other file in the group remains.
 
@@ -224,11 +243,13 @@ Each move and rename requires an atomic operation that refuses an occupied desti
 |---|---|
 | 0 | Cleanup finished or a dry run completed with a full scan |
 | 1 | Partial dry run, cancellation or a skipped group |
-| 2 | Refused because of an incomplete scan with `--apply`, a flagged group, an unusable accept file or an unusable backup folder |
+| 2 | Refused because of an incomplete scan with `--apply`, a flagged group, an unusable accept file, an invalid trusted tree or an unusable backup folder |
 | 3 | Stopped part-way, including a manifest or journal write failure after a group started |
 | 130 | Interrupted with Ctrl+C |
 
 ### What is recorded when
+
+Each group in `check --json` and each `plan` entry in `manifest.json` has an `acceptance` field. An automatic acceptance records `"method": "trust-from"`, the absolute evidence `path` and the full `sha256`. A manual review records `"method": "accept"`. Other groups have `null`. The plan records the decision made before backup. Check the outcomes and journal to see what actually moved.
 
 - `manifest.json` starts with the entire `plan` before cleanup touches any group. Each copy has a source `path`, a snapshot `backup`, size, modification time (`mtime_ns`) and SHA-256. The ordered `move` list pairs each older file's `from` path with its `to` path under `originals/`. The group also lists the kept copy and its new plain name (`target`). Cleanup saves the first outcome immediately and all outcomes in `groups` when the run finishes or stops.
 - `journal.jsonl` records one group action per line. The `backup` lines identify verified snapshots with their paths, sizes, times and hashes. Cleanup flushes them together before moving any file in the group. Each successful `move` gets its own `from` and `to` record immediately, even if verification then fails. A `rename` or `renamed by sync client` line gives the kept copy's old and new names and expected hash.
