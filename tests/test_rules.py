@@ -317,19 +317,24 @@ def test_same_number_in_both_compound_spellings_is_red(tmp_path: Path) -> None:
     assert report.verdict is Status.RED
 
 
-def test_binary_files_mark_text_rules_na(tmp_path: Path) -> None:
-    """Rules 4, 5 and 8 do not apply to files that are not UTF-8 text."""
+def test_binary_files_warn_even_when_the_kept_copy_is_larger(tmp_path: Path) -> None:
+    """Character counts do not apply, but the bytes differ."""
     _ladder(tmp_path, "p.pdf", {0: (b"%PDF\xff\x00", 0), 1: (b"%PDF\xff\x00\x01", 10)})
 
     report = _evaluate(_group(tmp_path, "p.pdf"))
 
-    assert [_status(report, rule) for rule in (4, 5, 8)] == [Status.NA] * 3
-    assert report.verdict is Status.GREEN
+    assert [_status(report, rule) for rule in (4, 5)] == [Status.NA] * 2
+    assert _status(report, 8) is report.verdict is Status.YELLOW
+    assert "binary" in _detail(report, 8)
 
 
-def test_nul_padded_copies_are_binary_so_text_rules_are_na(tmp_path: Path) -> None:
-    """Copies of NUL bytes are binary: rules 4, 5 and 8 do not compare them as text."""
-    _ladder(tmp_path, "blob.bin", {0: (bytes(16), 0), 1: (bytes(32), 10)})
+@pytest.mark.parametrize("limit", [4, 100])
+def test_identical_uncompared_bytes_add_no_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    """Neither binary nor oversized files need a warning when all the hashes agree."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", limit)
+    _ladder(tmp_path, "blob.bin", {0: (bytes(16), 0), 1: (bytes(16), 10)})
 
     report = _evaluate(_group(tmp_path, "blob.bin"))
 
@@ -393,7 +398,7 @@ def test_empty_plain_file_next_to_text_is_named_in_the_na_details(tmp_path: Path
     assert [_detail(report, rule) for rule in (4, 5, 8)] == ["plain empty"] * 3
 
 
-def test_too_large_kept_copy_is_not_binary_for_rules_4_5_and_8(
+def test_too_large_kept_copy_warns_without_a_kind_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A text log whose newest copy grew past the size limit is not compared, and not red."""
@@ -402,10 +407,11 @@ def test_too_large_kept_copy_is_not_binary_for_rules_4_5_and_8(
 
     report = _evaluate(_group(tmp_path, "log.txt"))
 
-    for rule in (4, 5, 8):
+    for rule in (4, 5):
         assert _status(report, rule) is Status.NA
         assert "(1) too large to compare" in _detail(report, rule)
-    assert report.verdict is Status.GREEN
+    assert _status(report, 8) is report.verdict is Status.YELLOW
+    assert "(1) too large to compare" in _detail(report, 8)
 
 
 def test_too_large_middle_copy_is_named_while_the_rest_is_compared(
@@ -419,9 +425,23 @@ def test_too_large_middle_copy_is_named_while_the_rest_is_compared(
 
     assert _status(report, 4) is Status.GREEN
     assert "too large" not in _detail(report, 4)
-    for rule in (5, 8):
-        assert _status(report, rule) is Status.GREEN
-        assert "(1) too large to compare" in _detail(report, rule)
+    assert _status(report, 5) is Status.GREEN
+    assert _status(report, 8) is Status.YELLOW
+    assert "(1) too large to compare" in _detail(report, 5)
+    assert "(1) too large to compare" in _detail(report, 8)
+    assert report.verdict is Status.RED
+
+
+def test_rule_8_keeps_line_loss_counts_alongside_uncompared_differences(tmp_path: Path) -> None:
+    """Both the missing lines and a differing binary copy matter in a mixed group."""
+    _ladder(tmp_path, "a.md", {0: ("a\nb\n", 0), 1: (b"\x00", 10), 2: ("c\n", 20)})
+
+    report = _evaluate(_group(tmp_path))
+
+    assert _status(report, 5) is Status.RED
+    assert _status(report, 8) is Status.YELLOW
+    assert "2 lines of other copies not in (2) (plain: 2)" in _detail(report, 8)
+    assert "binary" in _detail(report, 8)
 
 
 @pytest.mark.parametrize(("plain", "kept"), [(b"\x00", "text"), ("text", b"\x00")])

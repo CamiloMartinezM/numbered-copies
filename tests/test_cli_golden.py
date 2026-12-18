@@ -70,8 +70,8 @@ def folder(tmp_path: Path) -> Path:
     Notes:
         - ``budget.md``, ``(1)`` and ``(2)``: a clear group.
         - ``docs/plan.md`` and ``(1)``: a clear group in a subfolder.
-        - ``photo.png`` and ``(1)`` to ``(3)``: a clear group of binary files (rules 4, 5 and 8
-          are n/a).
+        - ``photo.png`` and ``(1)`` to ``(3)``: a warned group of differing binary files
+          (rule 8, with rules 4 and 5 n/a).
         - ``report.txt`` and ``(1)``: a warned group (rule 8: lines of the plain file are
           missing from the kept copy).
         - ``summary.txt`` and ``(1)``: a flagged group (rule 3: the kept copy is smaller).

@@ -14,8 +14,10 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path, PurePath
+from stat import S_ISDIR
 from typing import TYPE_CHECKING, Literal
 
+from numbered_copies import fileops
 from numbered_copies.files import walk_tree
 
 if TYPE_CHECKING:
@@ -30,6 +32,7 @@ __all__ = [
     "Group",
     "ScanResult",
     "group_key",
+    "group_unchanged",
     "groups_in_folder",
     "is_numbered_folder_name",
     "parse_copy_name",
@@ -488,6 +491,29 @@ def groups_in_folder(
         for name in slot_names
     }
     return groups, [folder / name for name in lone_names if name not in grouped]
+
+
+def group_unchanged(group: Group) -> bool:
+    """Rebuild the ladder to catch new slots, collisions and nested groups before moving.
+
+    Args:
+        group: The group as checked.
+
+    Returns:
+        bool: Whether its membership, names and metadata are unchanged.
+
+    Raises:
+        OSError: If a parent is linked or the folder cannot be inspected.
+    """
+    fileops.check_folders(group.folder)
+    suffix = group.plain_path.suffix.casefold()
+    names = {
+        p.name
+        for p in group.folder.iterdir()
+        if p.suffix.casefold() == suffix and (not S_ISDIR(p.lstat().st_mode) or p.is_junction())
+    }
+    current, _ = groups_in_folder(group.folder, names, follow_symlinks=False)
+    return group in current
 
 
 def _stat_copy(path: Path, number: int, *, follow_symlinks: bool) -> CopyFile:

@@ -1,5 +1,6 @@
 """Tests for the command line, run through the real cyclopts app."""
 
+import hashlib
 import io
 import json
 import os
@@ -20,7 +21,7 @@ from numbered_copies.cli import app
 from numbered_copies.copies import ScanResult, scan_folder
 from numbered_copies.rules import check_folder, fingerprint, format_time
 from scripts.make_demo_gif import run_command
-from tests.helpers import before_first_call, deny_path, make_dangling_link
+from tests.helpers import before_first_call, deny_path, make_dangling_link, make_folder_link
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 # Local time to the minute; the seconds are exact in every time zone (offsets are whole minutes).
@@ -286,6 +287,262 @@ def test_check_exit_codes_green_yellow_red(
     assert "GREEN" in out
     assert "YELLOW" in out
     assert "RED" in out
+
+
+@pytest.mark.parametrize("limit", [2, 100])
+def test_differing_binary_or_oversized_copies_wait_for_review(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    """Same size and a newer time cannot clear differing bytes without a text comparison."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", limit)
+    plain, kept = _ladder(root, "a.bin", ["old\0", "new\0"])
+    backup = tmp_path / "backup"
+    assert _run("check", root) == 1
+    assert _run("clean", root, "--apply", "--yes", "--backup-dir", backup) == 0
+    assert plain.read_bytes() == b"old\0"
+    assert kept.exists()
+    assert not backup.exists()
+
+
+@pytest.mark.parametrize(
+    ("old", "new"), [("longer\nnote", "note"), ("old", "new"), ("old\0", "new\0")]
+)
+def test_trust_from_accepts_only_with_an_auditable_match(
+    root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+    old: str,
+    new: str,
+) -> None:
+    """Check, dry run and apply agree on which independent file backs the kept copy."""
+    trusted = tmp_path / "trusted"
+    plain, kept = _ladder(root / "sub", "a.md", [old, new])
+    (source,) = _ladder(trusted / "sub", "a.md", [new])
+    evidence = {
+        "method": "trust-from",
+        "path": str(source),
+        "sha256": hashlib.sha256(new.encode()).hexdigest(),
+    }
+    report = tmp_path / "report.json"
+    backup = tmp_path / "backup"
+    args = (root, "--trust-from", trusted)
+    assert _run("check", *args, "--json", report) == 1
+    (group,) = json.loads(report.read_bytes())["groups"]
+    assert group["accepted"] is True
+    assert group["acceptance"] == evidence
+    assert group["verdict"] == "yellow"
+    assert "SHA-256" in capsys.readouterr().out
+    assert _run("clean", *args) == 0
+    out = capsys.readouterr().out
+    assert "SHA-256" in out
+    assert str(source) in out
+    assert "For 1 group," in out
+    assert kept.exists()
+    assert _run("clean", *args, "--apply", "--yes", "--backup-dir", backup) == 0
+    (plan,) = json.loads((backup / "manifest.json").read_bytes())["plan"]
+    assert plan["acceptance"] == evidence
+    assert (backup / "originals/sub/a.md").read_bytes() == old.encode()
+    assert not kept.exists()
+    assert plain.read_bytes() == source.read_bytes() == new.encode()
+
+
+def test_manual_review_takes_precedence_over_trust(root: Path, tmp_path: Path) -> None:
+    """An explicit review remains a manual decision in both records."""
+    trusted = tmp_path / "trusted"
+    _ladder(root, "a.md", ["longer", "new"])
+    _ladder(trusted, "a.md", ["new"])
+    review = tmp_path / "review.txt"
+    report = tmp_path / "report.json"
+    backup = tmp_path / "backup"
+    assert _run("check", root, "--write-flagged", review) == 2
+    _uncomment_all(review)
+    args = (root, "--accept", review, "--trust-from", trusted)
+    assert _run("check", *args, "--json", report) == 1
+    (group,) = json.loads(report.read_bytes())["groups"]
+    assert group["accepted"] is True
+    assert group["acceptance"] == {"method": "accept"}
+    assert _run("clean", *args, "--apply", "--yes", "--backup-dir", backup) == 0
+    (plan,) = json.loads((backup / "manifest.json").read_bytes())["plan"]
+    assert plan["acceptance"] == group["acceptance"]
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "older",
+        "wrong bytes",
+        "missing",
+        "wrong spelling",
+        "unreadable",
+        "hard link",
+        "linked folder",
+        "directory",
+        pytest.param(
+            "symlink", marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink")
+        ),
+        pytest.param(
+            "fifo", marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX FIFO")
+        ),
+    ],
+)
+def test_uncertain_evidence_cannot_back_a_shorter_revision(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    """Only independent regular files at the relative plain path can authorize cleanup."""
+    trusted = tmp_path / "trusted"
+    plain, kept = _ladder(root / "sub", "a.md", ["longer", "new"])
+    (source,) = _ladder(trusted / "sub", "a.md", ["new"])
+    if problem == "older":
+        source.write_bytes(plain.read_bytes())
+    elif problem == "wrong bytes":
+        source.write_bytes(b"bad")
+    elif problem == "missing":
+        source.rename(trusted / "a.md")
+    elif problem == "wrong spelling":
+        source.unlink()
+        (source.parent / "A.md").write_bytes(b"new")
+    elif problem == "unreadable":
+        deny_path(monkeypatch, "lstat", source)
+    elif problem == "hard link":
+        source.unlink()
+        source.hardlink_to(kept)
+    elif problem == "linked folder":
+        target = source.parent.rename(tmp_path / "other")
+        make_folder_link(source.parent, target)
+    elif problem == "directory":
+        source.unlink()
+        source.mkdir()
+    elif problem == "symlink":
+        target = source.rename(tmp_path / "other.md")
+        source.symlink_to(target)
+    elif problem == "fifo" and sys.platform != "win32":
+        source.unlink()
+        os.mkfifo(source)
+
+    backup = tmp_path / "backup"
+    assert (
+        _run("clean", root, "--trust-from", trusted, "--apply", "--yes", "--backup-dir", backup)
+        == 2
+    )
+    assert plain.read_bytes() == b"longer"
+    assert kept.exists()
+    assert not backup.exists()
+
+
+@pytest.mark.parametrize(
+    "problem", ["gap", "tie", "identical tie", "older", "empty", "nested", "separator"]
+)
+def test_trust_cannot_waive_the_other_guards(root: Path, tmp_path: Path, problem: str) -> None:
+    """A matching hash cannot settle unsafe ladders, times, paths or rule 9 failures."""
+    trusted = tmp_path / "trusted"
+    name = "a\u2028b.md" if problem == "separator" else "a.md"
+    plain, kept = _ladder(root, name, ["longer", "" if problem == "empty" else "new"])
+    _ladder(trusted, name, [kept.read_text(encoding="utf-8")])
+    if problem == "gap":
+        kept.rename(root / "a (2).md")
+    elif problem == "tie":
+        _set_mtime(plain, kept.stat().st_mtime_ns)
+    elif problem == "identical tie":
+        other = root / "a (2).md"
+        other.write_bytes(kept.read_bytes())
+        _set_mtime(other, kept.stat().st_mtime_ns)
+    elif problem == "older":
+        _set_mtime(kept, T0 - 10**9)
+    elif problem == "nested":
+        (root / "a (1) (1).md").write_bytes(b"new")
+    report = tmp_path / "report.json"
+    assert _run("check", root, "--trust-from", trusted, "--json", report) == 2
+    assert not any(g["accepted"] for g in json.loads(report.read_bytes())["groups"])
+
+
+def test_trust_does_not_cover_numbered_folders_or_incomplete_scans(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An accepted edit still needs folder consent and a complete scan."""
+    trusted = tmp_path / "trusted"
+    plain, kept = _ladder(root / "sub (1)", "a.md", ["longer", "new"])
+    _ladder(trusted / "sub (1)", "a.md", ["new"])
+    backup = tmp_path / "backup"
+    args = ("clean", root, "--trust-from", trusted, "--apply", "--yes", "--backup-dir", backup)
+    assert _run(*args) == 0
+    assert kept.exists()
+    assert not backup.exists()
+    (root / "hidden").mkdir()
+    with monkeypatch.context() as patch:
+        _make_unlistable(patch, root / "hidden")
+        assert _run(*args, "--include-warned", "--skip-flagged") == 2
+        assert not backup.exists()
+    assert _run(*args, "--include-warned") == 0
+    assert plain.read_bytes() == b"new"
+    assert not kept.exists()
+
+
+@pytest.mark.parametrize("change", ["bytes", "alias", "nested"])
+def test_trust_rechecked_after_backup_before_any_move(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """Losing evidence or eligibility during backup skips the entire group."""
+    trusted = tmp_path / "trusted"
+    plain, kept = _ladder(root, "a.md", ["longer", "new"])
+    (source,) = _ladder(trusted, "a.md", ["new"])
+    backup = tmp_path / "backup"
+
+    def invalidate() -> None:
+        """Invalidate the decision after both snapshots have been verified."""
+        assert (backup / "files/a.md").exists()
+        if change == "alias":
+            source.unlink()
+            source.hardlink_to(kept)
+        elif change == "nested":
+            (root / "a (1) (1).md").write_bytes(b"new")
+        else:
+            source.write_bytes(b"bad")
+            _set_mtime(source, T0)
+
+    before_first_call(monkeypatch, cleanup, "_append_journal", invalidate)
+    assert (
+        _run("clean", root, "--trust-from", trusted, "--apply", "--yes", "--backup-dir", backup)
+        == 1
+    )
+    assert plain.read_bytes() == b"longer"
+    assert kept.read_bytes() == b"new"
+    (outcome,) = json.loads((backup / "manifest.json").read_bytes())["groups"]
+    assert outcome["status"] == "skipped"
+    assert [a["action"] for a in outcome["actions"]] == ["backup", "backup"]
+
+
+def test_trust_requires_disjoint_unlinked_roots(root: Path, tmp_path: Path) -> None:
+    """Check and clean refuse either direction of overlap and linked ancestors."""
+    trusted = tmp_path / "trusted"
+    _ladder(root, "a.md", ["a", "a\nb"])
+    (root / "inner").mkdir()
+    (trusted / "sub").mkdir(parents=True)
+    make_folder_link(tmp_path / "alias", trusted)
+    for path in (root, root.parent, root / "inner", tmp_path / "alias/sub", tmp_path / "missing"):
+        assert _run("check", root, "--trust-from", path) == 2
+        assert _run("clean", root, "--trust-from", path) == 2
+
+
+def test_trusted_tree_is_off_limits_for_outputs_and_backups(root: Path, tmp_path: Path) -> None:
+    """Even a clear group cannot cause writes through a trusted folder or file alias."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    alias = tmp_path / "alias"
+    make_folder_link(alias, trusted)
+    empty = trusted / "empty"
+    empty.touch()
+    report = tmp_path / "report.json"
+    report.hardlink_to(empty)
+    args = (root, "--trust-from", trusted)
+    assert _run("check", *args, "--json", report) == 2
+    assert empty.read_bytes() == b""
+    for folder in (trusted, alias):
+        assert _run("check", *args, "--json", folder / "out.json") == 2
+        assert _run("check", *args, "--write-flagged", folder / "flags") == 2
+        assert _run("clean", *args, "--apply", "--yes", "--backup-dir", folder / "bk") == 2
+    assert list(trusted.iterdir()) == [empty]
 
 
 def test_check_json_report_fields(root: Path, tmp_path: Path) -> None:

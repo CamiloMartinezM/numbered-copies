@@ -20,7 +20,7 @@ from typing import Any, BinaryIO
 
 import pytest
 
-from numbered_copies import cleanup
+from numbered_copies import cleanup, fileops
 from numbered_copies.cleanup import (
     CleanupRefusedError,
     CleanupStoppedError,
@@ -1454,7 +1454,7 @@ def test_search_skips_a_candidate_that_fails_while_it_is_read(
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
     kept_sha = _sha(kept)
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    real_open = cleanup.open_regular_file
+    real_open = fileops.open_regular_file
 
     def open_after_the_client_moved_the_file(path: Path) -> BinaryIO:
         """Move the kept copy during the search, then fail to open its old name.
@@ -1477,7 +1477,7 @@ def test_search_skips_a_candidate_that_fails_while_it_is_read(
         monkeypatch,
         plain,
         lambda: monkeypatch.setattr(
-            cleanup, "open_regular_file", open_after_the_client_moved_the_file
+            fileops, "open_regular_file", open_after_the_client_moved_the_file
         ),
     )
 
@@ -2230,7 +2230,7 @@ def test_backup_parents_are_flushed_before_the_first_move(
     backup = tmp_path / "one" / "two" / "backup"
     flushed: list[Path] = []
     before: list[Path] = []
-    monkeypatch.setattr(cleanup, "fsync_folder", flushed.append)
+    monkeypatch.setattr(fileops, "fsync_folder", flushed.append)
     before_first_call(
         monkeypatch, cleanup, "rename_without_replacing", lambda: before.extend(flushed)
     )
@@ -2260,14 +2260,14 @@ def test_folder_flush_ignores_only_unsupported_operations(
         """Simulate a directory flush that failed."""
         raise OSError(error, os.strerror(error))
 
-    monkeypatch.setattr(cleanup, "_fsync_file", fail)
+    monkeypatch.setattr(fileops, "fsync_file", fail)
     with monkeypatch.context() as posix:
         posix.setattr(os, "name", "posix")
         if error == errno.EIO:
             with pytest.raises(OSError, match=os.strerror(error)):
-                cleanup.fsync_folder(tmp_path)
+                fileops.fsync_folder(tmp_path)
         else:
-            cleanup.fsync_folder(tmp_path)
+            fileops.fsync_folder(tmp_path)
 
 
 @pytest.mark.parametrize("stage", ["parent", "backups", "journal"])
@@ -2296,7 +2296,7 @@ def test_directory_io_error_preserves_the_originals(
         ):
             raise OSError(errno.EIO, "disk error")
 
-    monkeypatch.setattr(cleanup, "fsync_folder", fail_flush)
+    monkeypatch.setattr(fileops, "fsync_folder", fail_flush)
     if stage == "backups":
         (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
         assert outcome.status == "skipped"
@@ -2318,7 +2318,7 @@ def test_failed_folder_flush_after_a_move_stops_before_the_next_one(
     backup = tmp_path / "backup"
     original = backup / "originals" / first.name
     folder = root if tree == "source" else original.parent
-    flush = cleanup.fsync_folder
+    flush = fileops.fsync_folder
 
     def fail_after_move(path: Path) -> None:
         """Simulate a disk error only after the retained original exists."""
@@ -2326,7 +2326,7 @@ def test_failed_folder_flush_after_a_move_stops_before_the_next_one(
             raise OSError(errno.EIO, "disk error")
         flush(path)
 
-    monkeypatch.setattr(cleanup, "fsync_folder", fail_after_move)
+    monkeypatch.setattr(fileops, "fsync_folder", fail_after_move)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
 
@@ -2367,7 +2367,7 @@ def test_a_backup_that_the_flush_damages_skips_its_group_before_any_move(
     """The backups are verified after they are flushed, so a flush cannot change one unnoticed."""
     paths = _ladder(root, "a.md", _growing(3))
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    real_flush = cleanup._fsync_file
+    real_flush = fileops.fsync_file
 
     def flush_and_cut_short(path: Path) -> None:
         """Flush for real, then cut the file short, as a flush in text mode would.
@@ -2379,7 +2379,7 @@ def test_a_backup_that_the_flush_damages_skips_its_group_before_any_move(
         if path.is_file():
             path.write_bytes(path.read_bytes()[:-1])
 
-    monkeypatch.setattr(cleanup, "_fsync_file", flush_and_cut_short)
+    monkeypatch.setattr(fileops, "fsync_file", flush_and_cut_short)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
