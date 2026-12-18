@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import sys
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -153,6 +154,46 @@ class CleanupStoppedError(Exception):
 
 class _RecordError(Exception):
     """A record of the run's progress cannot be written to the journal; the run ends."""
+
+
+@dataclass
+class _Journal:
+    """The journal name and the identity established by this run's first write."""
+
+    backup_dir: Path
+    run: ExitStack
+    identity: os.stat_result | None = None
+
+    @property
+    def path(self) -> Path:
+        """Return the published name in this run's reserved folder."""
+        return self.backup_dir / _JOURNAL
+
+    def check(self, opened: os.stat_result | None = None) -> None:
+        """Check the name before a move and both the name and descriptor before writing.
+
+        Args:
+            opened: File opened for the next append, if any.
+
+        Raises:
+            _RecordError: If the journal is missing, replaced, linked or inaccessible.
+        """
+        try:
+            fileops.check_folders(self.backup_dir)
+            published = self.path.lstat()
+        except OSError as error:
+            raise _RecordError(f"the journal cannot be written: {error}") from error
+        for info in (published, opened):
+            if info is not None and (
+                not S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or self.identity is None
+                or not os.path.samestat(self.identity, info)
+            ):
+                raise _RecordError(
+                    f"the journal was replaced or linked: {self.path}. "
+                    "Do not rely on that file for recovery"
+                )
 
 
 def plan_cleanup(
@@ -378,8 +419,9 @@ def apply_cleanup(
     rename refuses to replace an existing entry. A problem before the first move skips
     the group. A problem after it stops the run.
 
-    The initial manifest lists the source and destination paths. The journal records each
-    successful move and rename before verification. Save outcomes after the first group
+    The initial manifest lists the source and destination paths. Create the journal exclusively
+    with the first backup records and verify its identity before each change and append.
+    Record each successful move and rename before verification. Save outcomes after the first group
     and when the run ends. A manifest or journal failure ends the run. An interruption
     such as Ctrl+C is recorded and then re-raised.
 
@@ -430,6 +472,30 @@ def apply_cleanup(
     check_backup_dir(root, backup_dir)
     _reserve_backup_dir(backup_dir, existed=existed)
 
+    with ExitStack() as run:
+        return _apply_groups(plan, _Journal(backup_dir, run), on_group)
+
+
+def _apply_groups(
+    plan: CleanupPlan, journal: _Journal, on_group: Callable[[GroupOutcome], None] | None
+) -> list[GroupOutcome]:
+    """Write the initial plan, then clean and record groups in the reserved folder.
+
+    Args:
+        plan: Checked cleanup plan.
+        journal: This run's journal, created only when the first backups are recorded.
+        on_group: Optional progress callback.
+
+    Returns:
+        Outcomes in plan order.
+
+    Raises:
+        CleanupRefusedError: If the first manifest cannot be written.
+        CleanupStoppedError: If a later record fails.
+        KeyboardInterrupt: After attempting to save progress.
+    """
+    root = plan.root
+    backup_dir = journal.backup_dir
     recorded: list[dict[str, object]] = []
     manifest: dict[str, object] = {
         "tool": f"numbered-copies {__version__}",
@@ -459,7 +525,7 @@ def apply_cleanup(
                 planned,
                 root=root,
                 trust_from=plan.trust_from,
-                backup_dir=backup_dir,
+                journal=journal,
                 actions=actions,
             )
         except _RecordError as error:
@@ -790,7 +856,7 @@ def _clean_group(
     *,
     root: Path,
     trust_from: Path | None,
-    backup_dir: Path,
+    journal: _Journal,
     actions: list[dict[str, object]],
 ) -> GroupOutcome:
     """Back up, move, rename, and verify one group.
@@ -799,7 +865,7 @@ def _clean_group(
         planned: The group's plan.
         root: The scanned folder.
         trust_from: Independent tree for rechecking automatic acceptances.
-        backup_dir: The backup folder.
+        journal: The journal in the reserved backup folder.
         actions: List the performed actions are appended to, so they survive an exception.
 
     Returns:
@@ -814,6 +880,7 @@ def _clean_group(
         _RecordError: If the journal cannot be written; the caller ends the run, with the group
             ``"skipped"`` before the first move and ``"stopped"`` after it.
     """
+    backup_dir = journal.backup_dir
     group = planned.report.group
     name = group.relative_to(root)
     hashes = {number: planned.report.contents[number].sha256 for number in group.copies}
@@ -870,7 +937,7 @@ def _clean_group(
     # copy or add a new one while the directories and the journal are being flushed.
     _check_group_folders(folders)
     _flush_backup_folders(backup_dir, files, originals)
-    _append_journal(backup_dir, name, actions)
+    _append_journal(journal, name, actions)
 
     # 3. Every copy, the kept one too, must still be what the check saw, now that it is backed up,
     # and the folder must hold no other file of the group's name, such as a newer copy that a sync
@@ -884,7 +951,7 @@ def _clean_group(
             detail = f"{copy.path.name} changed after its backup; nothing moved"
             return GroupOutcome(name, "skipped", detail, actions)
     if planned.report.keep_all:
-        return _keep_all(planned, name, backup_dir, actions)
+        return _keep_all(planned, name, journal, actions)
     # Check every destination before the first move. The rename still refuses late arrivals.
     for copy in planned.move:
         original = originals / copy.path.name
@@ -913,6 +980,7 @@ def _clean_group(
                 return GroupOutcome(name, "stopped", detail, actions)
             return GroupOutcome(name, "skipped", f"{detail}; nothing moved", actions)
         _check_group_folders(folders)
+        journal.check()
         try:
             rename_without_replacing(copy.path, original)
         except OSError as error:
@@ -922,7 +990,7 @@ def _clean_group(
                 errno.EXDEV, "Choose a backup folder on the same filesystem", str(copy.path)
             ) from error
         _record(
-            backup_dir,
+            journal,
             name,
             actions,
             {"action": "move", "from": str(copy.path), "to": str(original)},
@@ -945,7 +1013,7 @@ def _clean_group(
         if copy != planned.move[-1]:
             check_nesting(group, os.listdir(group.folder))
 
-    return _finish_group(planned, name, kept_sha, backup_dir, actions, folders)
+    return _finish_group(planned, name, kept_sha, journal, actions, folders)
 
 
 def _check_group_folders(folders: tuple[Path, ...]) -> None:
@@ -962,14 +1030,14 @@ def _flush_changed_folders(*folders: Path) -> None:
 
 
 def _keep_all(
-    planned: PlannedGroup, name: str, backup_dir: Path, actions: list[dict[str, object]]
+    planned: PlannedGroup, name: str, journal: _Journal, actions: list[dict[str, object]]
 ) -> GroupOutcome:
     """Rename reviewed copies in place and verify the whole group under its new names.
 
     Args:
         planned: A keep-all group with verified backups.
         name: Relative group path for the journal.
-        backup_dir: Run folder containing the journal.
+        journal: This run's journal.
         actions: Backups and each completed rename, even if a later step fails.
 
     Returns:
@@ -987,9 +1055,10 @@ def _keep_all(
         digest = planned.report.contents[copy.number].sha256
         if not matches(copy, digest):
             raise OSError(f"{copy.path.name} changed before its rename")
+        journal.check()
         rename_without_replacing(copy.path, target)
         _record(
-            backup_dir,
+            journal,
             name,
             actions,
             {"action": "rename", "from": str(copy.path), "to": str(target), "sha256": digest},
@@ -1009,7 +1078,7 @@ def _finish_group(
     planned: PlannedGroup,
     name: str,
     kept_sha: str | None,
-    backup_dir: Path,
+    journal: _Journal,
     actions: list[dict[str, object]],
     folders: tuple[Path, ...],
 ) -> GroupOutcome:
@@ -1019,7 +1088,7 @@ def _finish_group(
         planned: The group whose older originals have all moved.
         name: Group path relative to the scanned folder.
         kept_sha: Hash of the kept copy at check time.
-        backup_dir: Run folder containing the journal.
+        journal: This run's journal.
         actions: Completed actions, including any rename recorded here.
         folders: Source, snapshot and original folders for this group.
 
@@ -1045,6 +1114,7 @@ def _finish_group(
         # that is taken in the meantime, because `os.rename` would replace it on Linux and macOS.
         if _exists(target, follow_links=False):
             return GroupOutcome(name, "stopped", "another file took the plain name", actions)
+        journal.check()
         try:
             rename_without_replacing(found, target)
             action = "rename"
@@ -1063,7 +1133,7 @@ def _finish_group(
                 )
             action = "renamed by sync client"
     _record(
-        backup_dir,
+        journal,
         name,
         actions,
         {"action": action, "from": str(source), "to": str(target), "sha256": kept_sha},
@@ -1083,14 +1153,14 @@ def _finish_group(
 
 
 def _record(
-    backup_dir: Path, group: str, actions: list[dict[str, object]], action: dict[str, object]
+    journal: _Journal, group: str, actions: list[dict[str, object]], action: dict[str, object]
 ) -> None:
     """Add a performed action to the group's actions and, at once, to the journal.
 
     The action is in the group's actions even when the journal write fails, because it happened.
 
     Args:
-        backup_dir: The backup folder.
+        journal: This run's journal.
         group: The group's relative path.
         actions: The group's actions so far.
         action: The action that was just performed.
@@ -1099,19 +1169,18 @@ def _record(
         _RecordError: If the journal cannot be written.
     """
     actions.append(action)
-    _append_journal(backup_dir, group, [action])
+    _append_journal(journal, group, [action])
 
 
-def _append_journal(backup_dir: Path, group: str, actions: list[dict[str, object]]) -> None:
+def _append_journal(journal: _Journal, group: str, actions: list[dict[str, object]]) -> None:
     """Append actions to the journal at the top of the backup folder and flush them to disk.
 
     Each action is one line of JSON: the action's own keys after the group's relative path. The
     journal is flushed with `os.fsync`, and so is the backup folder where the system can, so the
-    records are on disk when this returns. A line cut short by a crash during its write is the
-    only damage that a journal can have.
+    records are on disk when this returns. A crash can cut the last line short.
 
     Args:
-        backup_dir: The backup folder.
+        journal: This run's journal.
         group: The group's relative path.
         actions: The actions to record, in the order they happened.
 
@@ -1121,12 +1190,30 @@ def _append_journal(backup_dir: Path, group: str, actions: list[dict[str, object
     try:
         # ASCII JSON escapes round-trip filesystem names that include lone surrogates.
         lines = "".join(json.dumps({"group": group, **action}) + "\n" for action in actions)
-        fileops.check_folders(backup_dir)
-        with (backup_dir / _JOURNAL).open("a", encoding="utf-8", newline="\n") as journal:
-            journal.write(lines)
-            journal.flush()
-            os.fsync(journal.fileno())
-        _flush_changed_folders(backup_dir)
+        flags = os.O_WRONLY | os.O_APPEND
+        if sys.platform == "win32":
+            flags |= os.O_BINARY
+        else:
+            flags |= os.O_NOFOLLOW | os.O_NONBLOCK
+        if journal.identity is None:
+            fileops.check_folders(journal.backup_dir)
+            flags |= os.O_CREAT | os.O_EXCL
+        else:
+            journal.check()
+        with os.fdopen(os.open(journal.path, flags, 0o666), "ab") as handle:
+            opened = os.fstat(handle.fileno())
+            if journal.identity is None:
+                journal.identity = opened
+                # Keep the inode from being reused after unlink on POSIX. On Windows an
+                # open handle would prevent renaming the backup folder between writes.
+                if sys.platform != "win32":
+                    journal.run.callback(os.close, os.dup(handle.fileno()))
+            journal.check(opened)
+            handle.write(lines.encode("ascii"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        _flush_changed_folders(journal.backup_dir)
+        journal.check()
     except (OSError, TypeError, ValueError, OverflowError) as error:
         raise _RecordError(f"the journal cannot be written: {error}") from error
 

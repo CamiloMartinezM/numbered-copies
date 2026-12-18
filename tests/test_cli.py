@@ -1436,7 +1436,7 @@ def test_partial_keep_all_stops_with_recovery_paths(
         if event == "interrupt":
             raise KeyboardInterrupt
         if event == "journal":
-            deny_path(monkeypatch, "open", backup / "journal.jsonl")
+            (tmp_path / "linked").hardlink_to(backup / "journal.jsonl")
         if source.name == "x (2).md":
             if event == "edit":
                 (root / "x - 1.md").write_bytes(b"late")
@@ -1458,6 +1458,9 @@ def test_partial_keep_all_stops_with_recovery_paths(
         assert (root / "x (2).md").read_bytes() == b"two"
     if event == "journal":
         assert manifest["groups"][0]["actions"][-1]["action"] == "rename"
+        assert (root / "x (2).md").read_bytes() == b"two"
+        rows = (tmp_path / "linked").read_bytes().splitlines()
+        assert [json.loads(row)["action"] for row in rows] == ["backup"] * 3
 
 
 def test_accept_file_round_trip_for_names_with_a_leading_space(
