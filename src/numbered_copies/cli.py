@@ -14,6 +14,7 @@ import difflib
 import io
 import json
 import os
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -801,8 +802,7 @@ def _check_previous_report(option: str, path: Path) -> None:
             report = None
         if isinstance(report, dict) and "backup_dir" in report:
             raise ValueError("refusing to overwrite a cleanup manifest")
-        tool = report.get("tool") if isinstance(report, dict) else None
-        if not isinstance(tool, str) or not tool.startswith("numbered-copies"):
+        if not _is_json_report(report):
             raise ValueError(
                 "refusing to overwrite a file that is not a numbered-copies JSON report"
             )
@@ -812,6 +812,34 @@ def _check_previous_report(option: str, path: Path) -> None:
             raise ValueError("refusing to overwrite a file that is not a flagged report")
         if any(line.strip() and not line.lstrip().startswith("#") for line in lines):
             raise ValueError("refusing to overwrite a flagged report with uncommented entries")
+
+
+def _is_json_report(report: object) -> bool:
+    """Recognize the versioned marker and stable fields written by _report_json."""
+    if not isinstance(report, dict):
+        return False
+    tool = report.get("tool")
+    scanned = report.get("files_scanned")
+    rules = report.get("rules")
+    return (
+        isinstance(tool, str)
+        and re.fullmatch(r"numbered-copies [0-9]+\.[0-9]+\.[0-9]+", tool) is not None
+        and isinstance(report.get("folder"), str)
+        and isinstance(report.get("checked_at"), str)
+        and report.get("verdict") in ("green", "yellow", "red")
+        and type(scanned) is int
+        and scanned >= 0
+        and isinstance(rules, list)
+        and len(rules) > 0
+        and all(
+            isinstance(rule, dict) and {"rule", "title", "counts"} <= rule.keys() for rule in rules
+        )
+        and isinstance(report.get("folder_results"), list)
+        and isinstance(report.get("numbered_dirs"), list)
+        and isinstance(report.get("unreadable_dirs"), list)
+        and isinstance(report.get("lone_files", []), list)  # Absent from early reports.
+        and isinstance(report.get("groups"), list)
+    )
 
 
 def _protect_trusted_tree(path: Path, trust_from: Path) -> None:
