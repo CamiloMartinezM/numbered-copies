@@ -18,7 +18,7 @@ from cyclopts import CycloptsError
 from rich.console import Console, ConsoleDimensions
 from rich.prompt import Confirm
 
-from numbered_copies import cleanup, cli, copies, fileops
+from numbered_copies import cleanup, cli, copies, fileops, rules
 from numbered_copies.cli import app
 from numbered_copies.compare import compare_folders
 from numbered_copies.copies import ScanResult, scan_folder
@@ -533,24 +533,41 @@ def test_trust_from_accepts_only_with_an_auditable_match(
     assert plain.read_bytes() == source.read_bytes() == new.encode()
 
 
-def test_manual_review_takes_precedence_over_trust(root: Path, tmp_path: Path) -> None:
-    """An explicit review remains a manual decision in both records."""
+def test_manual_review_takes_precedence_over_trust_only_while_current(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """A stale entry still warns when independent evidence qualifies the changed group."""
     trusted = tmp_path / "trusted"
     _ladder(root, "a.md", ["longer", "new"])
+    _ladder(root, "b.md", ["longer", "old"])
     _ladder(trusted, "a.md", ["new"])
+    (source,) = _ladder(trusted, "b.md", ["new"])
     review = tmp_path / "review.txt"
     report = tmp_path / "report.json"
     backup = tmp_path / "backup"
     assert _run("check", root, "--write-flagged", review) == 2
     _uncomment_all(review)
+    plain, kept = _ladder(root, "b.md", ["longer", "new"])
     args = (root, "--accept", review, "--trust-from", trusted)
+    warning = "1 group(s) changed since the review. Ignoring their --accept entries: b.md"
+    capsys.readouterr()
+
     assert _run("check", *args, "--json", report) == 1
-    (group,) = json.loads(report.read_bytes())["groups"]
-    assert group["accepted"] is True
-    assert group["acceptance"] == {"method": "accept"}
+    assert warning in capsys.readouterr().out
+    manual, automatic = json.loads(report.read_bytes())["groups"]
+    assert manual["accepted"] is True
+    assert manual["acceptance"] == {"method": "accept"}
+    assert automatic["acceptance"] == {
+        "method": "trust-from",
+        "path": str(source),
+        "sha256": hashlib.sha256(b"new").hexdigest(),
+    }
     assert _run("clean", *args, "--apply", "--yes", "--backup-dir", backup) == 0
-    (plan,) = json.loads((backup / "manifest.json").read_bytes())["plan"]
-    assert plan["acceptance"] == group["acceptance"]
+    assert warning in capsys.readouterr().out
+    plan = json.loads((backup / "manifest.json").read_bytes())["plan"]
+    assert [g["acceptance"] for g in plan] == [manual["acceptance"], automatic["acceptance"]]
+    assert plain.read_bytes() == b"new"
+    assert not kept.exists()
 
 
 @pytest.mark.parametrize(
@@ -1392,11 +1409,20 @@ def test_keep_all_in_numbered_folder_needs_consent_and_complete_scan(
     "problem", ["duplicate", "conflict", "missing", "now clear", "trusted", "rule 9", "separator"]
 )
 def test_bad_keep_all_refuses_whole_selection(
-    root: Path, tmp_path: Path, problem: str, capsys: pytest.CaptureFixture[str]
+    root: Path,
+    tmp_path: Path,
+    problem: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """No other group, automatic match or cleanup option can bypass a bad decision."""
     review, trusted, backup = tmp_path / "review", tmp_path / "trusted", tmp_path / "bk"
-    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    # Even an earlier group with qualifying evidence must wait for all keep-all decisions.
+    _ladder(root, "a.md", ["longer", "new"])
+    _ladder(trusted, "a.md", ["new"])
+    _ladder(root, "clear.md", ["a\n", "a\nb\n"])
+    match = Mock(wraps=rules.trusted_match)
+    monkeypatch.setattr(rules, "trusted_match", match)
     name = "b\u2028x.md" if problem == "separator" else "b.md"
     plain, copy = _ladder(root, name, ["longer\n", "" if problem == "rule 9" else "new"])
     _ladder(trusted, name, ["edit"])
@@ -1430,8 +1456,10 @@ def test_bad_keep_all_refuses_whole_selection(
         == 2
     )
     assert "keep-all" in capsys.readouterr().out
+    match.assert_not_called()
     assert not backup.exists()
     assert (root / "a (1).md").exists()
+    assert (root / "clear (1).md").exists()
     assert copy.exists()
 
 
@@ -1703,6 +1731,31 @@ def test_check_names_accepted_paths_of_groups_that_fail_rule_9(
     assert "changed since" not in out
     assert _run("clean", root, "--accept", flagged, "--apply", "--yes") == 2
     assert (root / "e (1).md").exists()
+
+
+def test_check_lists_each_ignored_review_once_in_warning_order(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Rule 9 takes priority over path problems, which retain review order despite stale hashes."""
+    names = ["z.md", "z\u2028x.md", "empty\u2028x.md", "gone.md", "a\u2028x.md", "a.md"]
+    for name in names:
+        if name != "gone.md":
+            _ladder(root, name, ["longer", "" if name.startswith("empty") else "new"])
+    review = tmp_path / "review.txt"
+    review.write_bytes("".join(f"0123456789abcdef  {name}\n" for name in names).encode())
+
+    assert _run("check", root, "--accept", review) == 2
+
+    warnings = capsys.readouterr().out.partition("Folder:")[0].strip().split("\n")
+    assert warnings == [
+        "1 accepted path(s) match no group: gone.md",
+        "1 accepted group(s) fail rule 9 and cannot be accepted: empty\u2028x.md",
+        (
+            "2 group(s) cannot be accepted because their paths contain a line separator: "
+            r"'z\u2028x.md', 'a\u2028x.md'"
+        ),
+        "2 group(s) changed since the review. Ignoring their --accept entries: a.md, z.md",
+    ]
 
 
 def test_check_reports_stale_acceptance(
