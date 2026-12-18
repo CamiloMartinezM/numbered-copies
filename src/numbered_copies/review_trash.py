@@ -230,11 +230,7 @@ def apply_review(result: Review, action: _Action, backup: Path) -> None:
     }
     contents = json.dumps(record, indent=2).encode()
     fileops.check_folders(backup, create=True)
-    with manifest.open("xb") as handle:
-        handle.write(contents)
-        handle.flush()
-        os.fsync(handle.fileno())
-    fileops.fsync_folder(backup)
+    fileops.write_new_file(manifest, contents)
     copies = [snapshot, old] if action.restore else [snapshot]
     for saved in copies:
         fileops.check_folders(saved.parent, create=True)

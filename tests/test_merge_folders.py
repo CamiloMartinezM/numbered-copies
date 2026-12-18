@@ -14,6 +14,7 @@ import pytest
 
 from numbered_copies import cleanup
 from numbered_copies.cli import app
+from tests import manifests
 from tests.helpers import before_first_call, deny_path, make_folder_link
 
 
@@ -400,21 +401,43 @@ def test_recheck_everything_after_snapshots(
     assert not (destination / "new").exists()
 
 
-def test_manifest_flush_failure_leaves_both_trees_in_place(
+def test_manifest_precedes_snapshots_of_both_trees(
     trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An incomplete recovery record cannot authorize the first live change."""
+    """Record the incoming file before the existing one, then snapshot in that order."""
     source, destination, backup = trees
-    before = _contents(source), _contents(destination)
+    events = manifests.observe_writes(monkeypatch, backup)
+    incoming = source / "notes.md"
+    existing = destination / "notes.md"
+    records = [
+        {
+            "path": str(path),
+            "to": str(target),
+            "backup": str(backup / "files" / path.parent.name / path.name),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        for path, target in [(incoming, destination / "notes (1).md"), (existing, existing)]
+    ]
+    expected = {
+        "source": str(source),
+        "destination": str(destination),
+        "create": [],
+        "files": records,
+        "remove": [str(source)],
+    }
+    contents = json.dumps(expected, indent=2).encode()
+    assert _apply(source, backup) == 0
+    assert (backup / "manifest.json").read_bytes() == contents
+    assert events == [contents, backup, *(Path(record["backup"]) for record in records)]
 
-    def fail() -> None:
-        """Simulate a device that cannot flush the manifest."""
-        raise OSError("flush failed")
 
-    backup.mkdir()
-    before_first_call(monkeypatch, os, "fsync", fail)
-    assert _apply(source, backup) == 3
-    assert before == (_contents(source), _contents(destination))
+@pytest.mark.parametrize("failure", manifests.FAILURES)
+def test_manifest_failure_leaves_both_trees_in_place(
+    trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """An incomplete recovery record cannot authorize the first live change."""
+    source, _, backup = trees
+    manifests.check_failure(trees, monkeypatch, failure, lambda: _apply(source, backup))
 
 
 def test_arrival_during_folder_removal_survives(
