@@ -17,6 +17,11 @@ from tests import manifests
 from tests.helpers import before_first_call, deny_path, make_folder_link
 from tests.helpers import run_cli as _run
 
+_GROUP_CONFLICTS = [
+    pytest.param(("a (1).tar.gz", "a.tar (1).gz"), id="duplicate"),
+    pytest.param(("a.md", "a (1).md", "a (1) (1).md"), id="nested"),
+]
+
 
 @pytest.fixture
 def trees(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -232,7 +237,7 @@ def test_refuse_backup_on_another_device(
 def test_refuse_ambiguous_names_before_any_change(
     trees: tuple[Path, Path, Path], incoming: str, existing: str
 ) -> None:
-    """Conflicts anywhere block the entire merge."""
+    """Ambiguous combined names block the entire merge."""
     source, destination, backup = trees
     for root, name in ((source, incoming), (destination, existing)):
         if name.endswith("/"):
@@ -242,6 +247,76 @@ def test_refuse_ambiguous_names_before_any_change(
     before = _contents(source.parent)
     assert _apply(source, backup) == 2
     assert _contents(source.parent) == before
+
+
+@pytest.mark.parametrize("names", _GROUP_CONFLICTS)
+@pytest.mark.parametrize("match", ["absent", "empty", "deeper"])
+def test_merge_leaves_existing_groups_in_unchanged_listings(
+    trees: tuple[Path, Path, Path],
+    names: tuple[str, ...],
+    match: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An empty match or a move inside an existing child leaves the same conflicts."""
+    source, destination, backup = trees
+    archive = destination / "Archive"
+    (archive / "child").mkdir(parents=True)
+    for name in names:
+        (archive / name).write_bytes(name.encode())
+    if match == "empty":
+        (source / "Archive").mkdir()
+    if match == "deeper":
+        (source / "Archive/child").mkdir(parents=True)
+        (source / "Archive/child/new").write_bytes(b"new")
+    before = _contents(source.parent)
+    expected = _contents(destination)
+    expected["notes (1).md"] = b"incoming"
+    if match == "deeper":
+        expected["Archive/child/new"] = b"new"
+
+    assert _run("merge-folders", source) == 0
+    preview = " ".join(capsys.readouterr().out.split())
+    assert "duplicate copy numbers and nested groups can remain" in preview
+    assert _contents(source.parent) == before
+    assert _apply(source, backup) == 0
+    assert not source.exists()
+    assert _contents(destination) == expected
+    assert _contents(backup / "files") == before
+
+
+@pytest.mark.parametrize("names", _GROUP_CONFLICTS)
+@pytest.mark.parametrize("arrival", ["file", "folder", "new tree"])
+def test_refuse_group_conflicts_in_new_or_changed_listings(
+    trees: tuple[Path, Path, Path], names: tuple[str, ...], arrival: str
+) -> None:
+    """Even an unrelated addition requires checking the whole immediate listing."""
+    source, destination, backup = trees
+    incoming = source / "Archive"
+    incoming.mkdir()
+    archive = (source if arrival == "new tree" else destination) / "Archive"
+    archive.mkdir(exist_ok=True)
+    for name in names:
+        (archive / name).write_bytes(name.encode())
+    if arrival == "file":
+        (incoming / "unrelated").touch()
+    if arrival == "folder":
+        (incoming / "empty").mkdir()
+    before = _contents(source.parent)
+
+    assert _run("merge-folders", source) == 2
+    assert _apply(source, backup) == 2
+    assert _contents(source.parent) == before
+
+
+def test_empty_match_still_checks_ambiguous_spellings(trees: tuple[Path, Path, Path]) -> None:
+    """Keep checking the spelling of a copy's plain name even without incoming files."""
+    source, destination, backup = trees
+    (source / "Archive").mkdir()
+    (destination / "Archive").mkdir()
+    (destination / "Archive/file.md").touch()
+    (destination / "Archive/File (1).md").touch()
+    assert _apply(source, backup) == 2
+    assert not backup.exists()
 
 
 def test_unlisted_alias_of_a_target_is_occupied(
@@ -399,6 +474,34 @@ def test_recheck_everything_after_snapshots(
     assert _apply(source, backup) == 3
     assert (source / "notes.md").read_bytes() == b"incoming"
     assert not (destination / "new").exists()
+
+
+def test_late_edit_in_unchanged_listing_stops_before_moves(
+    trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tolerated duplicate slot still participates in the full comparison after backup."""
+    source, destination, backup = trees
+    (source / "Archive").mkdir()
+    (destination / "Archive").mkdir()
+    untouched = destination / "Archive/a (1).tar.gz"
+    untouched.write_bytes(b"first")
+    (destination / "Archive/a.tar (1).gz").write_bytes(b"second")
+    before = _contents(source.parent)
+    real_copy = cleanup.copy_verified
+
+    def edit_after_copy(path: Path, saved: Path, sha256: str | None) -> bool:
+        """Edit the live file only after its original bytes have been saved."""
+        ok = real_copy(path, saved, sha256)
+        if path == untouched:
+            path.write_bytes(b"later")
+        return ok
+
+    monkeypatch.setattr(cleanup, "copy_verified", edit_after_copy)
+    assert _apply(source, backup) == 3
+    assert _contents(backup / "files") == before
+    assert untouched.read_bytes() == b"later"
+    assert (source / "notes.md").read_bytes() == b"incoming"
+    assert not (destination / "notes (1).md").exists()
 
 
 def test_manifest_precedes_snapshots_of_both_trees(

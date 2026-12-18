@@ -248,11 +248,15 @@ def _merge_names(target: Path, incoming: _Folder, existing: _Folder | None) -> d
     files = incoming.files.keys() | kept.keys()
     if conflict := dirs & files:
         raise ValueError(f"File and folder conflict: {target / min(conflict)}")
+    # A match with only existing subfolders still needs the spelling checks below.
+    check_groups = existing is None or bool(incoming.files) or dirs != existing.dirs
     slots: dict[str, set[int]] = defaultdict(set)
     for name in sorted(files):
         if parsed := parse_copy_name(name):
             plain, number = parsed
-            if number in slots[plain] or (name in incoming.files and name in kept):
+            if check_groups and (
+                number in slots[plain] or (name in incoming.files and name in kept)
+            ):
                 raise ValueError(f"Duplicate copy number: {target / name}")
             slots[plain].add(number)
 
@@ -280,6 +284,8 @@ def _merge_names(target: Path, incoming: _Folder, existing: _Folder | None) -> d
             keys.add(_key(new))
         result[name] = new
 
+    if not check_groups:
+        return result
     groups = [name for name, nums in slots.items() if name in files or len(nums) > 1]
     group_keys = {_key(name) for name in groups}
     for name in groups:
