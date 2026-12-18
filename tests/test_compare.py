@@ -180,17 +180,79 @@ def test_folded_paths_are_ambiguous_only_for_distinct_entries(
     if extra.exists():
         # Both spellings already lead to the same entry. Only the exact vault
         # spelling can select it, even when the file system accepts both.
+        before = _contents(vault), _contents(mirror)
         assert _compare(vault, mirror, "--restore", "strasse/a.md") == 2
         assert _compare(vault, mirror, "--restore", "straße/a.md") == 0
         assert "ambiguous" not in capsys.readouterr().out
+        assert before == (_contents(vault), _contents(mirror))
         return
     if other == "mirror group":
         _group(extra, "a.md")
     else:
         _write(extra / "a.md", b"unrelated", 0)
+    before = _contents(vault), _contents(mirror)
     assert _apply(vault, mirror, backup, "--restore", "straße/a.md") == 2
     assert "ambiguous  strasse/a.md" in capsys.readouterr().out
+    assert before == (_contents(vault), _contents(mirror))
     assert not backup.exists()
+
+
+@pytest.mark.parametrize(
+    ("plain", "sibling"),
+    [("a.md", None), ("a.md", "a (2) (1).md"), ("a (2).md", "a.md")],
+)
+@pytest.mark.parametrize("options", [(), ("--apply", "--yes")], ids=["preview", "apply"])
+def test_competing_copy_stays_ambiguous_when_grouped(
+    trees: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    plain: str,
+    sibling: str | None,
+    options: tuple[str, ...],
+) -> None:
+    """A competing a (2).md can match by its literal name or as copy 2 of a.md."""
+    vault, mirror, backup = trees
+    name = f"Strasse/{plain}"
+    _write(vault / name, b"old", 0)
+    _group(mirror, name)
+    other = mirror / "Straße"
+    if other.exists():
+        pytest.skip("This volume treats Straße and Strasse as the same folder")
+    _write(other / "a (2).md", b"competing", 2)
+    if sibling:
+        _write(other / sibling, b"sibling", 3)
+    before = _contents(vault), _contents(mirror)
+    assert _compare(vault, mirror, "--restore", name, "--backup-dir", backup, *options) == 2
+    out = capsys.readouterr().out
+    assert f"ambiguous  {name.casefold()}" in out
+    assert "mirror/Straße/a (2).md" in out
+    assert before == (_contents(vault), _contents(mirror))
+    assert not backup.exists()
+
+
+def test_restore_uses_exact_vault_spelling_despite_an_unrelated_conflict(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only the selected note changes, even where notes and Notes name one folder."""
+    vault, mirror, backup = trees
+    _write(vault / "Notes/a.md", b"old", 0)
+    _group(mirror, "notes/a.md")
+    _write(vault / "Strasse/a.md", b"old", 0)
+    _group(mirror, "Strasse/a.md", kept=b"other version")
+    _group(mirror, "Straße/a (2).md")
+    notes, sources = _contents(vault), _contents(mirror)
+    alias = ("--restore", "notes/a.md", "--backup-dir", backup)
+    for options in ((), ("--apply", "--yes")):
+        assert _compare(vault, mirror, *alias, *options) == 2
+        assert (notes, sources) == (_contents(vault), _contents(mirror))
+        assert not backup.exists()
+    selection = ("--restore", "Notes/a.md", "--backup-dir", backup)
+    assert _compare(vault, mirror, *selection) == 0
+    assert "ambiguous  strasse/a.md" in capsys.readouterr().out.casefold()
+    assert (notes, sources) == (_contents(vault), _contents(mirror))
+    assert not backup.exists()
+    assert _compare(vault, mirror, *selection, "--apply", "--yes") == 0
+    assert _contents(vault) == {**notes, "Notes/a.md": b"old and new"}
+    assert _contents(mirror) == sources
 
 
 @pytest.mark.parametrize("side", [0, 1])
