@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, Literal
 from numbered_copies.files import walk_tree
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
+    from typing import BinaryIO
 
 __all__ = [
     "TEXT_SIZE_LIMIT",
@@ -29,6 +30,7 @@ __all__ = [
     "Group",
     "ScanResult",
     "group_key",
+    "groups_in_folder",
     "is_numbered_folder_name",
     "parse_copy_name",
     "read_content",
@@ -310,7 +312,7 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
         # A numbered folder is visible from its parent even if we cannot list it.
         numbered_dirs.extend(folder / name for name in dirnames if is_numbered_folder_name(name))
         files_scanned += len(filenames)
-        folder_groups, folder_lone_files = _groups_in_folder(folder, set(filenames))
+        folder_groups, folder_lone_files = groups_in_folder(folder, set(filenames))
         groups += folder_groups
         lone_files += folder_lone_files
 
@@ -327,7 +329,11 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
 
 
 def read_content(
-    path: Path, *, scanned_size: int | None = None, scanned_mtime_ns: int | None = None
+    path: Path,
+    *,
+    scanned_size: int | None = None,
+    scanned_mtime_ns: int | None = None,
+    opener: Callable[[Path], BinaryIO] | None = None,
 ) -> FileContent:
     """Hash a file and decode it as UTF-8 text when possible.
 
@@ -340,6 +346,7 @@ def read_content(
         scanned_size: Size the scan saw, in bytes; None skips that comparison.
         scanned_mtime_ns: Modification time the scan saw, in nanoseconds; None skips that
             comparison.
+        opener: Open the input for a binary read, for example without following links.
 
     Returns:
         FileContent: The SHA-256 digest, the kind of content and the text (None for binary or
@@ -349,7 +356,7 @@ def read_content(
     digest = hashlib.sha256()
     data: bytes | None = None  # stays None for files above the text-size limit
     try:
-        with path.open("rb") as handle:
+        with opener(path) if opener else path.open("rb") as handle:
             before = os.fstat(handle.fileno())
             if before.st_size <= TEXT_SIZE_LIMIT:
                 data = handle.read()
@@ -389,12 +396,15 @@ def read_content(
     return FileContent(sha256=digest.hexdigest(), text=text, error=None, kind=kind)
 
 
-def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[Path]]:
+def groups_in_folder(
+    folder: Path, names: set[str], *, follow_symlinks: bool = True
+) -> tuple[list[Group], list[Path]]:
     """Group the files of one folder by plain name, ignoring case, and find its lone files.
 
     Args:
         folder: The folder.
         names: The names of the files in it.
+        follow_symlinks: Whether to read metadata from the target of a file link.
 
     Returns:
         tuple[list[Group], list[Path]]: The groups and the lone numbered files, each in no
@@ -443,7 +453,7 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
     groups = []
     for key, members in numbered.items():
         all_copies = [
-            _stat_copy(folder / name, number)
+            _stat_copy(folder / name, number, follow_symlinks=follow_symlinks)
             for number, slot_names in sorted(members.items())
             for name in slot_names
         ]
@@ -480,18 +490,19 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
     return groups, [folder / name for name in lone_names if name not in grouped]
 
 
-def _stat_copy(path: Path, number: int) -> CopyFile:
+def _stat_copy(path: Path, number: int, *, follow_symlinks: bool) -> CopyFile:
     """Stat one file of a group.
 
     Args:
         path: The file.
         number: Its copy number (0 for the plain file).
+        follow_symlinks: Whether to stat the target of a file link.
 
     Returns:
         CopyFile: Size and modification time, both None if the file cannot be stat'ed.
     """
     try:
-        stat = os.stat(path)
+        stat = os.stat(path, follow_symlinks=follow_symlinks)
     except OSError:
         return CopyFile(path, number, None, None)
     return CopyFile(path, number, stat.st_size, stat.st_mtime_ns)

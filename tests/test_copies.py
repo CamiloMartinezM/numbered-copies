@@ -526,9 +526,7 @@ def test_read_content_flags_a_file_that_differs_from_the_scan(tmp_path: Path) ->
     """A size or time other than the scanned one means the file changed during the check."""
     path = _write(tmp_path / "t.md", "four")
     stat = path.stat()
-    scanned = {"scanned_size": stat.st_size, "scanned_mtime_ns": stat.st_mtime_ns}
-
-    same = read_content(path, **scanned)
+    same = read_content(path, scanned_size=stat.st_size, scanned_mtime_ns=stat.st_mtime_ns)
     other_size = read_content(
         path, scanned_size=stat.st_size + 1, scanned_mtime_ns=stat.st_mtime_ns
     )

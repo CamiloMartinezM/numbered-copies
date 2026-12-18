@@ -43,9 +43,14 @@ __all__ = [
     "PlannedGroup",
     "apply_cleanup",
     "check_backup_dir",
+    "copy_verified",
     "default_backup_dir",
+    "fsync_folder",
+    "matches",
     "needs_include_warned",
+    "open_regular_file",
     "plan_cleanup",
+    "rename_without_replacing",
 ]
 
 _HASH_CHUNK = 1024 * 1024
@@ -68,7 +73,7 @@ _OPEN_EXISTING = 3
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000
 _ERROR_SHARING_VIOLATION = 32
 
-# Values for the no-replace rename in `_rename_without_replacing`, from the system headers.
+# Values for the no-replace rename in `rename_without_replacing`, from the system headers.
 _AT_FDCWD = -100  # Linux: paths are relative to the current folder
 _RENAME_NOREPLACE = 1  # Linux: `renameat2` flag, fail with EEXIST instead of replacing
 _RENAME_EXCL = 0x4  # macOS: `renamex_np` flag, fail with EEXIST instead of replacing
@@ -407,6 +412,25 @@ def apply_cleanup(
     return outcomes
 
 
+def copy_verified(source: Path, backup: Path, sha256: str | None) -> bool:
+    """Create an exclusive snapshot and check its contents after flushing it.
+
+    Args:
+        source: The regular file to copy.
+        backup: Where to save it, in an existing folder.
+        sha256: The expected hash.
+
+    Returns:
+        bool: Whether the saved bytes match the expected hash.
+
+    Raises:
+        OSError: If the name is taken or copying, flushing or reading fails.
+    """
+    _copy_backup(source, backup)
+    _fsync_file(backup)
+    return _sha256(backup) == sha256
+
+
 def _save_interrupted_run(
     backup_dir: Path, manifest: dict[str, object], interrupt: BaseException
 ) -> None:
@@ -551,7 +575,7 @@ def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
                 f"The backup folder is in use by another run: {backup_dir}"
             ) from error
         for parent in parents_to_flush:
-            _fsync_folder(parent)
+            fsync_folder(parent)
     except OSError as error:
         raise CleanupRefusedError(
             f"The backup folder cannot be used: {backup_dir}: {error}"
@@ -625,7 +649,7 @@ def _clean_group(
     # 1. Every copy must still be exactly what the check saw, the group must be changeable, and
     # the plain name must be free for the kept copy.
     for number, copy in group.copies.items():
-        if not _matches(copy, hashes[number]):
+        if not matches(copy, hashes[number]):
             label = "plain file" if number == 0 else f"({number})"
             return GroupOutcome(name, "skipped", f"{label} changed after the check; untouched")
     blocker = _move_blocker(planned) or _plain_name_holder(planned)
@@ -644,12 +668,11 @@ def _clean_group(
     for copy in [planned.keep, *planned.move]:
         backup = files / copy.path.name
         try:
-            _copy_backup(copy.path, backup)
+            verified = copy_verified(copy.path, backup, hashes[copy.number])
         except FileExistsError:
             detail = f"backup name already taken: {backup}; nothing moved"
             return GroupOutcome(name, "skipped", detail, actions)
-        _fsync_file(backup)
-        if _sha256(backup) != hashes[copy.number]:
+        if not verified:
             detail = f"backup of {copy.path.name} differs; nothing moved"
             return GroupOutcome(name, "skipped", detail, actions)
         actions.append(
@@ -672,7 +695,7 @@ def _clean_group(
     # and the folder must hold no other file of the group's name, such as a newer copy that a sync
     # client added since the check.
     for number, copy in group.copies.items():
-        if not _matches(copy, hashes[number]):
+        if not matches(copy, hashes[number]):
             detail = f"{copy.path.name} changed after its backup; nothing moved"
             return GroupOutcome(name, "skipped", detail, actions)
     unseen = _other_group_files(planned, {copy.path.name for copy in group.copies.values()})
@@ -683,13 +706,13 @@ def _clean_group(
     # 4. Move the actual originals, even when they match. An editor may still hold one open.
     for copy in planned.move:
         original = originals / copy.path.name
-        if not _matches(copy, hashes[copy.number]):
+        if not matches(copy, hashes[copy.number]):
             detail = f"{copy.path.name} changed before its move"
             if _has_moved(actions):
                 return GroupOutcome(name, "stopped", detail, actions)
             return GroupOutcome(name, "skipped", f"{detail}; nothing moved", actions)
         try:
-            _rename_without_replacing(copy.path, original)
+            rename_without_replacing(copy.path, original)
         except OSError as error:
             if error.errno != errno.EXDEV:
                 raise
@@ -702,9 +725,9 @@ def _clean_group(
             actions,
             {"action": "move", "from": str(copy.path), "to": str(original)},
         )
-        _fsync_folder(originals)
-        _fsync_folder(group.folder)
-        if not _matches(copy, hashes[copy.number], path=original):
+        fsync_folder(originals)
+        fsync_folder(group.folder)
+        if not matches(copy, hashes[copy.number], path=original):
             detail = (
                 f"{copy.path.name} changed during the move. Compare {original} with the verified "
                 f"backup at {files / copy.path.name} before restoring."
@@ -756,7 +779,7 @@ def _finish_group(
         if _exists(planned.target, follow_links=False):
             return GroupOutcome(name, "stopped", "another file took the plain name", actions)
         try:
-            _rename_without_replacing(found, planned.target)
+            rename_without_replacing(found, planned.target)
             action = "rename"
         except FileExistsError:
             return GroupOutcome(name, "stopped", "another file took the plain name", actions)
@@ -777,7 +800,7 @@ def _finish_group(
         actions,
         {"action": action, "from": str(source), "to": str(planned.target), "sha256": kept_sha},
     )
-    _fsync_folder(planned.target.parent)
+    fsync_folder(planned.target.parent)
 
     if _sha256(planned.target) != kept_sha:
         return GroupOutcome(
@@ -833,7 +856,7 @@ def _append_journal(backup_dir: Path, group: str, actions: list[dict[str, object
             journal.write(lines)
             journal.flush()
             os.fsync(journal.fileno())
-        _fsync_folder(backup_dir)
+        fsync_folder(backup_dir)
     except (OSError, TypeError, ValueError, OverflowError) as error:
         raise _RecordError(f"the journal cannot be written: {error}") from error
 
@@ -858,9 +881,9 @@ def _flush_backup_folders(backup_dir: Path, files: Path, originals: Path) -> Non
     for tree in (files, originals):
         folder = tree
         while folder != backup_dir:
-            _fsync_folder(folder)
+            fsync_folder(folder)
             folder = folder.parent
-    _fsync_folder(backup_dir)
+    fsync_folder(backup_dir)
 
 
 def _fsync_file(path: Path) -> None:
@@ -885,7 +908,7 @@ def _fsync_file(path: Path) -> None:
         os.close(descriptor)
 
 
-def _fsync_folder(path: Path) -> None:
+def fsync_folder(path: Path) -> None:
     """Flush a folder to disk, so that the names created in it last, where the system can.
 
     Windows cannot open folders for flushing. Some network and FUSE volumes explicitly
@@ -920,7 +943,7 @@ def _copy_backup(source: Path, backup: Path) -> None:
         FileExistsError: If any entry already holds the backup name.
         OSError: If the file or its metadata cannot be copied.
     """
-    with _open_regular_file(source) as original, backup.open("xb") as destination:
+    with open_regular_file(source) as original, backup.open("xb") as destination:
         shutil.copyfileobj(original, destination)
     shutil.copystat(source, backup)
 
@@ -937,7 +960,7 @@ def _has_moved(actions: list[dict[str, object]]) -> bool:
     return any(action["action"] == "move" for action in actions)
 
 
-def _matches(copy: CopyFile, sha256: str | None, *, path: Path | None = None) -> bool:
+def matches(copy: CopyFile, sha256: str | None, *, path: Path | None = None) -> bool:
     """Return True if the copy's file has the size, modification time, and hash the check recorded.
 
     Args:
@@ -1076,7 +1099,7 @@ def _windows_open(path: Path, access: int) -> int:
     return int(handle)
 
 
-def _open_regular_file(path: Path) -> BinaryIO:
+def open_regular_file(path: Path) -> BinaryIO:
     """Open only a regular file, even if another entry takes its place before the open.
 
     Do not follow a link at the final name. On POSIX, a FIFO swapped in after lstat
@@ -1111,7 +1134,7 @@ def _open_regular_file(path: Path) -> BinaryIO:
         raise
 
 
-def _rename_without_replacing(source: Path, target: Path) -> None:
+def rename_without_replacing(source: Path, target: Path) -> None:
     """Move a file only if the system can reserve the destination atomically.
 
     A plain POSIX rename can overwrite an arrival. Linking and then unlinking the source
@@ -1307,7 +1330,7 @@ def _cannot_check(backup_dir: Path, error: OSError | RuntimeError) -> CleanupRef
 def _sha256(path: Path) -> str:
     """Return the SHA-256 hex digest of a file, read in chunks."""
     digest = hashlib.sha256()
-    with _open_regular_file(path) as handle:
+    with open_regular_file(path) as handle:
         while chunk := handle.read(_HASH_CHUNK):
             digest.update(chunk)
     return digest.hexdigest()

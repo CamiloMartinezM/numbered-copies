@@ -10,12 +10,13 @@ Sync clients sometimes leave several versions of one file side by side as `name.
 
 - Find every group of numbered copies in a folder tree, deterministically: the same folder state always gives the same groups, results, and report.
 - Check a fixed set of rules and show each as green (fine), yellow (a warning), or red (do not proceed), with counts and the groups that fail.
+- Identify vault notes matching older mirror copies and restore individually reviewed possible reverts from a local mirror before cleanup.
 - Clean up only what the rules clear, or what a person reviewed and accepted, keeping the highest-numbered copy under the plain name.
 - Preserve every verified snapshot and every moved original. Record enough information to recover both after an interruption, and stop if a moved file differs or a record cannot be written.
 
 ## Non-goals
 
-- Restoring another folder from the kept copies, or merging the contents of different copies.
+- Synchronizing folders, merging edits, inferring the user's intended version or recovering deleted notes from trash.
 - Renaming or merging numbered folders: they are reported and never changed themselves. The groups inside them are warned, and cleaned only when asked.
 - Talking to any cloud API: the tool sees only the local file system.
 
@@ -77,6 +78,18 @@ A red group needs a person to look at it. `check --write-flagged FILE` lists the
 - A line that is neither a comment nor a fingerprint and a path is an error, so a typo cannot silently accept or skip a group.
 - An entry written by hand for a group that fails rule 9 does not accept it: the group stays flagged and unaccepted, and `check` names its path as not acceptable, as it names stale entries. `clean` refuses while a group is flagged, and its refusal suggests `--accept` only when some flagged group can be accepted; it also counts the flagged groups that fail rule 9.
 
+## Vault comparison and recovery
+
+Run `compare VAULT MIRROR` while the mirror still has the numbered copies. The vault side supplies individual Markdown notes, including notes that form no group there. The mirror side uses the same group builder as `scan`. Each side is indexed by the casefolded relative path of the note or plain file. Keeping all entries for each key exposes collisions across folders. An exact vault spelling is required for `--restore` so matching cannot silently redirect a selection. Neither tree includes `.trash`. The walk inspects directory entries without following links and the reader opens only regular files.
+
+SHA-256 equality to the kept copy takes priority over an identical older copy. An older match alone cannot distinguish a sync revert from a deliberate edit. A differing note counts as newer only when its modification time exceeds every mirror time. Clock skew and coarse timestamps make this a hint. Every other difference is divergent. Neither kind of difference authorizes a restore.
+
+The command refuses an incomplete scan or a selection outside the eligible possible reverts. Nested groups and shared copy numbers are ambiguous. A red result on any group rule blocks restore, including an empty kept copy or a newer sibling. Explicit selection acknowledges warnings. Each run compares the files again and binds its plan to the observed metadata and hashes.
+
+Recovery uses the same exclusive snapshot and no-replace operations as cleanup. The mirror can be on another filesystem because the kept bytes are staged in the backup folder on the vault's filesystem. A flushed manifest describes all planned paths and both hashes before any note moves. After preparing every snapshot and staged file, the command repeats the comparison and checks the requested paths against the reviewed plan. It rechecks each mirror group on both sides of moving the vault original, verifies the moved original and staged file, then installs and verifies the staged bytes. Preserving the original separately from the snapshot protects late writes through open handles.
+
+Each rename is atomic. The pair leaves a gap in which another program can take the vault name. Failures stop the batch and leave the recovery files for inspection. Automatic rollback could overwrite a concurrent edit. The command assumes stable folder trees and paused writers, with no locks or control over sync clients.
+
 ## Cleanup
 
 If even one folder could not be listed, the scan may have missed groups. Rule 10 stays yellow and the verdict explains that cleanup is blocked. A dry run shows the partial plan and exits 1 unless a flagged group already prevents planning (exit 2). `clean --apply` checks the list of unreadable folders before planning and exits 2 if the list has any entries, even if there are no groups. This prevents confirmation, backups and changes to other groups. Neither accepting nor skipping groups can make a scan complete.
@@ -131,5 +144,5 @@ The walk uses paths as given and prunes excluded folders, symlinked folders and 
 ## Implementation
 
 - Python 3.12 or later, managed with uv; `cyclopts` for the command line and `rich` for output.
-- `src/numbered_copies/`: `files.py` (folder walking), `copies.py` (name parsing, groups, file content), `rules.py` (rules, reports, accept files), `cleanup.py` (plan, backups, manifest, journal), `cli.py` (commands).
+- `src/numbered_copies/`: `files.py` (folder walking), `copies.py` (name parsing, groups, file content), `rules.py` (rules, reports, accept files), `cleanup.py` (plan, backups, manifest, journal), `compare.py` (vault comparison and reviewed restores), `cli.py` (commands).
 - Tests build their folders in `tmp_path` and never touch real folders; `ruff`, `ruff format`, and strict `mypy` gate every change.

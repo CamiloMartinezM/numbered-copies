@@ -16,6 +16,7 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#usage">Usage</a> ·
+  <a href="#comparing-a-vault-with-a-mirror">Compare a vault</a> ·
   <a href="#rules">Rules</a> ·
   <a href="#reviewing-flagged-groups">Reviewing flagged groups</a> ·
   <a href="#cleanup">Cleanup</a> ·
@@ -31,11 +32,12 @@ Sync clients sometimes leave several versions of one file side by side: `notes.m
 ## Highlights
 
 - **Every group in a folder tree.** A plain file and its copies form a group, compared ignoring case, so `Notes.md` and `notes (1).md` belong together, and `archive (1).tar.gz` is a copy of `archive.tar.gz`.
-- **Ten rules before any change.** `check` compares the copies' sizes, characters, modification times and lines, and shows each rule as green, yellow or red.
+- **Ten cleanup rules.** `check` compares the copies' sizes, characters, modification times and lines, and shows each rule as green, yellow or red.
 - **Dry run by default.** With `--apply`, cleanup saves a verified snapshot of every copy, then moves older originals into a separate folder so late edits survive too.
 - **Doubtful groups wait for you.** A flagged group stays as it is until you review it (`check --diff`) and accept it (`--accept`).
 - **Handles renumbering.** It moves older copies from the highest number down and finds the kept copy by its hash when the sync client renumbers the files.
 - **Read-only by default.** `scan` reads metadata. `check` reads the copies and only writes reports you request with `--json` or `--write-flagged`.
+- **Find possible reverts.** Before cleanup, `compare` checks vault notes against the mirror's numbered copies. You can restore individual notes after review.
 
 ## Where numbered copies come from
 
@@ -87,9 +89,9 @@ numbered-copies clean ~/Sync --skip-flagged --include-warned --apply
 
 Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"`. From a clone, prefix the commands with `uv run`.
 
-`--exclude-dir NAME` (repeatable, glob patterns such as `.git` or `.*`) skips folders with everything below them. Symlinked folders and Windows junctions are never followed.
+For `scan`, `check` and `clean`, `--exclude-dir NAME` (repeatable, glob patterns such as `.git` or `.*`) skips folders with everything below them. Symlinked folders and Windows junctions are never followed.
 
-Each command collects files and folders in one walk. The summary names numbered folders such as `Projects (1)` and folders that could not be listed. It shows up to 20 relative paths of each kind, followed by "and N more" for longer lists. `check --json` keeps the full lists in `numbered_dirs` and `unreadable_dirs`, with absolute paths as walked. Numbered folders are never renamed or merged.
+These three commands collect files and folders in one walk. The summary names numbered folders such as `Projects (1)` and folders that could not be listed. It shows up to 20 relative paths of each kind, followed by "and N more" for longer lists. `check --json` keeps the full lists in `numbered_dirs` and `unreadable_dirs`, with absolute paths as walked. Numbered folders are never renamed or merged.
 
 `scan` exits 1 if it could not list a folder, because groups may be missing, and 0 otherwise. Numbered folders alone leave it at 0. An incomplete scan makes rule 10 yellow, so `check` exits 1 unless a red result or another error makes it exit 2.
 
@@ -98,6 +100,39 @@ If multiple files share a copy number, `scan` and `check` list each file and mar
 Before scanning, `check` validates both report paths. Their parent folders must exist. Use different files for `--json`, `--write-flagged` and `--accept`, even when multiple names refer to the same file. Each destination must be new, empty or an earlier report of the same kind. A flagged report is reusable only while all entries remain commented out. Save your review under a separate name before requesting another report.
 
 An invalid path or an unreadable accept file exits with code 2 before scanning. A write failure after the verdict also exits with code 2. The command identifies the affected option, path and reason. When both reports are requested, JSON is written first. A failed write stops the command and any completed report remains available.
+
+## Comparing a vault with a mirror
+
+**Compare before cleaning the mirror.** Cleanup removes the older versions that can identify a reverted note. Make both folders available locally, close editors and pause every sync client, including Remotely Save and the desktop client. Keep sync paused through review and recovery. The command cannot pause syncing or fix the underlying sync bug.
+
+```sh
+numbered-copies compare ~/Vault ~/Mirror
+numbered-copies check ~/Mirror --diff
+
+# After reviewing the notes, preview the selected restores
+numbered-copies compare ~/Vault ~/Mirror --restore "Ideas/Travel.md" --restore Notes.md
+
+# Apply those same selections with a fresh backup folder
+numbered-copies compare ~/Vault ~/Mirror --restore "Ideas/Travel.md" --restore Notes.md \
+    --apply --backup-dir ~/vault-recovery
+```
+
+`compare` pairs each Markdown note (`.md`, ignoring case) with the mirror **group** at the same relative path, ignoring case in folder and file names. A single mirror file supplies no group. The report names vault notes with no mirror group and mirror groups with no vault note. When a scan is incomplete, a missing match on that side is marked uncertain. The command skips `.trash` in both trees. Ambiguous paths, unreadable files, links, junctions and special files cannot supply a match.
+
+| Result | Evidence, in order |
+|---|---|
+| In sync | The vault SHA-256 matches the kept copy, even if an older copy is identical |
+| Possible revert | It matches an older copy, including the plain file. The older version could be intentional |
+| Newer in vault | It differs from every copy and its modification time is strictly later than all of theirs. Device clocks can disagree |
+| Diverged | The bytes differ and at least one mirror copy is as recent or newer |
+
+Only a possible revert in an unflagged group is eligible. Review any warnings and check the actual files. Specify the **exact vault spelling** of each relative path, once per `--restore`. An invalid selection or incomplete scan blocks the whole request. Each invocation checks the current files afresh. With `--apply`, the command asks for confirmation unless you pass `--yes`. The backup folder must be empty or missing, outside both trees and on the vault's filesystem. The mirror stays unchanged.
+
+Before moving any note, the command writes `manifest.json` with the planned paths and SHA-256 hashes, saves verified vault snapshots under `files/` and stages the kept copies under `staged/`. It rechecks the selection, moves each vault original to `originals/` and installs the staged file. Neither move can replace an occupied name.
+
+**If a restore stops**, keep sync paused. Earlier notes may already be restored and a vault path may be empty. The manifest is a plan. Check which paths exist and compare their hashes with the record. Look for late edits in `originals/` and at the vault path. Preserve them separately before copying a verified snapshot from `files/` back to an empty vault path. A file left in `staged/` may still be awaiting installation. Verify the vault before cleanup or resuming sync.
+
+`compare` exits 0 for a complete report, preview or successful restore, even when notes differ. It exits 1 for an incomplete report or cancellation, 2 for a refused request, 3 for a stopped restore and 130 for Ctrl+C.
 
 ## Groups and copies
 

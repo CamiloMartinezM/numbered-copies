@@ -1,0 +1,418 @@
+"""Exercise comparison and recovery through the public command on disposable trees."""
+
+import hashlib
+import io
+import json
+import os
+import sys
+from pathlib import Path
+from typing import BinaryIO
+
+import pytest
+
+from numbered_copies import cleanup
+from numbered_copies.cli import app
+from tests.helpers import before_first_call, deny_path, make_folder_link
+
+_T0 = 1_700_000_000
+
+
+@pytest.fixture
+def trees(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Two separate trees with one possible revert and a proposed backup path."""
+    vault, mirror = tmp_path / "vault", tmp_path / "mirror"
+    _write(vault / "Note.md", b"old", 3)
+    _group(mirror, "note.md")
+    return vault, mirror, tmp_path / "recovery"
+
+
+def test_read_only_comparison_prioritizes_hashes_then_strict_time(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Compare by folded relative path and expose the limits of each kind of evidence."""
+    vault, mirror, backup = trees
+    _group(mirror, "same.md", kept=b"old")
+    _write(vault / "same.md", b"old", 5)
+    _group(mirror, "sub/note.md")
+    _write(vault / "SUB/note.md", b"edit", 2)
+    _group(mirror, "tie.md")
+    _write(vault / "tie.md", b"edit", 1)
+    _group(mirror, "other.md")
+    _write(mirror / "other.md", b"old", 4)
+    _write(vault / "other.md", b"edit", 3)
+    _group(mirror, "missing.md")
+    _write(vault / "ungrouped.md", b"a", 1)
+    _write(mirror / "ungrouped.md", b"a", 1)
+    _group(mirror, ".trash/lost.md")
+    _write(vault / ".Trash/lost.md", b"old", 1)
+    _write(vault / "attachment.bin", b"data", 0)
+    before = _contents(vault), _contents(mirror)
+
+    assert _compare(vault, mirror) == 0
+    out = capsys.readouterr().out
+    assert "in sync  same.md" in out
+    assert "possible revert  Note.md" in out
+    assert "newer in vault  SUB/note.md (mtime only)" in out
+    assert "diverged  tie.md" in out
+    assert "diverged  other.md" in out
+    assert "mirror only  missing.md" in out
+    assert "no mirror group  ungrouped.md" in out
+    assert "lost.md" not in out
+    assert "attachment.bin" not in out
+    assert _compare(vault, mirror, "--restore", "Note.md", "--backup-dir", backup) == 0
+    assert "Dry run" in capsys.readouterr().out
+    assert before == (_contents(vault), _contents(mirror))
+    assert not backup.exists()
+
+
+def test_restore_only_reviewed_notes_and_recover_originals(
+    trees: tuple[Path, Path, Path],
+) -> None:
+    """The recovery record locates both old versions, the source and the destination."""
+    vault, mirror, backup = trees
+    for name in ("notes/second.md", "leave.md"):
+        _group(mirror, name)
+        _write(vault / name, b"old", 0)
+    backup.mkdir()
+    sources = _contents(mirror)
+    assert _apply(vault, mirror, backup, "--restore", "notes/second.md") == 0
+    assert _contents(vault) == {
+        "Note.md": b"old and new",
+        "notes/second.md": b"old and new",
+        "leave.md": b"old",
+    }
+    assert _contents(mirror) == sources
+    records = json.loads((backup / "manifest.json").read_bytes())["plan"]
+    assert len(records) == 2
+    for record in records:
+        note = Path(record["path"])
+        assert note.is_relative_to(vault)
+        assert Path(record["source"]).is_relative_to(mirror)
+        assert Path(record["source"]).read_bytes() == note.read_bytes()
+        assert record["source_sha256"] == hashlib.sha256(note.read_bytes()).hexdigest()
+        assert record["sha256"] == hashlib.sha256(b"old").hexdigest()
+        assert not Path(record["staged"]).exists()
+        original = Path(record["original"])
+        assert original.read_bytes() == b"old"
+        original.write_bytes(b"late save")
+        assert Path(record["backup"]).read_bytes() == b"old"
+        assert note.read_bytes() == b"old and new"
+
+
+def test_apply_requires_paths_backup_and_confirmation(
+    trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty response cancels even with eligible notes."""
+    vault, mirror, backup = trees
+    assert _compare(vault, mirror, "--apply", "--backup-dir", backup, "--yes") == 2
+    assert _compare(vault, mirror, "--apply", "--restore", "Note.md", "--yes") == 2
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert _compare(vault, mirror, "--apply", "--restore", "Note.md", "--backup-dir", backup) == 1
+    assert not backup.exists()
+    assert (vault / "Note.md").read_bytes() == b"old"
+
+
+@pytest.mark.parametrize(
+    "extra", ["note.md", "Note.md", "../Note.md", "missing.md", "new.md", "diverged.md", "same.md"]
+)
+def test_one_bad_selection_refuses_all_before_backup(
+    trees: tuple[Path, Path, Path], extra: str
+) -> None:
+    """Exact spelling, no repeated paths and an older match are all mandatory."""
+    vault, mirror, backup = trees
+    for name, data, time in (
+        ("new.md", b"edit", 3),
+        ("diverged.md", b"edit", 0),
+        ("same.md", b"old and new", 0),
+    ):
+        _group(mirror, name)
+        _write(vault / name, data, time)
+    before = _contents(vault)
+    assert _apply(vault, mirror, backup, "--restore", extra) == 2
+    assert _contents(vault) == before
+    assert not backup.exists()
+
+
+def test_refuse_unsafe_groups_and_folded_collisions(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Report uncertainty instead of picking an arbitrary path or unsafe kept copy."""
+    vault, mirror, backup = trees
+    _group(mirror, "empty.md", kept=b"")
+    _group(mirror, "smaller.md", kept=b"x")
+    _group(mirror, "nested.md")
+    _write(mirror / "nested (1) (1).md", b"new", 3)
+    _group(mirror, "strasse.md")
+    _group(mirror, "straße/a.md")
+    _group(mirror, "strasse/a.md")
+    for name in ("empty.md", "smaller.md", "nested.md", "straße.md", "strasse.md", "strasse/a.md"):
+        _write(vault / name, b"old", 0)
+        if name == "straße.md":
+            continue
+        assert _apply(vault, mirror, backup, "--restore", name) == 2
+    out = capsys.readouterr().out
+    assert "rule 9" in out
+    assert "ambiguous  nested.md" in out
+    assert "ambiguous  strasse.md" in out
+    assert "ambiguous  strasse/a.md" in out
+    assert not backup.exists()
+
+
+def test_both_roots_and_backup_must_be_separate_unlinked_folders(
+    trees: tuple[Path, Path, Path], tmp_path: Path
+) -> None:
+    """Reject nesting in either direction and a backup redirected by a junction."""
+    vault, mirror, backup = trees
+    assert _compare(vault, vault) == 2
+    assert _compare(vault, tmp_path) == 2
+    assert _compare(tmp_path, mirror) == 2
+    for path in (vault / "save", mirror / "save", tmp_path):
+        assert _apply(vault, mirror, path) == 2
+    make_folder_link(backup, mirror)
+    assert _apply(vault, mirror, backup / "save") == 2
+    assert _compare(vault, backup) == 2
+    assert not (mirror / "save").exists()
+    assert not (vault / "save").exists()
+
+
+def test_unrelated_singleton_can_make_a_folded_mirror_path_ambiguous(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Do not restore from a folded group when the exact mirror path holds another note."""
+    vault, mirror, backup = trees
+    _write(vault / "straße/a.md", b"old", 0)
+    _write(mirror / "straße/a.md", b"unrelated", 0)
+    _group(mirror, "strasse/a.md")
+    assert _apply(vault, mirror, backup, "--restore", "straße/a.md") == 2
+    assert "ambiguous  strasse/a.md" in capsys.readouterr().out
+    assert not backup.exists()
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_incomplete_listing_or_unreadable_note_blocks_restore(
+    trees: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    side: int,
+) -> None:
+    """Failure on either side cannot be treated as an empty folder or absent copy."""
+    vault, mirror, backup = trees
+    _write(vault / "hidden/a.md", b"old", 0)
+    _group(mirror, "hidden/a.md")
+    hidden = trees[side] / "hidden"
+    with monkeypatch.context() as patch:
+        deny_path(patch, "iterdir", hidden)
+        assert _compare(vault, mirror) == 1
+        out = capsys.readouterr().out
+        assert "uncertain  hidden/a.md" in out
+        assert "mirror only" not in out
+        assert "no mirror group" not in out
+        assert _apply(vault, mirror, backup) == 2
+    real_open = cleanup.open_regular_file
+    unreadable = [vault / "Note.md", mirror / "note.md"][side]
+
+    def deny_read(path: Path) -> BinaryIO:
+        """Simulate a file the user can list but cannot open.
+
+        Args:
+            path: The file to read.
+
+        Returns:
+            BinaryIO: The real file for other paths.
+
+        Raises:
+            PermissionError: For the selected unreadable file.
+        """
+        if path == unreadable:
+            raise PermissionError(str(path))
+        return real_open(path)
+
+    monkeypatch.setattr(cleanup, "open_regular_file", deny_read)
+    assert _compare(vault, mirror) == 1
+    assert _apply(vault, mirror, backup) == 2
+    assert not backup.exists()
+
+
+def test_folder_links_are_never_entered(
+    trees: tuple[Path, Path, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Junctions and symlinked folders supply no evidence."""
+    vault, mirror, backup = trees
+    _group(tmp_path / "outside", "secret.md")
+    make_folder_link(mirror / "linked", tmp_path / "outside")
+    make_folder_link(vault / "linked", tmp_path / "outside")
+    assert _apply(vault, mirror, backup) == 2
+    assert "secret.md" not in capsys.readouterr().out
+    assert not backup.exists()
+
+
+def test_special_files_and_linked_copies_are_never_evidence(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Even a higher numbered link or FIFO must not be silently left out of a group."""
+    if sys.platform == "win32":
+        pytest.skip("POSIX FIFOs and file symlinks")
+    vault, mirror, backup = trees
+    os.mkfifo(mirror / "note (2).md")
+    (mirror / "note (3).md").symlink_to(vault / "Note.md")
+    assert _apply(vault, mirror, backup) == 2
+    out = capsys.readouterr().out
+    assert "in sync" not in out
+    assert "possible revert" not in out
+    assert not backup.exists()
+
+
+def test_changed_history_of_later_selection_invalidates_entire_review(
+    trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same size and time, same possible revert, but different intervening bytes."""
+    vault, mirror, backup = trees
+    _write(vault / "next.md", b"old", 0)
+    _group(mirror, "next.md", kept=b"one")
+    _write(mirror / "next (2).md", b"old and new", 2)
+    before_first_call(
+        monkeypatch, cleanup, "copy_verified", lambda: _write(mirror / "next (1).md", b"two", 1)
+    )
+    assert _apply(vault, mirror, backup, "--restore", "next.md") == 3
+    assert _contents(vault) == {"Note.md": b"old", "next.md": b"old"}
+    assert not _contents(backup / "originals")
+
+
+@pytest.mark.parametrize("change", ["vault", "source", "added", "staged", "snapshot", "manifest"])
+def test_changes_during_preparation_stop_before_the_first_move(
+    trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """Changes to the evidence or either saved version invalidate the review."""
+    vault, mirror, backup = trees
+    target = {
+        "vault": vault / "Note.md",
+        "source": mirror / "note (1).md",
+        "added": mirror / "note (2).md",
+        "staged": backup / "staged" / "Note.md",
+        "snapshot": backup / "files" / "Note.md",
+        "manifest": backup / "manifest.json",
+    }[change]
+    real_copy = cleanup.copy_verified
+
+    def change_after_staging(source: Path, dest: Path, sha256: str | None) -> bool:
+        """Save both files for real and inject a concurrent edit after verification."""
+        verified = real_copy(source, dest, sha256)
+        if source.parent == mirror:
+            target.write_bytes(b"edit")
+        return verified
+
+    monkeypatch.setattr(cleanup, "copy_verified", change_after_staging)
+    assert _apply(vault, mirror, backup) == 3
+    assert target.read_bytes() == b"edit"
+    assert (vault / "Note.md").read_bytes() == (b"edit" if change == "vault" else b"old")
+    assert not (backup / "originals" / "Note.md").exists()
+
+
+@pytest.mark.parametrize("arrival", ["edit", "occupy"])
+def test_late_edit_or_taken_original_is_never_overwritten(
+    trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, arrival: str
+) -> None:
+    """A competing save survives even in the gap between the last check and rename."""
+    vault, mirror, backup = trees
+    original = backup / "originals" / "Note.md"
+    note = vault / "Note.md"
+    target = note if arrival == "edit" else original
+    before_first_call(
+        monkeypatch, cleanup, "rename_without_replacing", lambda: target.write_bytes(b"late")
+    )
+    assert _apply(vault, mirror, backup) == 3
+    assert original.read_bytes() == b"late"
+    assert (backup / "files" / "Note.md").read_bytes() == b"old"
+    if arrival == "edit":
+        assert not note.exists()
+    else:
+        assert note.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("event", ["arrival", "interrupt", "changed source", "late write"])
+def test_stop_after_move_with_recovery_record_and_guidance(
+    trees: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    event: str,
+) -> None:
+    """No fallback overwrites an arriving edit or installs a changed mirror version."""
+    vault, mirror, backup = trees
+    note = vault / "Note.md"
+    rename = cleanup.rename_without_replacing
+
+    def move_then_react(source: Path, target: Path) -> None:
+        """Check the durable plan, move the live file, then simulate another client.
+
+        Args:
+            source: File being moved.
+            target: Its new name.
+
+        Raises:
+            KeyboardInterrupt: When testing interruption during the install.
+        """
+        record = json.loads((backup / "manifest.json").read_bytes())["plan"][0]
+        assert Path(record["backup"]).read_bytes() == b"old"
+        assert record["source_sha256"] == hashlib.sha256(b"old and new").hexdigest()
+        rename(source, target)
+        if event == "late write":
+            if target == note:
+                Path(record["original"]).write_bytes(b"late")
+            return
+        if source == note:
+            if event == "interrupt":
+                raise KeyboardInterrupt
+            if event == "arrival":
+                note.write_bytes(b"keep me")
+            else:
+                (mirror / "note (1).md").write_bytes(b"changed")
+
+    monkeypatch.setattr(cleanup, "rename_without_replacing", move_then_react)
+    assert _apply(vault, mirror, backup) == (130 if event == "interrupt" else 3)
+    out = capsys.readouterr().out
+    assert "manifest.json" in out
+    assert "originals/" in out
+    if event == "late write":
+        assert (backup / "originals" / "Note.md").read_bytes() == b"late"
+        assert (backup / "files" / "Note.md").read_bytes() == b"old"
+        assert note.read_bytes() == b"old and new"
+        return
+    assert (backup / "originals" / "Note.md").read_bytes() == b"old"
+    assert (backup / "staged" / "Note.md").read_bytes() == b"old and new"
+    if event == "arrival":
+        assert note.read_bytes() == b"keep me"
+    else:
+        assert not note.exists()
+
+
+def _write(path: Path, data: bytes, seconds: int) -> None:
+    """Write a note with a fixed modification time relative to the test epoch."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    os.utime(path, (_T0 + seconds, _T0 + seconds))
+
+
+def _group(root: Path, name: str, kept: bytes = b"old and new") -> None:
+    """Make a plain file and copy 1 with strictly increasing times."""
+    path = root / name
+    _write(path, b"old", 0)
+    _write(path.with_stem(f"{path.stem} (1)"), kept, 1)
+
+
+def _contents(root: Path) -> dict[str, bytes]:
+    """Capture a small ordinary test tree for comparison before and after the command."""
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def _compare(*tokens: str | Path) -> int:
+    """Run the real compare command and return its exit code."""
+    result = app(["compare", *map(str, tokens)], result_action="return_value", exit_on_error=False)
+    assert isinstance(result, int)
+    return result
+
+
+def _apply(vault: Path, mirror: Path, backup: Path, *extra: str) -> int:
+    """Request a restore of Note.md with any extra options under test."""
+    return _compare(
+        vault, mirror, "--restore", "Note.md", "--apply", "--backup-dir", backup, "--yes", *extra
+    )
