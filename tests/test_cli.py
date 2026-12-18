@@ -199,6 +199,56 @@ def test_relative_folders_with_ordinary_parent_traversal(
     assert (tmp_path / "new/cleanup/files/a.md").read_bytes() == b"old\n"
 
 
+def test_nested_group_summary_counts_the_shared_path_once(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """The middle file counts once in the totals and appears in both flagged groups."""
+    _ladder(root, "a.md", ["a", "ab"])
+    (root / "a (1) (1).md").write_bytes(b"abc")
+    summary = "3 files scanned, 2 groups, 3 files in groups (6.0 B)"
+    assert _run("scan", root) == 0
+    assert summary in capsys.readouterr().out
+
+    report = tmp_path / "report.json"
+    assert _run("check", root, "--json", report) == 2
+    output = capsys.readouterr().out
+    assert summary in output
+    assert output.count("9: nested copies") == 2
+    groups = json.loads(report.read_bytes())["groups"]
+    assert {g["group"]: [(c["name"], c["size"]) for c in g["copies"]] for g in groups} == {
+        "a.md": [("a.md", 1), ("a (1).md", 2)],
+        "a (1).md": [("a (1).md", 2), ("a (1) (1).md", 3)],
+    }
+
+    assert _run("clean", root) == 2
+    assert summary in capsys.readouterr().out
+
+
+def test_scan_counts_disjoint_groups_with_the_same_names_in_different_folders(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Identical file names in separate folders contribute independently."""
+    _ladder(root, "a.md", ["a", "ab"])
+    _ladder(root / "sub", "a.md", ["abc", "abcd"])
+
+    assert _run("scan", root) == 0
+    assert "4 files scanned, 2 groups, 4 files in groups (10.0 B)" in capsys.readouterr().out
+
+
+def test_scan_counts_both_hard_links_sharing_a_copy_number(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Two names count separately even when their casefolded names and file identity match."""
+    _, copy = _ladder(root, "ss.md", ["a", "ab"])
+    alias = root / "ß (1).md"
+    if alias.exists():
+        pytest.skip("this volume treats the two spellings as one name")
+    alias.hardlink_to(copy)
+
+    assert _run("scan", root) == 0
+    assert "3 files in groups (5.0 B)" in capsys.readouterr().out
+
+
 def test_scan_and_check_show_every_file_sharing_a_copy_number(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
 ) -> None:

@@ -34,6 +34,8 @@
 
 - The scan collects files and folders in one walk. If any folder could not be listed, `clean --apply` refuses with exit 2 before confirmation or backup, even with nothing planned. A dry run shows a partial plan and exits 1 unless another refusal takes precedence. The exit codes of `scan` and `check` are unchanged (#59).
 
+- `scan`, `check` and `clean` now count each path once in the file and byte totals, even when it belongs to two nested groups. Both groups still list the shared file (#114).
+
 - For Python callers, `plan_cleanup` now returns a `CleanupPlan` to pass to `apply_cleanup`. The plan records the absolute scan path, whether any folders were unreadable and which groups were selected or left out. Applying an incomplete plan or using a different root raises `CleanupRefusedError` before backup, even with no selected groups (#95).
 
 - `clean --apply` saves verified snapshots under `files/` and atomically moves older originals to `originals/` without replacing existing entries. Late writes survive separately from the snapshots. A mismatch after a move stops cleanup. The backup folder must be on the same filesystem and needs space for both trees. The plan and journal now describe moves for recovery after interruption (#48).
