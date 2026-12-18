@@ -211,6 +211,8 @@ def apply_restore(plan: list[Restore], vault: Path, mirror: Path, backup: Path) 
     current = plan_restore(compare_folders(vault, mirror), paths, vault, mirror, None)
     if current != plan:
         raise ValueError("The reviewed notes or mirror groups changed. Compare again.")
+    for item, record in zip(plan, records, strict=True):
+        _check_prepared_files(item, record)
     fileops.check_folders(backup)
     with fileops.open_regular_file(manifest) as saved:
         if saved.read(len(contents) + 1) != contents:
@@ -347,6 +349,26 @@ def _compare_note(vault: Path, path: str, group: Group) -> Finding:
     return Finding(path, "diverged")
 
 
+def _check_prepared_files(item: Restore, record: dict[str, str]) -> None:
+    """Verify both saved versions before the first move and again before this note moves.
+
+    Args:
+        item: The reviewed vault note and mirror group.
+        record: Its recovery paths and hashes in the manifest.
+
+    Raises:
+        OSError: If either file changed or cannot be checked.
+    """
+    staged = Path(record["staged"])
+    snapshot = Path(record["backup"])
+    fileops.check_folders(staged.parent)
+    if not cleanup.matches(item.group.kept, record["source_sha256"], path=staged):
+        raise OSError(f"Staged file changed: {staged}")
+    fileops.check_folders(snapshot.parent)
+    if not cleanup.matches(item.note, item.sha256, path=snapshot):
+        raise OSError(f"Snapshot changed: {snapshot}")
+
+
 def _install(item: Restore, record: dict[str, str]) -> None:
     """Retain the original and install the staged file without replacing an arrival.
 
@@ -359,18 +381,14 @@ def _install(item: Restore, record: dict[str, str]) -> None:
     """
     note = item.note
     original = Path(record["original"])
-    snapshot = Path(record["backup"])
     staged = Path(record["staged"])
     source = item.group.kept
     _check_group(item)
-    for folder in (original.parent, note.path.parent, staged.parent, snapshot.parent):
-        fileops.check_folders(folder)
-    if not cleanup.matches(source, record["source_sha256"], path=staged):
-        raise OSError(f"Staged file changed: {staged}")
-    if not cleanup.matches(note, item.sha256, path=snapshot) or not cleanup.matches(
-        note, item.sha256
-    ):
-        raise OSError(f"Note or snapshot changed: {note.path}")
+    _check_prepared_files(item, record)
+    fileops.check_folders(original.parent)
+    fileops.check_folders(note.path.parent)
+    if not cleanup.matches(note, item.sha256):
+        raise OSError(f"Note changed: {note.path}")
     cleanup.rename_without_replacing(note.path, original)
     fileops.fsync_folder(original.parent)
     fileops.fsync_folder(note.path.parent)
