@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from numbered_copies import copies
+from numbered_copies import copies, fileops
 from numbered_copies.cleanup import plan_cleanup
 from numbered_copies.copies import FileContent, Group, read_content, scan_folder
 from numbered_copies.rules import (
@@ -24,6 +24,7 @@ from numbered_copies.rules import (
     format_time,
     read_accept_file,
 )
+from tests.helpers import before_first_call
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 GROWING: dict[int, tuple[str | bytes, int]] = {0: ("a\n", 0), 1: ("a\nb\n", 10)}  # a clear group
@@ -457,6 +458,75 @@ def test_rule_5_names_skipped_files_even_when_text_and_binary_differ(
     assert _status(report, 5) is Status.RED
     assert "UTF-8" in _detail(report, 5)
     assert "(1) too large to compare" in _detail(report, 5)
+
+
+@pytest.mark.parametrize("entry", ["symlink", "directory after scan"])
+def test_non_regular_copy_cannot_be_accepted(tmp_path: Path, entry: str) -> None:
+    """A review or a trusted match cannot authorize a non-regular group entry."""
+    root = tmp_path / "scanned"
+    reviewed = _reviewed_fingerprint(root)
+    kept = root / "x (1).md"
+    trusted = tmp_path / "trusted"
+    _ladder(trusted, "x.md", {0: FLAGGED[1]})
+    if entry == "symlink":
+        target = kept.rename(tmp_path / "outside.md")
+        try:
+            kept.symlink_to(target)
+        except OSError as error:
+            pytest.skip(f"cannot create a file symlink here: {error}")
+        scan = scan_folder(root)
+        assert scan.groups[0].kept.size == kept.lstat().st_size
+    else:
+        scan = scan_folder(root)
+        kept.unlink()
+        kept.mkdir()
+
+    report = check_folder(scan, accepted={"x.md": Review(reviewed)})
+
+    (group,) = report.groups
+    assert _status(group, 9) is Status.RED
+    assert not group.acceptable
+    assert group.acceptance is None
+    assert group.contents[1].error
+    assert group.contents[1].sha256 is None
+    assert group.contents[1].text is None
+    assert accept_trusted(report, trusted).groups[0].acceptance is None
+    assert not plan_cleanup(report, skip_flagged=True, include_warned=True).selected
+    with pytest.raises(ValueError, match="fails rule 9"):
+        check_folder(scan, accepted={"x.md": Review(reviewed, keep_all=True)})
+
+
+@pytest.mark.parametrize("when", ["before open", "after open"])
+def test_replacement_during_open_cannot_supply_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """A different file with the same bytes, size and time is still a replacement."""
+    root = tmp_path / "scanned"
+    reviewed = _reviewed_fingerprint(root)
+    plain = root / "x.md"
+    _ladder(tmp_path, "replacement.md", {0: FLAGGED[0]})
+    scan = scan_folder(root)
+
+    def replace_plain() -> None:
+        """Move the original aside and put the matching file under the plain name."""
+        plain.rename(tmp_path / "saved.md")
+        (tmp_path / "replacement.md").rename(plain)
+
+    if when == "after open":
+        before_first_call(monkeypatch, os, "fstat", replace_plain)
+    elif sys.platform == "win32":
+        before_first_call(monkeypatch, fileops, "windows_open", replace_plain)
+    else:
+        before_first_call(monkeypatch, os, "open", replace_plain)
+
+    report = check_folder(scan, accepted={"x.md": Review(reviewed)})
+
+    (group,) = report.groups
+    assert (tmp_path / "saved.md").exists()
+    assert _status(group, 9) is Status.RED
+    assert group.acceptance is None
+    assert group.contents[0].sha256 is None
+    assert not plan_cleanup(report, skip_flagged=True, include_warned=True).selected
 
 
 def test_copy_rewritten_after_the_scan_is_red_for_rule_9_and_not_evaluated(

@@ -103,7 +103,7 @@ def require_separate(first: Path, second: Path) -> None:
 
 
 def open_regular_file(path: Path) -> BinaryIO:
-    """Open only a regular file, even if another entry takes its place before the open.
+    """Open a regular file and verify that it is the entry inspected before the open.
 
     Do not follow a link at the final name. On POSIX, a FIFO swapped in after lstat
     must not block the open before we can check the descriptor.
@@ -115,9 +115,10 @@ def open_regular_file(path: Path) -> BinaryIO:
         BinaryIO: The open file.
 
     Raises:
-        OSError: If the file cannot be opened or is no longer a regular file.
+        OSError: If the file cannot be opened, is not regular or was replaced.
     """
-    if not S_ISREG(path.lstat().st_mode):
+    entry = path.lstat()
+    if not S_ISREG(entry.st_mode):
         raise OSError(errno.EINVAL, "expected a regular file", str(path))
     if sys.platform == "win32":
         handle = windows_open(path, _GENERIC_READ)
@@ -129,8 +130,11 @@ def open_regular_file(path: Path) -> BinaryIO:
     else:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        if not S_ISREG(os.fstat(descriptor).st_mode):
+        opened = os.fstat(descriptor)
+        if not S_ISREG(opened.st_mode):
             raise OSError(errno.EINVAL, "expected a regular file", str(path))
+        if not os.path.samestat(entry, opened):
+            raise OSError(f"File replaced while opening: {path}")
         return os.fdopen(descriptor, "rb")
     except OSError:
         os.close(descriptor)

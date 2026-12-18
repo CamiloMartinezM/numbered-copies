@@ -34,7 +34,6 @@ from numbered_copies.copies import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
-    from typing import BinaryIO
 
 __all__ = [
     "ACCEPTABLE_RULES",
@@ -285,7 +284,6 @@ def check_folder(
     scan: ScanResult,
     *,
     accepted: Mapping[str, Review] | None = None,
-    opener: Callable[[Path], BinaryIO] | None = None,
     on_group: Callable[[GroupReport], None] | None = None,
 ) -> FolderReport:
     """Read every copy of every group and evaluate all ten rules.
@@ -297,7 +295,6 @@ def check_folder(
         scan: The scan to judge.
         accepted: Reviews by relative group path. An acceptance applies only while the
             group's copies still have the reviewed fingerprint.
-        opener: Optional file opener for checks that must refuse links and special files.
         on_group: Called with each group's report as soon as it is ready, for progress output.
 
     Returns:
@@ -318,7 +315,6 @@ def check_folder(
                 copy.path,
                 scanned_size=copy.size,
                 scanned_mtime_ns=copy.mtime_ns,
-                opener=fileops.open_regular_file if keep_all else opener,
             )
             for number, copy in group.copies.items()
         }

@@ -958,7 +958,6 @@ def _check(
             report = check_folder(
                 result,
                 accepted=accepted,
-                opener=fileops.open_regular_file if trust_from else None,
                 on_group=lambda _report: progress.advance(task),
             )
         except ValueError as error:

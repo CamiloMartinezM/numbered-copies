@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -17,7 +18,7 @@ from cyclopts import CycloptsError
 from rich.console import Console, ConsoleDimensions
 from rich.prompt import Confirm
 
-from numbered_copies import cleanup, cli, copies
+from numbered_copies import cleanup, cli, copies, fileops
 from numbered_copies.cli import app
 from numbered_copies.compare import compare_folders
 from numbered_copies.copies import ScanResult, scan_folder
@@ -94,6 +95,7 @@ def test_scan_lists_groups_without_reading_content(
         raise AssertionError("scan opened a file")
 
     monkeypatch.setattr(Path, "open", refuse_open)
+    monkeypatch.setattr(fileops, "open_regular_file", refuse_open)
 
     assert _run("scan", root) == 0
     assert "a.md" in capsys.readouterr().out
@@ -370,6 +372,40 @@ def test_a_long_list_of_numbered_folders_ends_with_a_count(
     assert len(lines) == 21
     assert lines[0] == "Dir (1)"
     assert lines[-1] == "... and 5 more"
+
+
+@pytest.mark.parametrize("command", ["check", "clean"])
+def test_numbered_fifo_fails_rule_9_without_waiting_for_a_writer(
+    root: Path, tmp_path: Path, command: str
+) -> None:
+    """Bound each CLI run so a blocking open cannot hang the test suite."""
+    if sys.platform == "win32":
+        pytest.skip("requires a POSIX FIFO")
+    _, middle, kept = _ladder(root, "a.md", ["a\n", "b\n", "a\nb\n"])
+    middle.unlink()
+    os.mkfifo(middle)
+    report = tmp_path / "report.json"
+    options = ["--json", str(report)] if command == "check" else []
+
+    result = subprocess.run(
+        [sys.executable, "-m", "numbered_copies", command, str(root), *options],
+        capture_output=True,
+        check=False,
+        env=os.environ | {"COLUMNS": "200", "TTY_COMPATIBLE": "0"},
+        timeout=10,
+    )
+
+    assert result.returncode == 2, result.stderr
+    assert b"9: could not read (1)" in result.stdout
+    if command == "check":
+        (group,) = json.loads(report.read_bytes())["groups"]
+        assert group["acceptance"] is None
+        assert group["copies"][1]["sha256"] is None
+        assert group["copies"][1]["error"]
+    else:
+        assert b"fails rule 9" in result.stdout
+    assert middle.is_fifo()
+    assert kept.read_bytes() == b"a\nb\n"
 
 
 def test_check_exit_codes_green_yellow_red(
