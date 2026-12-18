@@ -22,7 +22,7 @@ from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Literal
 
 from numbered_copies import __version__, fileops, keep_all
-from numbered_copies.copies import group_key, group_unchanged, parse_copy_name
+from numbered_copies.copies import check_nesting, group_key, group_unchanged, parse_copy_name
 from numbered_copies.rules import Status, trusted_match
 
 if sys.platform == "win32" or TYPE_CHECKING:
@@ -370,7 +370,8 @@ def apply_cleanup(
     """Clean the planned groups one by one, backing up every copy before moving any.
 
     Recheck the group and the paths to its snapshots and originals after flushing the
-    backups and their journal entries. These checks do not lock out concurrent writers.
+    backups and their journal entries. Check for nesting again as files move or change
+    names. These checks do not lock out concurrent writers.
     For keep-all, rename each numbered file in place. Otherwise move older originals
     from the highest number down, verifying each before and after the move. Find the
     kept copy by hash and give it the plain name. Every move and
@@ -940,6 +941,9 @@ def _clean_group(
             and _find_by_hash(planned, kept_sha) != copy.path
         ):
             return GroupOutcome(name, "stopped", f"{copy.path.name} reappeared", actions)
+        # The search for the kept copy checks the listing after the last move.
+        if copy != planned.move[-1]:
+            check_nesting(group, os.listdir(group.folder))
 
     return _finish_group(planned, name, kept_sha, backup_dir, actions, folders)
 
@@ -1330,6 +1334,9 @@ def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
 
     Returns:
         Path | None: Where the kept copy is now, or None if no name holds it.
+
+    Raises:
+        OSError: If the group is nested or the folder cannot be checked for nesting.
     """
     for path in _kept_copy_candidates(planned):
         try:
@@ -1350,12 +1357,13 @@ def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
         list[Path]: The kept copy's own path, the plain name, then every file in the group's
             folder whose name parses as a copy of the group's plain name, under any number, in
             number order. Plain names are compared by `group_key`.
+
+    Raises:
+        OSError: If the group is nested or the folder cannot be checked for nesting.
     """
     group = planned.report.group
-    try:
-        names = os.listdir(group.folder)
-    except OSError:
-        names = []
+    names = os.listdir(group.folder)
+    check_nesting(group, names)
     copies = _copy_names(names, group_key(group.plain_name))
     others = [group.folder / name for _number, name in copies]
     candidates: list[Path] = []
@@ -1387,9 +1395,9 @@ def _other_group_files(planned: PlannedGroup, known: set[str]) -> list[str]:
         list[str]: The other names, sorted.
 
     Raises:
-        OSError: If the folder cannot be listed, or a name in it cannot be looked at for a reason
-            other than "missing"; the caller skips the group before its first move and stops
-            the run after it.
+        OSError: If the group is nested, the folder cannot be listed, or a name cannot be
+            checked for a reason other than "missing". The caller skips the group before
+            its first move and stops the run after it.
     """
     group = planned.report.group
     key = group_key(group.plain_name)
@@ -1411,6 +1419,8 @@ def _other_group_files(planned: PlannedGroup, known: set[str]) -> list[str]:
         other = missing.pop(name.casefold(), None)
         if other is None or not os.path.samefile(path, group.folder / other):
             others.append(name)
+    if not others:
+        check_nesting(group, names)
     return others
 
 

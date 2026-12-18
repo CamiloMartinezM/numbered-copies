@@ -21,7 +21,7 @@ from numbered_copies import fileops
 from numbered_copies.files import walk_tree
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
     from typing import BinaryIO
 
 __all__ = [
@@ -31,6 +31,7 @@ __all__ = [
     "FileContent",
     "Group",
     "ScanResult",
+    "check_nesting",
     "copy_suffix",
     "group_key",
     "group_unchanged",
@@ -551,6 +552,44 @@ def group_unchanged(group: Group) -> bool:
     }
     current, _ = groups_in_folder(group.folder, names, follow_symlinks=False)
     return group in current
+
+
+def check_nesting(group: Group, names: Iterable[str]) -> None:
+    """Recheck rule 9 for a planned group against one current folder listing.
+
+    Args:
+        group: The group as checked.
+        names: All entry names in its folder, including directories.
+
+    Raises:
+        OSError: If the group is now nested or a relevant entry cannot be inspected.
+    """
+    # A parent group and all possible child groups share at least this stem, even
+    # when the number comes before a compound extension instead of the last suffix.
+    parent = parse_copy_name(group.plain_name)
+    base = parent[0] if parent else group.plain_name
+    stem = group_key(base.removesuffix(copy_suffix(base)))
+    # Put back names that cleanup has moved. Neither a change in capitals nor giving
+    # the kept copy a previously missing plain name should add a file to this check.
+    key = group_key(group.plain_name)
+    original = {copy.path.name for copy in group.copies.values()}
+    known = {group_key(name) for name in original} | {key}
+    files = set()
+    for name in names:
+        folded = group_key(name)
+        if folded in known or not folded.startswith(stem):
+            continue
+        path = group.folder / name
+        try:
+            if not S_ISDIR(path.lstat().st_mode) or path.is_junction():
+                files.add(name)
+        except FileNotFoundError:
+            continue
+    if not files:
+        return
+    current, _ = groups_in_folder(group.folder, original | files, follow_symlinks=False)
+    if any(g.nested and group_key(g.plain_name) == key for g in current):
+        raise OSError(f"nested copies involving {group.plain_name} (rule 9)")
 
 
 def _stat_copy(path: Path, number: int, *, follow_symlinks: bool) -> CopyFile:

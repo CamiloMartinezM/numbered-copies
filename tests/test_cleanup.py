@@ -32,7 +32,14 @@ from numbered_copies.cleanup import (
     plan_cleanup,
 )
 from numbered_copies.copies import scan_folder
-from numbered_copies.rules import FolderReport, Review, accept_trusted, check_folder, fingerprint
+from numbered_copies.rules import (
+    FolderReport,
+    Review,
+    Status,
+    accept_trusted,
+    check_folder,
+    fingerprint,
+)
 from tests.helpers import before_first_call, deny_path, make_dangling_link, make_folder_link
 
 if sys.platform == "win32":
@@ -1160,6 +1167,93 @@ def test_copy_added_after_the_check_skips_its_group_before_any_move(
     assert [a["action"] for a in outcomes[0].actions] == ["backup"] * 2
 
 
+@pytest.mark.parametrize(
+    ("name", "arrivals"),
+    [
+        ("x.md", ["x (1) (1).md"]),
+        ("x.md", ["X (2) (1).md", "x (2) (2).MD"]),
+        ("Budget (2019).md", ["budget.md"]),
+        ("a.tar.gz", ["a.tar (1) (1).gz"]),
+        ("a.tar.bz2", ["a (2) (1).tar.bz2", "a (2).tar (2).bz2"]),
+        ("a.tar.xz", ["a (2) (1).tar.xz", "a (2) (2).tar.xz"]),
+        ("a.tar.zst", ["a.tar (2) (1).zst", "a.tar (2) (2).zst"]),
+    ],
+)
+def test_nesting_after_planning_skips_the_group_like_a_fresh_check(
+    root: Path, tmp_path: Path, name: str, arrivals: list[str]
+) -> None:
+    """A new parent or child group fails rule 9 even without the intermediate file.
+
+    Args:
+        root: Source folder.
+        tmp_path: Parent of the backup.
+        name: Plain file of the initially clear group.
+        arrivals: Files that form the other group after planning.
+    """
+    paths = _ladder(root, name, _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    for arrival in arrivals:
+        (root / arrival).write_bytes(b"incoming")
+    expected = {p.name: p.read_bytes() for p in root.iterdir()}
+    fresh = _check(root)
+    assert fresh.rule_counts()[9][Status.RED] == 2
+    assert all(report.group.nested for report in fresh.groups)
+
+    backup = tmp_path / "backup"
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "skipped"
+    assert "nested" in outcome.detail
+    assert {p.name: p.read_bytes() for p in root.iterdir()} == expected
+    assert [row["action"] for row in _journal(backup)] == ["backup"] * len(paths)
+    assert not list((backup / "originals").iterdir())
+
+
+@pytest.mark.parametrize(
+    ("name", "lone"),
+    [
+        ("x.md", "x (2) (1).md"),
+        ("Budget (2019).md", "Budget (2019) (2) (1).md"),
+        ("a.tar.gz", "a (1) (1).tar.gz"),
+    ],
+)
+def test_lone_files_and_numbered_folders_do_not_create_nesting(
+    root: Path, tmp_path: Path, name: str, lone: str
+) -> None:
+    """A missing intermediate file needs two copies, even with another archive spelling."""
+    plain, kept = _ladder(root, name, _growing(2))
+    expected = kept.read_bytes()
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    (root / lone).write_bytes(b"lone")
+    (root / lone.replace("(1).", "(2).")).mkdir()
+    assert _check(root).rule_counts()[9][Status.GREEN] == 1
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert plain.read_bytes() == expected
+    assert (root / lone).read_bytes() == b"lone"
+
+
+def test_giving_the_kept_copy_a_year_like_plain_name_does_not_create_nesting(
+    root: Path, tmp_path: Path
+) -> None:
+    """The cleanup's own rename cannot turn a lone year into a late parent group."""
+    name = "Budget (2019).md"
+    plain, _, kept = _ladder(root, name, _growing(3))
+    plain.unlink()
+    expected = kept.read_bytes()
+    lone = root / "Budget (2020).md"
+    lone.write_bytes(b"lone")
+    planned = plan_cleanup(_check(root, _accept(root, name)), skip_flagged=False)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert plain.read_bytes() == expected
+    assert lone.read_bytes() == b"lone"
+
+
 def test_copy_added_during_the_backups_skips_its_group_before_any_move(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1215,6 +1309,46 @@ def test_a_change_during_the_backup_journal_flush_skips_the_group(
     assert kept.exists()
     assert (root / changed).read_bytes() == b"incoming"
     assert [row["action"] for row in _journal(backup)] == ["backup", "backup"]
+
+
+@pytest.mark.parametrize("decision", ["ordinary", "trust-from", "keep-all"])
+def test_nesting_during_the_backup_journal_flush_skips_before_any_move(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    """Even a trusted match or a keep-all review cannot override late nesting.
+
+    Args:
+        root: Source folder.
+        tmp_path: Parent of the backup and any trusted folder.
+        monkeypatch: Adds the nested copy at the first journal flush.
+        decision: How the group qualified for cleanup.
+    """
+    contents = _growing(2) if decision == "ordinary" else ["longer", "new"]
+    plain, kept = _ladder(root, "x.md", contents)
+    later = _ladder(root, "y.md", _growing(2))
+    report = _check(root)
+    if decision == "trust-from":
+        trusted = tmp_path / "trusted"
+        _ladder(trusted, "x.md", ["new"])
+        report = accept_trusted(report, trusted)
+        assert report.groups[0].trusted_path == trusted / "x.md"
+    elif decision == "keep-all":
+        review = Review(fingerprint(report.groups[0].contents), keep_all=True)
+        report = _check(root, {"x.md": review})
+        assert report.groups[0].keep_all
+    planned = plan_cleanup(report, skip_flagged=False)
+    nested = root / "x (1) (1).md"
+    _after_journal(monkeypatch, "backup", lambda: nested.write_bytes(b"incoming"))
+    backup = tmp_path / "backup"
+
+    skipped, done = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert skipped.status == "skipped"
+    assert [a["action"] for a in skipped.actions] == ["backup", "backup"]
+    assert [p.read_bytes() for p in (plain, kept)] == [s.encode() for s in contents]
+    assert nested.read_bytes() == b"incoming"
+    assert done.status == "done"
+    assert not later[1].exists()
 
 
 @pytest.mark.parametrize("when", ["before backup", "journal flush", "last listing"])
@@ -1631,9 +1765,10 @@ def test_link_whose_target_is_gone_is_a_new_file_when_it_appears_during_the_back
     ("failing", "status", "remaining"),
     [
         ("before", "skipped", ["x (1).md", "x.md"]),
-        ("after", "stopped", ["x.md"]),
+        ("after move", "stopped", ["x (1).md"]),
+        ("after rename", "stopped", ["x.md"]),
     ],
-    ids=["before the first move", "after the last one"],
+    ids=["before the first move", "before the kept rename", "after the kept rename"],
 )
 def test_folder_that_cannot_be_listed_skips_or_stops_its_group(
     root: Path,
@@ -1644,13 +1779,13 @@ def test_folder_that_cannot_be_listed_skips_or_stops_its_group(
     remaining: list[str],
 ) -> None:
     """A file-system error while the folder is listed is handled like any other problem."""
-    plain, _first = _ladder(root, "x.md", _growing(2))
+    plain, kept = _ladder(root, "x.md", _growing(2))
     planned = plan_cleanup(_check(root), skip_flagged=True)
     start_failing = _fail_listing_of(monkeypatch, root)
     if failing == "before":
         start_failing()
     else:
-        _after_moving(monkeypatch, plain, start_failing)
+        _after_moving(monkeypatch, plain if failing == "after move" else kept, start_failing)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
     monkeypatch.undo()  # `Path.iterdir` lists through `os.listdir` on Python 3.12
@@ -3395,6 +3530,84 @@ def test_failed_exclusive_rename_leaves_the_kept_copy_numbered_and_stops(
     assert all(path.exists() for path in later)
     assert [action["action"] for action in _journal(backup)] == ["backup", "backup", "move"]
     assert (backup / "files" / plain.name).read_text(encoding="utf-8") == _growing(2)[0]
+
+
+@pytest.mark.parametrize(
+    ("count", "when"),
+    [(3, "move"), (2, "move"), (2, "rename")],
+    ids=["before next move", "before kept rename", "after kept rename"],
+)
+def test_nesting_after_a_move_stops_with_recovery_records(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int, when: str
+) -> None:
+    """Keep the original group in the nesting check as its names leave the folder.
+
+    Args:
+        root: Source with the affected group and a later group.
+        tmp_path: Parent of the backup.
+        monkeypatch: Adds the nested copy after a journal flush.
+        count: Number of files in the original group, including the plain file.
+        when: Whether nesting appears after the first move or the final rename.
+    """
+    paths = _ladder(root, "x.md", _growing(count))
+    later = _ladder(root, "y.md", _growing(2))
+    before = {p: p.read_bytes() for p in [*paths, *later]}
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    nested = root / "x (1) (1).md"
+    _after_journal(monkeypatch, when, lambda: nested.write_bytes(b"incoming"))
+
+    outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert [o.status for o in outcomes] == ["stopped"]
+    outcome = outcomes[0]
+    assert "nested" in outcome.detail
+    assert nested.read_bytes() == b"incoming"
+    moved = paths[-2]
+    original = backup / "originals" / moved.name
+    assert original.read_bytes() == before[moved]
+    for path in paths:
+        assert (backup / "files" / path.name).read_bytes() == before[path]
+    if when == "rename":
+        assert paths[0].read_bytes() == before[paths[-1]]
+        assert not paths[-1].exists()
+    else:
+        assert not moved.exists()
+        assert all(p.read_bytes() == before[p] for p in paths if p != moved)
+    assert all(p.read_bytes() == before[p] for p in later)
+    (record,) = _manifest(backup)["groups"]
+    assert record["status"] == "stopped"
+    assert record["actions"] == outcome.actions
+    assert outcome.actions[count] == {"action": "move", "from": str(moved), "to": str(original)}
+    assert [a["action"] for a in outcome.actions[count + 1 :]] == (
+        ["rename"] if when == "rename" else []
+    )
+    assert _journal(backup) == [{"group": "x.md", **a} for a in outcome.actions]
+
+
+def test_nesting_after_a_keep_all_rename_stops_before_the_next_one(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new group with a missing intermediate name also invalidates a partial keep-all."""
+    plain, first, last = _ladder(root, "x.md", ["longer", "one", "two"])
+    review = Review(fingerprint(_check(root).groups[0].contents), keep_all=True)
+    planned = plan_cleanup(_check(root, {"x.md": review}), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    def add_nested_group() -> None:
+        """Create a group without adding a direct copy of the reviewed plain file."""
+        (root / "x (3) (1).md").write_bytes(b"one")
+        (root / "x (3) (2).md").hardlink_to(root / "x (3) (1).md")
+
+    _after_journal(monkeypatch, "rename", add_nested_group)
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "stopped"
+    assert plain.read_bytes() == b"longer"
+    assert not first.exists()
+    assert (root / "x - 1.md").read_bytes() == b"one"
+    assert last.read_bytes() == b"two"
+    assert [row["action"] for row in _journal(backup)] == ["backup"] * 3 + ["rename"]
 
 
 def test_copy_added_during_the_moves_stops_the_run(
