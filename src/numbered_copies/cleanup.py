@@ -1478,15 +1478,16 @@ def _sha256(path: Path) -> str:
 def _write_manifest(backup_dir: Path, manifest: dict[str, object]) -> None:
     """Write `manifest.json` in the backup folder, replacing the previous version.
 
-    The new version is flushed to disk before it replaces the old one, so a crash leaves one of
-    the two whole.
+    Create a fresh temporary file for each version. Flush it and recheck its identity
+    before replacing the previous snapshot. Leave an occupied name untouched.
 
     Args:
         backup_dir: The backup folder.
         manifest: The manifest to write.
 
     Raises:
-        OSError: If the manifest cannot be encoded, written, flushed or installed.
+        OSError: If the temporary name is taken or changes, or the manifest cannot be
+            encoded, written, flushed or installed.
     """
     path = backup_dir / _MANIFEST
     temporary = path.with_suffix(".json.tmp")
@@ -1495,9 +1496,12 @@ def _write_manifest(backup_dir: Path, manifest: dict[str, object]) -> None:
     except (TypeError, ValueError, OverflowError) as error:
         raise OSError(f"cannot encode the manifest: {error}") from error
     fileops.check_folders(backup_dir)
-    with temporary.open("w", encoding="utf-8") as handle:
+    with temporary.open("x", encoding="utf-8") as handle:
         handle.write(contents)
         handle.flush()
         os.fsync(handle.fileno())
+        written = os.fstat(handle.fileno())
     fileops.check_folders(backup_dir)
+    if not os.path.samestat(written, temporary.lstat()):
+        raise OSError(f"Temporary manifest changed before publication: {temporary}")
     os.replace(temporary, path)
