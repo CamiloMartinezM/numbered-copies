@@ -28,6 +28,7 @@
 
 - `scan` and `check` count and display every file that shares a copy number. JSON marks these files with `collision` and leaves unchecked content fields null. Rule 9 still blocks cleanup (#51).
 - A handwritten acceptance cannot authorize a group whose path contains a line separator. Rule 10 now recognizes a numbered folder with a line feed before the suffix and requires the suffix to end at the last character (#73, #74).
+- A line feed after a copy number or compound archive extension no longer causes unrelated files to be grouped for cleanup (#102).
 
 - `check` protects existing files and reviewed acceptances from report writes. Only empty files and earlier reports of the requested kind can be reused. Aliased paths and permission failures are reported before scanning. The Python helper `flagged_report` returns the report text and counts so that both outputs use the same write checks (#41, #68).
 - `check --json` now checks both the versioned tool name and the report fields before replacing a nonempty file. This protects unrelated JSON files that name `numbered-copies` or a similarly named tool (#98).

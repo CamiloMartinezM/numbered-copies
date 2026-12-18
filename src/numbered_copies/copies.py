@@ -45,13 +45,14 @@ __all__ = [
 # Files larger than this are hashed but not decoded: their kind is "too large".
 TEXT_SIZE_LIMIT = 64 * 1024 * 1024
 
+# Use \Z for both endings because $ also matches before a final line feed.
 # A stem ending in " (N)" with N a positive integer without leading zeros.
-_COPY_STEM = re.compile(r"^(?P<stem>.+) \((?P<number>[1-9][0-9]*)\)$")
+_COPY_STEM = re.compile(r"^(?P<stem>.+) \((?P<number>[1-9][0-9]*)\)\Z")
 
 # A name with " (N)" before one of the compound extensions browsers write it before, as in
 # "archive (1).tar.gz". Only these extensions count, so "v1.2 (1).txt" and "report (1).final.pdf"
 # are read as before.
-_ARCHIVE_SUFFIX = r"\.tar\.(?:gz|bz2|xz|zst)$"
+_ARCHIVE_SUFFIX = r"\.tar\.(?:gz|bz2|xz|zst)\Z"
 _COMPOUND_COPY = re.compile(
     rf"^(?P<stem>.+) \((?P<number>[1-9][0-9]*)\)(?P<extension>{_ARCHIVE_SUFFIX})",
     re.IGNORECASE,
