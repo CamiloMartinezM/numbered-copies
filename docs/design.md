@@ -135,7 +135,9 @@ Each rename is atomic. The pair leaves a gap in which another program can take t
 
 Collect evidence by relative plain path, including the folder. Preserve every exact spelling and digest. Case folding and canonical Unicode normalization expose ambiguous spellings. A numbered name below 1000 can be a survivor of the plain name. Larger numbers may be years and require evidence at the literal name. Even identical bytes never justify acting on another file.
 
-Remotely Save 0.5.25 [exports proposed changes](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/src/debugMode.ts#L32-L69) and [records them before execution](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/pro/src/sync.ts#L2033-L2050). Read the entire Google Drive plan export. Sort plans by integer `generateTime` in milliseconds. Display dry runs but exclude them from decisions.
+Remotely Save 0.5.25 [exports proposed changes](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/src/debugMode.ts#L32-L69) and [records them before execution](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/pro/src/sync.ts#L2033-L2050). Read the entire Google Drive plan export. Sort plans by integer `generateTime` in milliseconds.
+
+List dry runs as ignored before grouping the evidence. A dry plan for `a (1) (2).md` would otherwise create a group named `a (1).md` and make a real copy of that name appear nested. Only non-dry plans contribute spellings, deletion directions and pull times to a finding.
 
 | Decision | Interpretation |
 |---|---|

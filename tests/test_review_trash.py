@@ -272,6 +272,73 @@ def test_local_missing_plan_blocks_restoring_an_intentionally_removed_candidate(
     assert not backup.exists()
 
 
+@pytest.mark.parametrize("action", ["--quarantine", "--restore"])
+@pytest.mark.parametrize(
+    ("path", "conflict"),
+    [
+        ("Notes/A (1).md", "ambiguous path spellings"),
+        ("Notes/a (1) (2).md", "nested numbered names"),
+        (_COPY, "different decisions at the same time"),
+    ],
+)
+def test_only_active_plans_can_block_a_reviewed_action(
+    trees: tuple[Path, Path, Path],
+    action: str,
+    path: str,
+    conflict: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A dry pull adds a report line, while the same active pull prevents the move."""
+    vault, mirror, backup = trees
+    if action == "--quarantine":
+        source, selection = mirror / _COPY, f"mirror/{_COPY}"
+        plan = _plan(_LOCAL, path=_COPY)
+    else:
+        source, selection = vault / ".trash" / _COPY, _COPY
+        plan = _plan(_REMOTE, path=_COPY)
+    _write(source)
+    plans = _plans(backup.parent, plan)
+    args = ("--sync-plans", plans, action, selection, "--sha256", _DIGEST)
+    assert _run(trees, *args) == 0
+    baseline = capsys.readouterr().out.splitlines()
+
+    _plans(backup.parent, plan, _plan(_PULL, path=path, trigger="dry"))
+    assert _run(trees, *args) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert any("dry" in line and path in line and "(ignored)" in line for line in lines)
+    assert [line for line in lines if not line.endswith("(ignored)")] == baseline
+
+    _plans(backup.parent, plan, _plan(_PULL, path=path))
+    assert _apply(trees, *args) == 2
+    assert conflict in capsys.readouterr().out
+    assert source.read_bytes() == b"reviewed"
+    assert not (vault / _COPY).exists()
+    assert not backup.exists()
+
+
+def test_dry_deletions_do_not_explain_live_notes_or_later_pulls(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A dry deletion leaves an identical pair hidden and a lone note unexplained."""
+    vault, mirror, backup = trees
+    _write(vault / _NOTE)
+    _write(mirror / _NOTE)
+    plans = _plans(
+        backup.parent,
+        _plan(_LOCAL, trigger="dry"),
+        _plan(_LOCAL, path="a.md", trigger="dry"),
+        _plan(_LOCAL, path="pull.md", trigger="dry"),
+        _plan(_PULL, 2, path="pull.md"),
+    )
+    assert _run(trees, "--sync-plans", plans) == 0
+    out = capsys.readouterr().out
+    assert out.count("(ignored)") == 3
+    assert f"vault/{_NOTE}" not in out
+    assert "only observed in mirror  a.md" in out
+    assert "planned pull" in out
+    assert "later planned pull" not in out
+
+
 def test_download_needs_one_exact_annotated_row_and_checksum(
     trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:

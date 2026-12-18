@@ -187,10 +187,12 @@ A number of 1000 or more may be a year. A plan for `Holiday.md` cannot authorize
 |---|---|
 | Possible return | A plan saw the local note missing and proposed removing the remote file. Inspect each live match in that same folder, including numbered survivors. |
 | Possible loss | A plan proposed removing the local note or a reviewer mapped a Drive trash item to a vacant vault path. Check for a later planned pull. |
-| Uncertain | A matching name, a trash file or a dry run alone cannot explain what happened. Check the actual contents. |
+| Uncertain | A matching name or a trash file alone cannot explain what happened. Check the actual contents. |
 | Conflicting evidence | Resolve opposite deletion directions, ambiguous names, duplicate mappings or conflicting checksums before acting. |
 
 ### Optional exports
+
+`review-trash` lists dry sync plans separately and marks them `(ignored)`. Their paths and times do not affect findings or which files you can quarantine or restore.
 
 In Remotely Save 0.5.25 use **Export Sync Plans** for the latest 1, 5 or all plans. Pass the [exported Markdown](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/src/debugMode.ts#L32-L69) from `_debug_remotely_save/sync_plans_hist_exported_on_<ts>.md` to `--sync-plans`. The plugin [saves plans before execution, including dry runs](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/pro/src/sync.ts#L2033-L2050). They prove neither execution nor human intent. An export contains `No sync plans history found` or one or more fenced blocks like this one.
 
