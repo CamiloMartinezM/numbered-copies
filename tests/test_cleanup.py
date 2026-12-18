@@ -228,6 +228,29 @@ def test_plan_orders_moves_high_to_low(root: Path) -> None:
     assert [(c.number, target) for c, target in planned.rename] == [(3, root / "a.md")]
 
 
+def test_plan_orders_reviewed_sparse_ladders(root: Path) -> None:
+    """Gaps preserve descending moves and ascending keep-all renames in scan order."""
+    for stem in ("separate", "ordinary"):
+        paths = _ladder(root, f"{stem}.md", _growing(4))
+        paths[2].rename(root / f"{stem} (9).md")
+        paths[3].rename(root / f"{stem} (100003).md")
+    reviews = {
+        r.group.plain_name: Review(
+            fingerprint(r.contents), keep_all=r.group.plain_name == "separate.md"
+        )
+        for r in _check(root).groups
+    }
+
+    ordinary, separate = plan_cleanup(_check(root, reviews), skip_flagged=False).selected
+
+    assert [c.number for c in ordinary.move] == [9, 1, 0]
+    assert [(c.number, target) for c, target in ordinary.rename] == [
+        (100003, root / "ordinary.md")
+    ]
+    assert separate.move == []
+    assert [c.number for c, _ in separate.rename] == [1, 9, 100003]
+
+
 def test_default_backup_dir_is_outside_and_timestamped(root: Path, home: Path) -> None:
     """The default backup folder lives under the home folder and carries the folder name."""
     backup = default_backup_dir(root, datetime(2026, 11, 30, 14, 5, 9, tzinfo=UTC))

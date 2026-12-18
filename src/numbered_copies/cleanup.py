@@ -232,8 +232,9 @@ def plan_cleanup(
             move = []
             rename = [(c, c.separate_path) for c in group.copies.values() if c.number]
         else:
-            move = [c for c in reversed(group.copies.values()) if c.number != group.max_number]
-            rename = [(group.kept, group.plain_path)]
+            kept = group.kept
+            move = [c for c in reversed(group.copies.values()) if c.number != kept.number]
+            rename = [(kept, group.plain_path)]
         selected.append(PlannedGroup(group_report, move, rename))
     if flagged and not skip_flagged:
         raise CleanupRefusedError(_flagged_refusal(flagged, report.scan.root))
