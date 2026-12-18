@@ -25,6 +25,9 @@ from numbered_copies import __version__, fileops, keep_all
 from numbered_copies.copies import group_key, group_unchanged, parse_copy_name
 from numbered_copies.rules import Status, trusted_match
 
+if sys.platform == "win32" or TYPE_CHECKING:
+    from ctypes import wintypes
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -38,6 +41,7 @@ __all__ = [
     "PlannedGroup",
     "apply_cleanup",
     "check_backup_dir",
+    "check_cleanup_volume",
     "check_trust_from",
     "copy_verified",
     "default_backup_dir",
@@ -105,7 +109,7 @@ class GroupOutcome:
 
 
 class CleanupRefusedError(Exception):
-    """The cleanup cannot start: a group is flagged, or the backup folder is unusable."""
+    """The cleanup cannot start safely."""
 
 
 class CleanupStoppedError(Exception):
@@ -247,6 +251,37 @@ def check_trust_from(root: Path, trust_from: Path, backup_dir: Path | None = Non
         raise CleanupRefusedError(f"Cannot use --trust-from {trust_from}: {error}") from error
 
 
+def check_cleanup_volume(root: Path) -> None:
+    """Refuse the Windows volume signature from the streamed Drive experiment.
+
+    Args:
+        root: The folder to clean, possibly reached through an alias.
+
+    Raises:
+        CleanupRefusedError: If the volume matches or Windows cannot check it.
+    """
+    try:
+        volume = _windows_volume(root)
+        if volume is None:
+            return
+        mount, label, filesystem = volume
+        if (
+            label.casefold() == "google drive"
+            and filesystem.casefold() == "fat32"
+            and mount.stat().st_nlink == 0
+        ):
+            raise CleanupRefusedError(
+                "This volume matches the tested streamed Google Drive setup. Sync can revert "
+                "files or change which version a Drive link opens. Even with sync paused, "
+                "keep-all can stop between renames. Run clean without --apply and keep an "
+                "independent copy outside Drive."
+            )
+    except (OSError, RuntimeError):
+        raise CleanupRefusedError(
+            "Cannot check the Windows volume. Check folder access or run clean without --apply."
+        ) from None
+
+
 def check_backup_dir(root: Path, backup_dir: Path) -> None:
     """Refuse a backup folder that cannot take a cleanup of `root`.
 
@@ -330,9 +365,9 @@ def apply_cleanup(
         list[GroupOutcome]: One outcome per group handled, in plan order.
 
     Raises:
-        CleanupRefusedError: If `check_backup_dir` refuses `backup_dir`, if a file-system error
-            stops the run from looking at it, another run reserves it first, or a file-system
-            error stops the run from creating the folder or writing the first manifest.
+        CleanupRefusedError: If the cleanup volume, plan or backup folder fails a safety check,
+            another run reserves the folder first, or a file-system error stops the run from
+            creating the folder or writing the first manifest.
         CleanupStoppedError: If, after a group was started, the journal cannot be written
             before one of its changes, or the manifest cannot be written after it. The group
             that met the problem is the last outcome, and no later group is touched.
@@ -342,6 +377,7 @@ def apply_cleanup(
             still raised, with a note about it. Any other exception that is not an ``OSError``
             is recorded and re-raised the same way.
     """
+    check_cleanup_volume(root)
     _check_destinations([p.report for p in plan])
     for trust_from in {p.trust_from for p in plan if p.trust_from is not None}:
         check_trust_from(root, trust_from, backup_dir)
@@ -446,6 +482,48 @@ def copy_verified(source: Path, backup: Path, sha256: str | None) -> bool:
     """
     _copy_backup(source, backup)
     return _sha256(backup) == sha256
+
+
+def _windows_volume(root: Path) -> tuple[Path, str, str] | None:
+    """Find the volume containing a folder, including through a junction or mapped drive.
+
+    Args:
+        root: The folder to clean.
+
+    Returns:
+        The volume root, label and filesystem name, or None outside Windows.
+
+    Raises:
+        OSError: If Windows cannot resolve the folder or query its volume.
+        RuntimeError: If resolving a link loop fails on Python 3.12.
+    """
+    if sys.platform != "win32":
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    kernel32.GetVolumePathNameW.restype = wintypes.BOOL
+    mount = ctypes.create_unicode_buffer(32768)  # Allow extended-length paths.
+    if not kernel32.GetVolumePathNameW(str(root.resolve(strict=True)), mount, len(mount)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    kernel32.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    ]
+    kernel32.GetVolumeInformationW.restype = wintypes.BOOL
+    label = ctypes.create_unicode_buffer(wintypes.MAX_PATH + 1)
+    filesystem = ctypes.create_unicode_buffer(wintypes.MAX_PATH + 1)
+    if not kernel32.GetVolumeInformationW(
+        mount.value, label, len(label), None, None, None, filesystem, len(filesystem)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return Path(mount.value), label.value, filesystem.value
 
 
 def _check_destinations(reports: list[GroupReport]) -> None:

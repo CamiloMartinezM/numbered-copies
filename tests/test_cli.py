@@ -10,6 +10,7 @@ import sys
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from cyclopts import CycloptsError
@@ -1415,6 +1416,101 @@ def test_clean_dry_run_changes_nothing(root: Path, capsys: pytest.CaptureFixture
     assert "Dry run" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("keep_all", [False, True], ids=["ordinary", "reviewed keep-all"])
+def test_streamed_drive_allows_review_but_refuses_cleanup_before_confirmation(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+    *,
+    keep_all: bool,
+) -> None:
+    """Neither an ordinary plan nor explicit approval authorizes changes on streamed Drive.
+
+    Args:
+        root: Scanned folder.
+        tmp_path: Parent of the review and proposed backup.
+        monkeypatch: Simulates the Windows volume and records any prompt.
+        capsys: Captures the preview and refusal.
+        wide_console: Avoids wrapping the message.
+        keep_all: Use a reviewed group with two approved renames and skip the prompt.
+    """
+    data = ["longer note", "one", "two"] if keep_all else ["a\n", "a\nb\n", "a\nb\nc\n"]
+    _ladder(root, "note.md", data)
+    original = {p.name: p.read_bytes() for p in root.iterdir()}
+    backup = tmp_path / "backup"
+    options: list[str | Path] = []
+    _streamed_drive(monkeypatch)
+    assert _run("scan", root) == 0
+    if keep_all:
+        review = tmp_path / "review"
+        assert _run("check", root, "--write-flagged", review) == 2
+        _keep_all(review)
+        options = ["--accept", review, "--yes", "--skip-flagged", "--include-warned"]
+    else:
+        assert _run("check", root) == 0
+    assert _run("clean", root, *options) == 0
+    preview = capsys.readouterr().out
+    assert "Dry run" in preview
+    if keep_all:
+        assert "note - 2.md" in preview
+
+    questions = _record_confirmations(monkeypatch, answer=True)
+    assert _run("clean", root, *options, "--apply", "--backup-dir", backup) == 2
+
+    message = capsys.readouterr().out
+    assert "streamed Google Drive" in message
+    assert "without --apply" in message
+    assert "note.md" not in message
+    assert not questions
+    assert not backup.exists()
+    assert {p.name: p.read_bytes() for p in root.iterdir()} == original
+
+
+def test_clean_rechecks_the_volume_after_confirmation(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+) -> None:
+    """A changed mount at the prompt prevents even the first backup write."""
+    paths = _ladder(root, "note.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "backup"
+    questions = _record_confirmations(monkeypatch, answer=True)
+    before_first_call(monkeypatch, Confirm, "ask", lambda: _streamed_drive(monkeypatch))
+
+    assert _run("clean", root, "--apply", "--backup-dir", backup) == 2
+
+    assert questions
+    assert "streamed Google Drive" in capsys.readouterr().out
+    assert not backup.exists()
+    assert all(p.exists() for p in paths)
+
+
+def test_clean_refuses_an_unknown_volume_without_exposing_probe_details(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Failure to identify the volume blocks writes without claiming it is Google Drive."""
+    backup = tmp_path / "backup"
+
+    def unavailable(folder: Path) -> None:
+        """Simulate a Windows error with private details."""
+        raise OSError("private volume details")
+
+    monkeypatch.setattr(cleanup, "_windows_volume", unavailable)
+    assert _run("clean", root) == 0
+    capsys.readouterr()
+    assert _run("clean", root, "--apply", "--yes", "--backup-dir", backup) == 2
+
+    message = capsys.readouterr().out
+    assert "Cannot check the Windows volume" in message
+    assert "Google Drive" not in message
+    assert "private volume details" not in message
+    assert not backup.exists()
+
+
 @pytest.mark.parametrize("options", [(), ("--yes", "--skip-flagged", "--include-warned")])
 def test_clean_refuses_an_incomplete_scan_before_confirmation(
     root: Path,
@@ -2280,6 +2376,13 @@ def test_folder_must_exist(tmp_path: Path) -> None:
     """A folder that does not exist is a usage error."""
     with pytest.raises(CycloptsError):
         _run("check", tmp_path / "missing")
+
+
+def _streamed_drive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate the three volume properties observed on the Windows test mount."""
+    mount = Mock(spec=Path)
+    mount.stat.return_value.st_nlink = 0
+    monkeypatch.setattr(cleanup, "_windows_volume", lambda _root: (mount, "Google Drive", "FAT32"))
 
 
 def _record_confirmations(monkeypatch: pytest.MonkeyPatch, *, answer: bool) -> list[object]:

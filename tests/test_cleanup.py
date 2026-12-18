@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
+from unittest.mock import Mock
 
 import pytest
 
@@ -385,6 +386,55 @@ def test_a_second_group_cannot_overwrite_a_verified_backup(
         for action in group["actions"]:
             if action["action"] == "backup":
                 assert _sha(Path(action["backup"])) == action["sha256"]
+
+
+@pytest.mark.parametrize(
+    ("label", "filesystem", "links", "refused"),
+    [
+        ("Google Drive", "FAT32", 0, True),
+        ("Local", "FAT32", 0, False),
+        ("Google Drive", "NTFS", 0, False),
+        ("Google Drive", "FAT32", 1, False),
+    ],
+)
+def test_apply_cleanup_checks_all_three_streamed_drive_properties(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    filesystem: str,
+    links: int,
+    *,
+    refused: bool,
+) -> None:
+    """Direct callers get the same protection, independent of the folder's name.
+
+    Args:
+        tmp_path: Parent of the synthetic source and backup.
+        monkeypatch: Supplies simulated Windows volume metadata.
+        label: Volume label.
+        filesystem: Filesystem name.
+        links: Link count on the volume root.
+        refused: Whether the volume matches the tested signature.
+    """
+    root = tmp_path / "Google Drive" / "My Drive"
+    plain, kept = _ladder(root, "note.md", _growing(2))
+    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    mount = Mock(spec=Path)
+    mount.stat.return_value.st_nlink = links
+    monkeypatch.setattr(cleanup, "_windows_volume", lambda _root: (mount, label, filesystem))
+
+    if refused:
+        with pytest.raises(CleanupRefusedError, match="streamed Google Drive"):
+            apply_cleanup(planned, root=root, backup_dir=backup)
+        assert not backup.exists()
+        assert plain.exists()
+        assert kept.exists()
+    else:
+        (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+        assert outcome.status == "done"
+        assert plain.read_text(encoding="utf-8") == _growing(2)[1]
+        assert not kept.exists()
 
 
 def test_backup_on_a_different_filesystem_is_refused_before_it_is_created(

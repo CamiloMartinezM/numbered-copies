@@ -37,6 +37,7 @@ from numbered_copies.cleanup import (
     PlannedGroup,
     apply_cleanup,
     check_backup_dir,
+    check_cleanup_volume,
     check_trust_from,
     default_backup_dir,
     needs_include_warned,
@@ -256,6 +257,10 @@ def clean(
     group blocks it. With --apply, an incomplete scan always stops cleanup before
     confirmation or backup, even when there are no groups.
 
+    On Windows, --apply exits 2 if the volume matches the tested streamed Google Drive
+    setup or cannot be checked. This includes keep-all. Detection is limited. Use a
+    dry run on streamed Drive even with sync paused.
+
     Clear and accepted groups are cleaned; warned groups, and accepted groups inside numbered
     folders, only with --include-warned. Any flagged (red) group stops the cleanup unless
     --skip-flagged leaves flagged groups out.
@@ -299,6 +304,12 @@ def clean(
             3 when the run stopped part-way, 130 when interrupted with Ctrl+C.
     """
     root = Path(os.path.abspath(folder))
+    if apply:
+        try:
+            check_cleanup_volume(root)
+        except CleanupRefusedError as error:
+            _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
+            return 2
     trust_from = trust_from.absolute() if trust_from else None
     accepted = _check_inputs(folder, accept, trust_from, backup_dir)
     if accepted is None:

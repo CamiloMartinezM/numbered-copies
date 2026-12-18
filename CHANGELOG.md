@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- On Windows, `clean --apply` now exits 2 before confirmation or backup when the source volume matches the tested streamed Google Drive setup or its properties cannot be checked. This includes reviewed `keep-all` renames. Detection is limited to the observed signature. Use `scan`, `check` or a dry run for review (#89, #90).
+
 - Documented the risk of running `clean --apply` on streamed Google Drive folders. A Windows trial found that a note could revert after sync resumed, even after successful local verification. The README includes recovery checks for existing backups (#56, #89, #90).
 
 - `review-trash VAULT MIRROR` reports possible returns, losses and uncertain or conflicting evidence from local Markdown notes, vault trash and optional Remotely Save and Drive exports. Preview one reviewed file by exact path and SHA-256. With `--apply` and an external backup, quarantine a possible return or restore a missing note from local trash or a verified download (#58).
