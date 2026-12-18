@@ -144,6 +144,25 @@ Drive names and parent IDs give no reliable vault path. Keep unmapped rows separ
 
 The selection must exactly match a displayed path and full digest. Applying saves and flushes an exclusive manifest and a verified snapshot of that source. Restoration stages a second copy, preserving the original. Repeat the inventory and export checks and verify recovery files before changing the live tree. Create any planned missing vault parents exclusively, then make one no-replace move, flush the affected directories and check the moved identity and bytes. Quarantine retains the actual original separately so late writes can survive. The manifest describes intent even after interruption. Inspect both paths, snapshots and hashes before manual recovery. No lock prevents a concurrent change or controls what happens when sync resumes.
 
+## Google Drive for desktop experiment
+
+On 18 December 2026 we tested [87b141c](https://github.com/CamiloMartinezM/numbered-copies/commit/87b141cd2983d6d530dfeec2e57ab944ecc3aea6) on Windows 11 with Google Drive for desktop 134.0.1.0, using streamed My Drive ([#56](https://github.com/CamiloMartinezM/numbered-copies/issues/56)). **One live note reverted after cleanup exited 0.** Local file identity and SHA-256 checks cannot tell which cloud file will hold those bytes after sync.
+
+We matched the desktop and API accounts and created a private test folder. Each of seven groups started with three synthetic Markdown files uploaded in order A, B and C under the same name. Each had two revisions. We recorded the IDs, parents, names, times, checksums and revision IDs. For distinct contents the plain file, copy 1 and copy 2 matched A, B and C respectively. With identical bytes only the timestamps distinguished the uploads. A hash alone could not establish identity.
+
+We kept independent local copies. The streamed volume and the local NTFS disk were different filesystems. Cleanup refused the off-volume backup with exit 2 before creating it. For the remaining tests we used a separate sibling backup inside the disposable Drive folder. We previewed each decision, paused sync for cleanup, checked the local result and resumed sync. We compared the original IDs through the API at the first observed “Up to date” status and again later.
+
+| Trial | While sync was paused | After sync resumed |
+|---|---|---|
+| Three distinct versions, twice | Both runs exited 0. The plain file held copy 2's bytes and local file ID. | A held the newest bytes in the source. B and C moved to the backup. C held the oldest bytes. |
+| Three identical files | Exit 0. The plain file retained copy 2's local ID. | A remained in the source. B and C moved to the backup. The contents were indistinguishable. |
+| Middle file trashed through the API, twice | Copy 2 kept its number. Rule 2 flagged the gap. After explicit review both runs exited 0 with the newest bytes in place. | A remained in the source. It held the newest bytes once and the oldest bytes once. C held the oldest bytes in the backup both times. |
+| Three distinct documents with `keep-all`, twice | Both runs stopped with exit 3 after the first rename. In the repeat the modification time changed while the local ID and hash stayed the same. | All three IDs and contents remained in the source. Only copy 1 had its new name. |
+
+Both observations agreed on the original IDs, parents, hashes and revision IDs. The API still listed all 42 pre-cleanup revisions. All 19 snapshots verified, including the newest version of the reverted note. A link to C could now lead to an older version in the backup. Removing the backup could therefore remove access to the very history the user wanted to keep.
+
+These trials measured moves within a streamed volume. They cannot establish what happens with a mirrored folder, a move out of Drive, a different client version or another provider. The API confirmed the two requested trash operations. The connector did not expose a per-file trash flag, so we also checked live folder listings and followed the original IDs. See [#89](https://github.com/CamiloMartinezM/numbered-copies/issues/89) for the identity and reversion problem and [#90](https://github.com/CamiloMartinezM/numbered-copies/issues/90) for the partial `keep-all` renames.
+
 ## Cleanup
 
 If even one folder could not be listed, the scan may have missed groups. Rule 10 stays yellow and the verdict explains that cleanup is blocked. A dry run shows the partial plan and exits 1 unless a flagged group already prevents planning (exit 2). `clean --apply` checks the list of unreadable folders before planning and exits 2 if the list has any entries, even if there are no groups. This prevents confirmation, backups and changes to other groups. Neither accepting nor skipping groups can make a scan complete.

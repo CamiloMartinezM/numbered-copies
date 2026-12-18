@@ -32,13 +32,16 @@
 
 Sync clients sometimes leave several versions of one file side by side: `notes.md`, `notes (1).md`, `notes (2).md`. The highest number is usually the latest version, but not always: in the animation above, `thesis (2).tex` is the newest copy and still smaller than `thesis (1).tex`. `numbered-copies` finds these groups in any folder (a synced drive, a notes folder, a downloads folder), checks each one against ten rules, and keeps the highest-numbered copy under the plain name only where the check finds nothing wrong, after backing up every copy.
 
+> [!WARNING]
+> **Do not run `clean --apply` on a streamed Google Drive folder.** In a Windows test, cleanup kept the newest bytes and exited 0 with sync paused. After sync resumed, the live note reverted to the oldest contents. In other runs, the newest bytes survived under a different cloud file ID. Use `scan`, `check` or a dry run for review. Keep an independent copy outside Drive. [See the experiment and its limits](docs/design.md#google-drive-for-desktop-experiment).
+
 ## Highlights
 
 - **Every group in a folder tree.** A plain file and its copies form a group, compared ignoring case, so `Notes.md` and `notes (1).md` belong together, and `archive (1).tar.gz` is a copy of `archive.tar.gz`.
 - **Ten cleanup rules.** `check` compares the copies' sizes, characters, modification times and lines, and shows each rule as green, yellow or red.
 - **Dry run by default.** With `--apply`, cleanup saves a verified snapshot of every copy, then moves older originals into a separate folder so late edits survive too.
 - **Review before cleanup.** Inspect flagged groups with `check --diff`. Use `--accept` to keep the highest copy or mark distinct documents `keep-all`. With an independent local copy of the intended version, `--trust-from` can accept matching content automatically.
-- **Handles renumbering.** It moves older copies from the highest number down and finds the kept copy by its hash when the sync client renumbers the files.
+- **Checks for local renumbering.** It moves older copies from the highest number down and looks for the kept copy by hash if its local name changes. This cannot verify cloud file IDs or revision history.
 - **Read-only by default.** `scan` reads metadata. `check` reads the copies and only writes reports you request with `--json` or `--write-flagged`.
 - **Find possible reverts.** Before cleanup, `compare` checks vault notes against the mirror's numbered copies. You can restore individual notes after review.
 - **Review missing and returning notes.** `review-trash` brings together local notes, vault trash and optional exports. You can quarantine or restore one reviewed file at a time.
@@ -318,6 +321,8 @@ The names are fixed. A file, folder, link, alias or conflicting spelling at a de
 Pause sync and close editors before review and cleanup. These are local renames. Check the results before resuming sync. The tool cannot predict what a sync client will do.
 
 ## Cleanup
+
+**If you already cleaned a streamed Drive folder**, pause sync and keep the backup. Compare the live note and the kept copy's snapshot under `files/` with the SHA-256 recorded in `manifest.json`. Check the original Drive links and revision histories before deciding which files to keep. A file under `originals/` may now carry the kept note's cloud ID. Copy any versions you need outside Drive before further changes.
 
 If even one folder could not be listed, `clean` shows a partial plan and exits 1 unless a flagged group blocks the plan (exit 2). **`clean --apply` refuses an incomplete scan with exit 2** before confirmation, backup or file changes, even with no groups to clean. The options `--yes`, `--skip-flagged` and `--include-warned` cannot override this check. Check access to the named folders and run the command again. Folders deliberately skipped with `--exclude-dir` are outside the scan.
 
