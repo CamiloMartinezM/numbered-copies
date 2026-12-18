@@ -16,6 +16,12 @@ from tests.helpers import before_first_call, deny_path, make_folder_link
 _LOCAL = "local_is_deleted_thus_also_delete_remote"
 _REMOTE = "remote_is_deleted_thus_also_delete_local"
 _PULL = "remote_is_created_then_pull"
+_FILE_PULLS = (
+    _PULL,
+    "remote_is_modified_then_pull",
+    "conflict_created_then_keep_remote",
+    "conflict_modified_then_keep_remote",
+)
 _NOTE = "Notes/a.md"
 _COPY = "Notes/a (1).md"
 _DIGEST = hashlib.sha256(b"reviewed").hexdigest()
@@ -115,6 +121,89 @@ def test_planned_local_removal_and_later_pull_preserve_local_trash(
     assert Path(record["backup"]).read_bytes() == trash.read_bytes() == b"reviewed"
     assert (vault / _NOTE).read_bytes() == (mirror / _NOTE).read_bytes() == b"reviewed"
     assert _run(trees, *args, "--restore", _NOTE) == 2
+
+
+@pytest.mark.parametrize("pull", _FILE_PULLS)
+@pytest.mark.parametrize(
+    ("deletion", "finding"), [(_LOCAL, "possible return"), (_REMOTE, "possible loss")]
+)
+def test_file_pull_timing_for_the_exact_note(
+    trees: tuple[Path, Path, Path],
+    pull: str,
+    deletion: str,
+    finding: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Keep earlier, numbered and dry pulls separate from the later proposal."""
+    vault, mirror, backup = trees
+    _write(mirror / _NOTE)
+    plans = _plans(
+        backup.parent,
+        _plan(pull, 4, trigger="dry"),
+        _plan(pull, 3),
+        _plan(pull, 3, path=_COPY),
+        _plan(deletion, 2),
+        _plan("conflict_modified_then_keep_local", 2),
+        _plan("folder_existed_remote_then_also_create_local", 2, path="Other/"),
+        _plan(pull, 1),
+    )
+    assert _run(trees, "--sync-plans", plans) == 0
+    out = capsys.readouterr().out
+    assert "Plans prove neither execution nor intent" in out
+    assert finding in out
+    assert "Other/" not in out
+    assert f"1700000000001 manual  {_NOTE}  planned pull" in out
+    assert f"1700000000003 manual  {_NOTE}  later planned pull" in out
+    assert f"manual  {_COPY}  planned pull" in out
+    assert f"dry  {_NOTE}  planned pull (ignored)" in out
+    assert not (vault / _NOTE).exists()
+
+    _plans(backup.parent, _plan(deletion, trigger="dry"), _plan(pull, 2))
+    assert _run(trees, "--sync-plans", plans) == 0
+    out = capsys.readouterr().out
+    assert finding not in out
+    assert "later planned pull" not in out
+
+
+@pytest.mark.parametrize("pull", _FILE_PULLS)
+@pytest.mark.parametrize(
+    ("deletion", "option", "name"),
+    [(_LOCAL, "--quarantine", f"mirror/{_NOTE}"), (_REMOTE, "--restore", _NOTE)],
+)
+def test_simultaneous_file_pull_blocks_recovery_unless_dry(
+    trees: tuple[Path, Path, Path],
+    pull: str,
+    deletion: str,
+    option: str,
+    name: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Conflicting proposals must stop recovery before either tree changes."""
+    vault, mirror, backup = trees
+    _write(mirror / _NOTE)
+    _write(vault / ".trash" / _NOTE)
+
+    def contents() -> dict[Path, bytes | None]:
+        """Record all filenames, bytes and directories in the two disposable trees."""
+        return {
+            p: p.read_bytes() if p.is_file() else None
+            for root in (vault, mirror)
+            for p in root.rglob("*")
+        }
+
+    plans = _plans(backup.parent, _plan(deletion), _plan(pull))
+    args = ("--sync-plans", plans, option, name, "--sha256", _DIGEST)
+    before = contents()
+    assert _apply(trees, *args) == 2
+    out = capsys.readouterr().out
+    assert "different decisions at the same time" in out
+    assert "later planned pull" not in out
+    assert contents() == before
+    assert not backup.exists()
+
+    _plans(backup.parent, _plan(deletion), _plan(pull, trigger="dry"))
+    assert _apply(trees, *args) == 0
+    assert f"dry  {_NOTE}  planned pull (ignored)" in capsys.readouterr().out
 
 
 def test_local_evidence_without_history_is_uncertain(
@@ -597,7 +686,9 @@ def _write(path: Path, data: bytes = b"reviewed") -> None:
     path.write_bytes(data)
 
 
-def _plan(decision: str, offset: int = 1) -> dict[str, object]:
+def _plan(
+    decision: str, offset: int = 1, *, path: str = _NOTE, trigger: str = "manual"
+) -> dict[str, object]:
     """Include ordinary unrelated entries in a Google Drive plan."""
     return {
         "/$@meta": {
@@ -606,12 +697,12 @@ def _plan(decision: str, offset: int = 1) -> dict[str, object]:
                 "version": "20240714 fs version",
                 "generateTime": 1700000000000 + offset,
                 "service": "googledrive",
-                "triggerSource": "manual",
+                "triggerSource": trigger,
             },
         },
         "Notes/": {"key": "Notes/", "decision": "folder_existed_both_then_do_nothing"},
         "other.md": {"key": "other.md", "decision": "equal", "change": False},
-        _NOTE: {"key": _NOTE, "decision": decision, "change": True},
+        path: {"key": path, "decision": decision, "change": True},
     }
 
 

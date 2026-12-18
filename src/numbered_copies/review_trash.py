@@ -14,8 +14,8 @@ from unicodedata import normalize
 from numbered_copies import cleanup, fileops, trash_exports
 from numbered_copies.copies import group_key, parse_copy_name
 from numbered_copies.trash_exports import (
+    FILE_PULLS,
     LOCAL_MISSING,
-    PULL,
     REMOTE_MISSING,
     DriveFile,
     Plan,
@@ -28,7 +28,7 @@ _TRASH = "vault/.trash"
 _REASONS = {
     LOCAL_MISSING: "local missing, planned remote removal",
     REMOTE_MISSING: "remote missing, planned local removal",
-    PULL: "planned pull",
+    **dict.fromkeys(FILE_PULLS, "planned pull"),
 }
 
 
@@ -433,7 +433,7 @@ def _plan_lines(plans: list[Plan]) -> list[str]:
         detail = _REASONS[plan.decision]
         if plan.trigger == "dry":
             detail += " (ignored)"
-        elif plan.decision != PULL:
+        elif plan.decision not in FILE_PULLS:
             deletions[plan.path] = plan.time
         elif plan.path in deletions and plan.time > deletions[plan.path]:
             detail = "later planned pull"

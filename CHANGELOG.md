@@ -13,6 +13,7 @@
 - `scan`, `check` and `clean` refuse source paths that pass through a symlink or Windows junction. `clean` and `compare` also check `--backup-dir` before reading files. A path such as `link/../notes` can no longer hide a link and select a different folder (#96).
 
 - `review-trash VAULT MIRROR` reports possible returns, losses and uncertain or conflicting evidence from local Markdown notes, vault trash and optional Remotely Save and Drive exports. Preview one reviewed file by exact path and SHA-256. With `--apply` and an external backup, quarantine a possible return or restore a missing note from local trash or a verified download (#58).
+- `review-trash` now recognizes all four Remotely Save file pulls. A planned pull and a planned removal at the same time for the same path block quarantine and restore. Dry pulls at that path remain visible and do not count as conflicts (#108).
 
 - `merge-folders` previews moving one numbered folder into its existing plain sibling. Applying requires an external `--backup-dir` for snapshots of both trees and a recovery manifest. Same-name files stay separate as numbered copies for review with `check`. The numbered-folder warning points to the preview. Windows can now flush snapshots of read-only files that stay in place (#57).
 
