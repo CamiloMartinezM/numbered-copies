@@ -257,13 +257,16 @@ def run_command(folder: Path, *arguments: str | Path) -> str:
         folder ``backups`` next to it as a default one.
 
     Raises:
-        RuntimeError: If the output does not name the folder as expected, for example
-            because a long temporary path was wrapped over two lines.
+        RuntimeError: If the demo's check does not flag the thesis, cleanup fails,
+            or the output does not show the folder on one line.
     """
     environment = os.environ | {
+        "TERM": "xterm-256color",
+        "TTY_COMPATIBLE": "1",
         "FORCE_COLOR": "1",
         "TTY_INTERACTIVE": "0",
         "COLUMNS": str(COLUMNS),
+        "PYTHONIOENCODING": "utf-8",
     }
     environment.pop("NO_COLOR", None)
     command, *options = (str(argument) for argument in arguments)
@@ -273,6 +276,10 @@ def run_command(folder: Path, *arguments: str | Path) -> str:
         check=False,
         env=environment,
     )
+    expected = 2 if command == "check" else 0
+    if result.returncode != expected:
+        reason = result.stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"{command} exited {result.returncode}, expected {expected}. {reason}")
     output = result.stdout.decode().replace("\r\n", "\n").strip("\n")
     output = output.replace(str(folder.parent / "backups"), SHOWN_BACKUPS)
     output = output.replace(str(folder), SHOWN_FOLDER)

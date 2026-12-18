@@ -18,7 +18,14 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from numbered_copies.copies import FileContent, Group, ScanResult, parse_copy_name, read_content
+from numbered_copies.copies import (
+    CopyFile,
+    FileContent,
+    Group,
+    ScanResult,
+    is_numbered_folder_name,
+    read_content,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -26,6 +33,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ACCEPTABLE_RULES",
+    "FLAGGED_HEADER",
     "RULES",
     "FolderReport",
     "GroupReport",
@@ -35,9 +43,9 @@ __all__ = [
     "copy_label",
     "evaluate_group",
     "fingerprint",
+    "flagged_report",
     "format_time",
     "read_accept_file",
-    "write_flagged",
 ]
 
 RULES: dict[int, str] = {
@@ -57,10 +65,18 @@ RULES: dict[int, str] = {
 # Rules whose red result turns yellow once the user has reviewed and accepted the group.
 ACCEPTABLE_RULES = frozenset({2, 3, 4, 5, 6, 7})
 
+FLAGGED_HEADER = "# Groups flagged red by `numbered-copies check` in:"
+
 # An accept-file entry: the reviewed group's fingerprint, exactly two spaces, and its relative
 # path to the end of the line, with any spaces it starts or ends with. Whitespace before the
 # fingerprint is ignored, and the path needs at least one character that is not whitespace.
 _ACCEPT_ENTRY = re.compile(r"^\s*(?P<fingerprint>[0-9a-f]{16}) {2}(?P<path>.*\S.*)$")
+
+# The characters `str.splitlines()` ends a line at. The accept file's lines end only at a line
+# feed, but an editor or another program may split at these too, so `flagged_report` never writes
+# one: in a comment it shows an escape such as ``\u2028`` instead, and a group whose path holds
+# one gets no entry.
+_LINE_END_CHARS = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -116,6 +132,16 @@ class GroupReport:
     def acceptable(self) -> bool:
         """Whether a review could accept this group: False when it fails rule 9."""
         return not _fails_rule_9(self.results)
+
+    def content_for(self, copy: CopyFile) -> FileContent | None:
+        """Return checked contents only for the file compared at this copy number."""
+        if copy.path.name == self.group.copies[copy.number].path.name:
+            return self.contents[copy.number]
+        return None
+
+    def has_accept_entry(self, root: Path) -> bool:
+        """Whether the group can have an entry in the review file relative to this root."""
+        return self.acceptable and not _LINE_END_CHARS.search(self.group.relative_to(root))
 
 
 @dataclass(frozen=True)
@@ -245,7 +271,8 @@ def check_folder(
             number: read_content(copy.path, scanned_size=copy.size, scanned_mtime_ns=copy.mtime_ns)
             for number, copy in group.copies.items()
         }
-        reviewed = accepted.get(group.relative_to(scan.root))
+        relative = group.relative_to(scan.root)
+        reviewed = None if _LINE_END_CHARS.search(relative) else accepted.get(relative)
         report = evaluate_group(group, contents, accepted=reviewed == fingerprint(contents))
         in_numbered_folder = _numbered_folder_rule(group, scan.root)
         if in_numbered_folder is not None:
@@ -270,13 +297,17 @@ def fingerprint(contents: Mapping[int, FileContent]) -> str:
 
 
 def read_accept_file(path: Path) -> dict[str, str]:
-    """Read the groups a user accepted after review.
+    """Read requested acceptances, preserving exact paths for validation by `check_folder`.
 
     Each entry is the group's fingerprint, exactly two spaces, and its path relative to the
-    scanned folder, as `write_flagged` writes it (backslashes count as forward slashes). The
+    scanned folder, as `flagged_report` writes it (backslashes count as forward slashes). The
     path is kept exactly as written up to the end of the line, including spaces at either end.
     Whitespace before the fingerprint, blank lines, and lines starting with ``#`` (after
     optional whitespace) are ignored.
+
+    A line ends only at a line feed, and a carriage return right before it is dropped, so a file
+    saved with Windows line ends reads the same. Any other character that `str.splitlines()`
+    would end a line at, such as U+2028, belongs to its line, so a comment cannot end early.
 
     Args:
         path: The accept file.
@@ -285,10 +316,13 @@ def read_accept_file(path: Path) -> dict[str, str]:
         dict[str, str]: Relative path of each accepted group mapped to its reviewed fingerprint.
 
     Raises:
-        ValueError: If a line is neither a comment nor a fingerprint followed by a path.
+        ValueError: If a line is neither a comment nor a fingerprint followed by a path, or the
+            file is not UTF-8.
+        OSError: If the file cannot be opened or read.
     """
     entries = {}
-    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    content = path.read_bytes().decode("utf-8-sig")
+    lines = content.replace("\r\n", "\n").split("\n")
     for number, line in enumerate(lines, start=1):
         text = line.strip()
         if not text or text.startswith("#"):
@@ -303,44 +337,57 @@ def read_accept_file(path: Path) -> dict[str, str]:
     return entries
 
 
-def write_flagged(report: FolderReport, path: Path) -> tuple[int, int]:
-    """Write every flagged group as a commented-out accept entry, after a comment saying why.
+def flagged_report(report: FolderReport) -> tuple[str, int, int]:
+    r"""Format every flagged group as a commented-out accept entry, after a comment saying why.
 
     Accepting is opt-in: the user removes the ``# `` in front of the entries of the groups
     they reviewed. Each entry carries the group's fingerprint, so an acceptance lapses if the
     group changes afterwards. A group that fails rule 9 cannot be accepted, so it is written
     as comments only, with its reasons and a note, and has no entry.
 
+    Nothing written ends a line except the line feed that does. A character that
+    `str.splitlines()` would end a line at, such as U+2028, can occur in a path or in a reason
+    that quotes a file name, and could start a line that reads as an entry nobody uncommented.
+    In comments such a character is replaced with a visible escape (``\u2028``), and a group
+    whose path holds one has no entry either, because an entry could not name it exactly; it is
+    written as comments only, with a note, like a group that fails rule 9.
+
     Args:
         report: The folder report.
-        path: File to write.
 
     Returns:
-        tuple[int, int]: Number of flagged groups written, and how many of them cannot be
-            accepted because they fail rule 9.
+        tuple[str, int, int]: Report text, number of flagged groups, and how many of them
+            fail rule 9. A path containing a line-end character alone does not count
+            toward the last number.
     """
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     lines = [
-        "# Groups flagged red by `numbered-copies check` in:",
-        f"# {report.scan.root}",
+        FLAGGED_HEADER,
+        f"# {_escape_line_ends(str(report.scan.root))}",
         "# Every entry starts commented out. To accept a group you have reviewed, remove the",
         '# "# " in front of its entry, then pass this file to `clean --accept`, which then',
         "# keeps (max) for that group. An entry lapses if the group's files change.",
         "# Careful with groups that have no plain file: they may be distinct documents.",
         "# Rule 9 (unreadable, changed, empty, or nested copies, or two files for one copy",
-        "# number) cannot be accepted: such groups are listed without an entry.",
+        "# number) cannot be accepted. These groups have no entry to uncomment.",
+        "# A group with a line separator in its relative path also has no entry.",
         "",
     ]
     for group in flagged:
         reasons = [f"rule {r.rule}: {r.detail}" for r in group.results if r.status is Status.RED]
-        lines.append("# " + "; ".join(reasons))
+        lines.append("# " + _escape_line_ends("; ".join(reasons)))
         relative = group.group.relative_to(report.scan.root)
-        if group.acceptable:
-            lines.append(f"# {fingerprint(group.contents)}  {relative}")
+        shown = _escape_line_ends(relative)
+        if not group.acceptable:
+            lines.append(f"# cannot be accepted (rule 9), so it has no entry: {shown}")
+        elif not group.has_accept_entry(report.scan.root):
+            lines.append(
+                "# cannot be accepted through this file (its path holds a character that ends "
+                f"a line, shown escaped), so it has no entry: {shown}"
+            )
         else:
-            lines.append(f"# cannot be accepted (rule 9), so it has no entry: {relative}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return len(flagged), sum(not group.acceptable for group in flagged)
+            lines.append(f"# {fingerprint(group.contents)}  {relative}")
+    return "\n".join(lines) + "\n", len(flagged), sum(not group.acceptable for group in flagged)
 
 
 def copy_label(number: int) -> str:
@@ -367,6 +414,19 @@ def format_time(mtime_ns: int) -> str:
         return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
     except (OSError, OverflowError, ValueError):
         return moment.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _escape_line_ends(text: str) -> str:
+    r"""Replace every character that ends a line with its visible escape.
+
+    Args:
+        text: Text for a comment of the flagged file, such as a path.
+
+    Returns:
+        str: `text` with each such character shown as ``\n``, ``\x85``, ``\u2028`` and so on;
+            `text` itself when it holds none.
+    """
+    return _LINE_END_CHARS.sub(lambda match: match[0].encode("unicode_escape").decode(), text)
 
 
 def _ladder_rule(group: Group) -> RuleResult:
@@ -476,11 +536,13 @@ def _all_chars_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     skipped = _too_large(contents)
     if contents[kept].kind == "binary" and others:
         labels = ", ".join(copy_label(n) for n in others)
-        return RuleResult(5, Status.RED, f"{labels} UTF-8 text but ({kept}) is not")
+        detail = f"{labels} UTF-8 text but ({kept}) is not"
+        return RuleResult(5, Status.RED, _with_note(detail, skipped))
     binary_copies = [n for n, c in contents.items() if c.kind == "binary"]
     if kept_text is not None and binary_copies:
         labels = ", ".join(copy_label(n) for n in binary_copies)
-        return RuleResult(5, Status.RED, f"{labels} not UTF-8 text but ({kept}) is")
+        detail = f"{labels} not UTF-8 text but ({kept}) is"
+        return RuleResult(5, Status.RED, _with_note(detail, skipped))
     if kept_text is None or not others:
         return RuleResult(5, Status.NA, _no_text(contents))
     most = max(others, key=lambda n: (others[n], n))
@@ -577,17 +639,20 @@ def _newest_largest_rule(
 def _lost_lines_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     """Rule 8: every non-blank line of the other copies also appears in the kept copy.
 
-    Lines are compared exactly, so a line that was edited in the kept copy counts as lost.
+    Lines are compared exactly, so a line that was edited in the kept copy counts as lost. Lines
+    are counted, not only listed: a line that another copy repeats more often than the kept
+    copy does is lost once per missing repeat. Order does not matter, so a moved line is kept.
 
     Args:
         kept: The kept copy's number.
         contents: What reading each copy gave, keyed by copy number.
 
     Returns:
-        RuleResult: Yellow when lines of other copies are missing from the kept copy; n/a when
-            no text copies can be compared (empty and too-large copies are left out), and then
-            naming the copies that were empty or too large. Names the copies that were too
-            large to compare.
+        RuleResult: Yellow when lines of other copies are missing from the kept copy, with the
+            number of lost lines (each line once, at its largest shortfall in any copy) and
+            the number for each copy; n/a when no text copies can be compared (empty and
+            too-large copies are left out), and then naming the copies that were empty or too
+            large. Names the copies that were too large to compare.
     """
     texts = _texts(contents)
     kept_text = texts.get(kept)
@@ -595,19 +660,21 @@ def _lost_lines_rule(kept: int, contents: dict[int, FileContent]) -> RuleResult:
     skipped = _too_large(contents)
     if kept_text is None or not others:
         return RuleResult(8, Status.NA, _no_text(contents))
-    kept_lines = set(kept_text.splitlines())
+    kept_lines = Counter(kept_text.splitlines())
     lost = {
-        n: {line for line in text.splitlines() if line.strip() and line not in kept_lines}
+        n: Counter(line for line in text.splitlines() if line.strip()) - kept_lines
         for n, text in others.items()
     }
-    lost_lines = set().union(*lost.values())
+    lost_lines: Counter[str] = Counter()
+    for missing in lost.values():
+        lost_lines |= missing  # each line at its largest shortfall in any copy
     if not lost_lines:
         return RuleResult(
             8, Status.GREEN, _with_note(f"every line of the other copies is in ({kept})", skipped)
         )
-    count = len(lost_lines)
+    count = lost_lines.total()
     per_copy = ", ".join(
-        f"{copy_label(n)}: {len(missing)}" for n, missing in lost.items() if missing
+        f"{copy_label(n)}: {missing.total()}" for n, missing in lost.items() if missing
     )
     total = f"{count} line{'s' if count != 1 else ''}"
     detail = f"{total} of other copies not in ({kept}) ({per_copy})"
@@ -759,7 +826,7 @@ def _numbered_folder_rule(group: Group, root: Path) -> RuleResult | None:
     """
     parts = group.folder.relative_to(root).parts
     for depth, part in enumerate(parts, start=1):
-        if parse_copy_name(part) is not None:
+        if is_numbered_folder_name(part):
             folder = "/".join(parts[:depth])
             return RuleResult(10, Status.YELLOW, f"inside the numbered folder {folder}")
     return None

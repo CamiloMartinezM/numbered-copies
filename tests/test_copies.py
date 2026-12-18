@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from numbered_copies import copies
-from numbered_copies.copies import parse_copy_name, read_content, scan_folder
+from numbered_copies.copies import (
+    is_numbered_folder_name,
+    parse_copy_name,
+    read_content,
+    scan_folder,
+)
 
 EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
 
@@ -51,6 +56,45 @@ EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
 def test_parse_copy_name_cases(name: str, expected: tuple[str, int] | None) -> None:
     """Only `stem (N).ext` with N >= 1, no leading zero, and one space counts as a copy."""
     assert parse_copy_name(name) == expected
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Projects (1)",
+        "1. Projects (1)",
+        "D.v1 (1)",
+        "D.v1\np (1)",
+        "v1.2 (1)",
+        "Holiday (2001)",
+        # Names that `parse_copy_name` reads as copies stay numbered folders.
+        "Report (1).pdf",
+        "archive (1).tar.gz",
+    ],
+)
+def test_numbered_folder_names(name: str) -> None:
+    """A folder is numbered when its whole name ends in " (N)", whatever dots come before."""
+    assert is_numbered_folder_name(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "v1.2",
+        "Report (final)",
+        "1. Projects",
+        "Projects (0)",
+        "Projects (01)",
+        "Projects(1)",
+        "Projects (1) ",
+        "D.v1 (1)\n",
+        "Projects (1)\n",
+        "(1)",
+    ],
+)
+def test_other_folder_names_are_not_numbered(name: str) -> None:
+    """A dot or parentheses alone, a bad number, or a missing space does not make a number."""
+    assert not is_numbered_folder_name(name)
 
 
 def test_scan_groups_ladder_and_plain_file(tmp_path: Path) -> None:
@@ -313,6 +357,16 @@ def test_scan_reports_numbered_dirs(tmp_path: Path) -> None:
 
     assert scan.numbered_dirs == [tmp_path / "Folder (1)"]
     assert [g.relative_to(tmp_path) for g in scan.groups] == ["Folder (1)/f.md"]
+
+
+def test_scan_reports_numbered_dirs_with_dots_in_their_names(tmp_path: Path) -> None:
+    """A dot before " (N)" does not hide a numbered folder, and a dot alone does not make one."""
+    for name in ["1. Projects (1)", "D.v1 (1)", "v1.2", "Report (final)", "1. Projects"]:
+        (tmp_path / name).mkdir()
+
+    scan = scan_folder(tmp_path)
+
+    assert sorted(scan.numbered_dirs) == [tmp_path / "1. Projects (1)", tmp_path / "D.v1 (1)"]
 
 
 def test_scan_skips_excluded_dirs(tmp_path: Path) -> None:

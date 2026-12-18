@@ -4,22 +4,33 @@ import io
 import json
 import os
 import re
-from collections.abc import Sequence
+import stat
+import sys
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cyclopts import CycloptsError
 from rich.console import Console, ConsoleDimensions
 from rich.prompt import Confirm
 
-from numbered_copies import cli, copies
+from numbered_copies import cleanup, cli, copies
 from numbered_copies.cli import app
 from numbered_copies.copies import ScanResult, scan_folder
 from numbered_copies.rules import check_folder, fingerprint, format_time
+from scripts.make_demo_gif import run_command
+from tests.helpers import before_first_call, deny_path, make_dangling_link
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 # Local time to the minute; the seconds are exact in every time zone (offsets are whole minutes).
 MINUTE_STAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
+
+# Root ignores file permissions, so a test that needs a file nobody can read cannot fail for it.
+posix_permissions = pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX file permissions, which Windows and root do not have",
+)
 
 
 @pytest.fixture
@@ -28,6 +39,27 @@ def root(tmp_path: Path) -> Path:
     folder = tmp_path / "synced"
     folder.mkdir()
     return folder
+
+
+@pytest.fixture
+def read_only_file(tmp_path: Path) -> Iterator[Path]:
+    """An existing file that cannot be written, as a read-only report would be.
+
+    Args:
+        tmp_path: Pytest's temporary folder.
+
+    Yields:
+        Path: The file.
+    """
+    path = tmp_path / "read-only.txt"
+    path.touch()
+    path.chmod(stat.S_IREAD)
+    try:
+        if os.access(path, os.W_OK):
+            pytest.skip("this account writes to read-only files (root)")
+        yield path
+    finally:
+        path.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
 @pytest.fixture
@@ -62,6 +94,40 @@ def test_scan_lists_groups_without_reading_content(
 
     assert _run("scan", root) == 0
     assert "a.md" in capsys.readouterr().out
+
+
+def test_scan_and_check_show_every_file_sharing_a_copy_number(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Both spellings of copy 1 have metadata, but only one has checked contents."""
+    names = ["x.tar.gz", "x (1).tar.gz", "x.tar (1).gz"]
+    for index, name in enumerate(names):
+        path = root / name
+        path.write_bytes(b"x" * (index + 1))
+        _set_mtime(path, T0 + index * 10**9)
+    report = tmp_path / "report.json"
+    assert _run("scan", root) == 0
+    scan_output = capsys.readouterr().out
+    assert _run("check", root, "--json", report) == 2
+    for output in (scan_output, capsys.readouterr().out):
+        assert "3 files in groups (6.0 B)" in output
+        assert all(name in output for name in names)
+        assert output.count("shared number") == 2
+
+    (group,) = json.loads(report.read_bytes())["groups"]
+    assert group["verdict"] == "red"
+    assert any(r["rule"] == 9 and r["status"] == "red" for r in group["results"])
+    copies = group["copies"]
+    assert [c["name"] for c in copies] == names
+    assert [c.get("collision", False) for c in copies] == [False, True, True]
+    for copy in copies:
+        info = (root / copy["name"]).stat()
+        assert copy["size"] == info.st_size
+        assert copy["mtime_ns"] == info.st_mtime_ns
+    assert copies[1]["sha256"]
+    assert copies[2]["sha256"] is None
+    assert copies[2]["characters"] is None
+    assert copies[2]["kind"] is None
 
 
 def test_scan_shows_the_full_time_of_each_copy(
@@ -292,19 +358,289 @@ def test_check_names_every_unusable_output_path(
     assert f"--write-flagged: {tmp_path} " in out
 
 
-def test_check_overwrites_existing_output_files(root: Path, tmp_path: Path) -> None:
-    """An output path that is an existing file is overwritten, as before."""
+def test_check_refreshes_empty_files_and_its_own_reports(root: Path, tmp_path: Path) -> None:
+    """An empty destination and a report from a previous run can both be used."""
+    report = tmp_path / "report.json"
+    flagged = tmp_path / "flagged.txt"
+    report.touch()
+    flagged.touch()
+    arguments = ("check", root, "--json", report, "--write-flagged", flagged)
+    assert _run(*arguments) == 0
+    assert json.loads(report.read_bytes())["verdict"] == "green"
+    assert "a.md" not in flagged.read_text(encoding="utf-8")
+
     _ladder(root, "a.md", ["longer text", "short"])
-    report_path = tmp_path / "report.json"
-    flagged_path = tmp_path / "flagged.txt"
-    report_path.write_text("old", encoding="utf-8")
-    flagged_path.write_text("old", encoding="utf-8")
+    assert _run(*arguments) == 2
+    assert json.loads(report.read_bytes())["verdict"] == "red"
+    assert "a.md" in flagged.read_text(encoding="utf-8")
 
-    code = _run("check", root, "--json", report_path, "--write-flagged", flagged_path)
 
+@pytest.mark.parametrize("option", ["--json", "--write-flagged"])
+@pytest.mark.parametrize("kind", ["note", "hard link", "wrong kind", "binary", "invalid marker"])
+def test_check_refuses_an_unrelated_file_before_scanning(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+    option: str,
+    kind: str,
+) -> None:
+    """Neither output may overwrite user data, even through another name."""
+    note, _copy = _ladder(root, "note.md", ["my work", "more work"])
+    path = tmp_path / "destination"
+    if kind == "note":
+        path = note
+    elif kind == "hard link":
+        path.hardlink_to(note)
+    elif kind == "wrong kind":
+        _run("check", root, "--json" if option == "--write-flagged" else "--write-flagged", path)
+    elif kind == "binary":
+        path.write_bytes(b"\xff\x01")
+    else:
+        path.write_bytes(b'{"tool": 123}')
+    original = path.read_bytes()
+    capsys.readouterr()
+    monkeypatch.setattr(
+        cli, "scan_folder", lambda *_args, **_kwargs: pytest.fail("unexpected scan")
+    )
+
+    assert _run("check", root, option, path) == 2
+
+    output = capsys.readouterr().out
+    assert option in output
+    assert str(path) in output
+    assert path.read_bytes() == original
+    assert note.read_bytes() == b"my work"
+
+
+def test_check_cannot_overwrite_a_cleanup_manifest(root: Path, tmp_path: Path) -> None:
+    """The cleanup manifest has the same tool marker as a report and must survive."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "backup"
+    assert _run("clean", root, "--apply", "--yes", "--backup-dir", backup) == 0
+    manifest = backup / "manifest.json"
+    original = manifest.read_bytes()
+
+    assert _run("check", root, "--json", manifest) == 2
+
+    assert manifest.read_bytes() == original
+
+
+def test_a_reviewed_flagged_file_protects_both_outputs(root: Path, tmp_path: Path) -> None:
+    """An uncommented acceptance prevents either report from being written."""
+    _ladder(root, "note.md", ["longer", "x"])
+    flagged = tmp_path / "review.txt"
+    report = tmp_path / "report.json"
+    _run("check", root, "--write-flagged", flagged)
+    _uncomment_all(flagged)
+    reviewed = flagged.read_bytes()
+    assert _run("check", root, "--json", report, "--write-flagged", flagged) == 2
+    assert not report.exists()
+    assert flagged.read_bytes() == reviewed
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("--json", "--write-flagged"), ("--accept", "--json"), ("--accept", "--write-flagged")],
+)
+@pytest.mark.parametrize("alias", ["same", "resolved", "hard link"])
+def test_check_refuses_shared_input_and_output_paths(
+    root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    first: str,
+    second: str,
+    alias: str,
+) -> None:
+    """A path may be used for only one of the three options."""
+    path = tmp_path / "report"
+    if first == "--accept" or alias == "hard link":
+        path.touch()
+    other = path
+    if alias == "hard link":
+        other = tmp_path / "also"
+        other.hardlink_to(path)
+    elif alias == "resolved":
+        other = root / ".." / path.name
+
+    assert _run("check", root, first, path, second, other) == 2
+
+    output = "".join(capsys.readouterr().out.split())
+    assert first in output
+    assert second in output
+    assert "Verdict" not in output
+    assert not path.exists() or path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("option", ["--json", "--write-flagged"])
+def test_a_note_written_during_the_scan_survives(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str, *, existing: bool
+) -> None:
+    """A destination that arrives or changes during a scan must stay intact."""
+    destination = tmp_path / "out"
+    if existing:
+        destination.touch()
+    before_first_call(
+        monkeypatch, cli, "scan_folder", lambda: destination.write_bytes(b"incoming")
+    )
+    assert _run("check", root, option, destination) == 2
+    assert destination.read_bytes() == b"incoming"
+
+
+@pytest.mark.parametrize(
+    ("command", "option"),
+    [
+        ("clean", "--accept"),
+        ("check", "--accept"),
+        ("check", "--json"),
+        ("check", "--write-flagged"),
+    ],
+)
+@pytest.mark.parametrize(
+    "where", ["path", "parent", pytest.param("permissions", marks=posix_permissions)]
+)
+def test_inaccessible_report_or_accept_path_refuses_before_scanning(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    option: str,
+    where: str,
+) -> None:
+    """Inaccessible paths produce an option, filename and reason on every Python version.
+
+    Args:
+        root: Source which must not be scanned.
+        tmp_path: Parent of the inaccessible file.
+        monkeypatch: Injects a stat error and fails on a scan.
+        capsys: Captures the diagnostic.
+        command: Command using the input or output.
+        option: Option whose path cannot be inspected.
+        where: Fail a file or parent stat, or use real restrictive permissions.
+    """
+    folder = tmp_path / "private"
+    folder.mkdir()
+    path = folder / "testfile"
+    path.touch()
+    monkeypatch.setattr(
+        cli, "scan_folder", lambda *_args, **_kwargs: pytest.fail("unexpected scan")
+    )
+    if where == "permissions":
+        folder.chmod(0)
+    else:
+        deny_path(monkeypatch, "stat", path if where == "path" else folder)
+    try:
+        assert _run(command, root, option, path) == 2
+    finally:
+        if where == "permissions":
+            folder.chmod(0o700)
+
+    output = "".join(capsys.readouterr().out.split())
+    assert option in output
+    assert path.name in output
+    assert "Permissiondenied" in output
+    assert path.read_bytes() == b""
+
+
+@pytest.mark.parametrize(
+    ("failing", "other"), [("--json", "--write-flagged"), ("--write-flagged", "--json")]
+)
+def test_check_names_a_report_it_cannot_write_and_exits_2(
+    root: Path,
+    tmp_path: Path,
+    read_only_file: Path,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+    failing: str,
+    other: str,
+) -> None:
+    """A report that cannot be written ends `check` with exit 2 and a message, not a traceback.
+
+    A successful JSON report survives a later failure. If JSON fails first, no flagged
+    report may be written.
+    """
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    written = tmp_path / "other-report.txt"
+
+    code = _run("check", root, failing, read_only_file, other, written)
+
+    out = capsys.readouterr().out
     assert code == 2
-    assert json.loads(report_path.read_text(encoding="utf-8"))["verdict"] == "red"
-    assert "a.md" in flagged_path.read_text(encoding="utf-8")
+    assert f"{failing}: {read_only_file}: " in out
+    assert "Permission denied" in out
+    assert read_only_file.read_bytes() == b""
+    if failing == "--json":
+        assert not written.exists()
+    else:
+        assert json.loads(written.read_bytes())["verdict"] == "green"
+    assert "Verdict" in out  # the check itself ran and was shown
+
+
+@pytest.mark.parametrize("command", ["check", "clean"])
+def test_an_accept_file_that_cannot_be_opened_exits_2(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """An accept file that exists but cannot be read is reported like a malformed one."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    accept = tmp_path / "accept.txt"
+    accept.write_text("# nothing accepted\n", encoding="utf-8")
+    real_read_bytes = Path.read_bytes
+
+    def read_bytes(self: Path, *args: Any, **kwargs: Any) -> bytes:
+        """Fail to open the accept file, as a permission or sharing problem would.
+
+        Args:
+            self: The path being read.
+            *args: Passed on to `Path.read_bytes`.
+            **kwargs: Passed on to `Path.read_bytes`.
+
+        Returns:
+            bytes: What `Path.read_bytes` returns for any other file.
+
+        Raises:
+            PermissionError: For the accept file.
+        """
+        if self == accept:
+            raise PermissionError(13, "Permission denied", str(accept))
+        return real_read_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+    code = _run(command, root, "--accept", accept)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "Cannotusetheacceptfile:" in out
+    assert "Permissiondenied" in out
+    assert "accept.txt" in out
+    assert "Verdict" not in out
+
+
+@posix_permissions
+def test_check_exits_2_for_an_accept_file_nobody_can_read(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The same, with a real file whose permissions forbid reading it."""
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    accept = tmp_path / "accept.txt"
+    accept.write_text("# nothing accepted\n", encoding="utf-8")
+    accept.chmod(0)
+    try:
+        code = _run("check", root, "--accept", accept)
+    finally:
+        accept.chmod(stat.S_IRUSR | stat.S_IWUSR)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "Cannotusetheacceptfile:" in out
+    assert "accept.txt" in out
 
 
 def test_check_json_report_names_the_kind_of_each_copy(
@@ -427,19 +763,63 @@ def test_accept_file_round_trip_for_names_with_a_leading_space(
     assert "match no group" not in capsys.readouterr().out
 
 
+def test_flagged_file_for_a_name_with_a_line_separator_is_readable_and_accepts_nothing(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The file written for such a name is not rejected as unreadable; `clean` still refuses."""
+    _ladder(root, f"a{chr(0x2028)}b.md", ["longer text", "short"])
+    flagged = tmp_path / "flagged.txt"
+    assert _run("check", root, "--write-flagged", flagged) == 2
+    out = " ".join(capsys.readouterr().out.split())
+    assert "1 without an entry (line separator in path)" in out
+    assert "cannot be accepted (rule 9)" not in out
+    header = flagged.read_text(encoding="utf-8").split("\n\n", 1)[0]
+    assert "line separator" in header
+
+    code = _run("clean", root, "--accept", flagged)
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "Cannot use the accept file" not in out
+    assert "flagged" in out
+
+
+def test_handwritten_entry_for_a_line_separator_cannot_authorize_cleanup(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A path omitted from the generated review file stays protected even with a valid hash."""
+    name = "a\u2028b.md"
+    paths = _ladder(root, name, ["longer text", "short"])
+    (group,) = check_folder(scan_folder(root)).groups
+    review = tmp_path / "review.txt"
+    backup = tmp_path / "backup"
+    assert _run("clean", root) == 2
+    assert "--accept" not in capsys.readouterr().out
+    review.write_bytes(f"{fingerprint(group.contents)}  {name}\n".encode())
+
+    assert _run("clean", root, "--accept", review, "--apply", "--yes", "--backup-dir", backup) == 2
+
+    assert "line separator" in " ".join(capsys.readouterr().out.split())
+    assert all(path.exists() for path in paths)
+    assert not backup.exists()
+
+
 def test_check_write_flagged_says_which_groups_cannot_be_accepted(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The count of written groups separates the ones that fail rule 9."""
+    """Each omitted entry counts once, even if a rule 9 group also has a line separator."""
     _ladder(root, "e.md", ["", ""])
     _ladder(root, "bad.md", ["longer text", "short"])
+    _ladder(root, "empty\u2028name.md", ["", ""])
+    _ladder(root, "other\u2028name.md", ["longer text", "short"])
     flagged = tmp_path / "flagged.txt"
 
     assert _run("check", root, "--write-flagged", flagged) == 2
 
     out = " ".join(capsys.readouterr().out.split())
-    assert "2 flagged group(s) written" in out
-    assert "1 of them cannot be accepted (rule 9)" in out
+    assert "4 flagged group(s) written" in out
+    assert "2 of them cannot be accepted (rule 9)" in out
+    assert "1 without an entry (line separator in path)" in out
 
 
 def test_check_names_accepted_paths_of_groups_that_fail_rule_9(
@@ -787,6 +1167,31 @@ def test_clean_proceeds_when_the_answer_is_typed(
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
 
 
+@pytest.mark.parametrize("below", [False, True], ids=["backup itself", "ancestor"])
+def test_clean_rejects_a_dangling_backup_link_before_confirmation(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    below: bool,
+) -> None:
+    """An unusable link is a path error before confirmation, even above the backup folder."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    link = tmp_path / "missing-target"
+    make_dangling_link(link, tmp_path)
+    backup = link / "backup" if below else link
+    questions = _record_confirmations(monkeypatch, answer=True)
+
+    assert _run("clean", root, "--apply", "--backup-dir", backup) == 2
+
+    output = capsys.readouterr().out
+    assert "Not cleaning" in output
+    assert "another run" not in output
+    assert not questions
+    assert all(path.exists() for path in paths)
+
+
 def test_clean_refuses_a_backup_path_that_is_a_file(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -803,6 +1208,152 @@ def test_clean_refuses_a_backup_path_that_is_a_file(
     assert "some-file.txt" in out
     assert all(p.exists() for p in paths)
     assert not_a_folder.read_text(encoding="utf-8") == "x"
+
+
+def test_clean_refuses_a_backup_path_below_a_file_before_asking(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A `--backup-dir` below a file cannot become a folder: exit 2 before the question."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    not_a_folder = tmp_path / "some-file.txt"
+    not_a_folder.write_text("x", encoding="utf-8")
+    backup = not_a_folder / "sub"
+    questions = _record_confirmations(monkeypatch, answer=True)
+
+    code = _run("clean", root, "--apply", "--backup-dir", backup)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert questions == []
+    assert "Notcleaning:" in out
+    assert "".join(str(backup).split()) in out
+    assert all(p.exists() for p in paths)
+    assert not_a_folder.read_text(encoding="utf-8") == "x"
+
+
+def test_clean_exits_2_when_the_backup_folder_cannot_be_used(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A file-system error while the run sets up its backup folder is a refusal, no traceback."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    backup.mkdir()
+    real_check = cleanup.check_backup_dir
+
+    def check_then_remove_the_folder(root: Path, backup_dir: Path) -> None:
+        """Check for real, then let another program remove the empty folder.
+
+        Args:
+            root: The scanned folder.
+            backup_dir: The backup folder.
+        """
+        real_check(root, backup_dir)
+        backup_dir.rmdir()
+
+    # Only `apply_cleanup` looks the check up in `cleanup`; the command's own check is untouched.
+    monkeypatch.setattr(cleanup, "check_backup_dir", check_then_remove_the_folder)
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "Notcleaning:" in out
+    assert "cannotbeused" in out
+    assert all(p.exists() for p in paths)
+
+
+@pytest.mark.parametrize("how", ["stand-in", pytest.param("permissions", marks=posix_permissions)])
+def test_clean_exits_2_when_the_backup_folder_cannot_be_listed(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    how: str,
+) -> None:
+    """An empty backup folder that cannot be listed is refused before the question, exit 2.
+
+    The stand-in makes `Path.iterdir` fail for the folder so that Windows runs the test too; the
+    other case takes the permissions away for real.
+
+    Args:
+        root: Source that must remain unchanged.
+        tmp_path: Parent of the backup.
+        monkeypatch: Records prompts and injects a listing error for the portable case.
+        capsys: Captures the refusal.
+        how: Use the stand-in or change the folder's POSIX permissions.
+    """
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    backup.mkdir()
+    questions = _record_confirmations(monkeypatch, answer=True)
+    if how == "permissions":
+        backup.chmod(0)
+    else:
+        deny_path(monkeypatch, "iterdir", backup)
+    try:
+        code = _run("clean", root, "--apply", "--backup-dir", backup)
+    finally:
+        if how == "permissions":
+            backup.chmod(stat.S_IRWXU)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert questions == []
+    assert "Notcleaning:" in out
+    assert "cannotbechecked" in out
+    assert "".join(str(backup).split()) in out
+    assert all(p.exists() for p in paths)
+
+
+@pytest.mark.parametrize("how", ["stand-in", pytest.param("permissions", marks=posix_permissions)])
+def test_clean_exits_2_when_the_default_backup_folder_cannot_be_looked_at(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    how: str,
+) -> None:
+    """Without `--backup-dir`, an unsearchable `~/numbered-copies-backups` is refused, exit 2.
+
+    The stand-in makes `Path.stat` fail below that folder; the other case takes its permissions
+    away for real.
+
+    Args:
+        root: Source that must remain unchanged.
+        tmp_path: Parent of the throwaway home folder.
+        monkeypatch: Sets the home folder and tracks prompts.
+        capsys: Captures the refusal.
+        how: Use a failing stat call or real POSIX permissions.
+    """
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))  # POSIX
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows
+    backups = home / "numbered-copies-backups"
+    backups.mkdir(parents=True)
+    questions = _record_confirmations(monkeypatch, answer=True)
+    if how == "permissions":
+        backups.chmod(0)
+    else:
+        deny_path(monkeypatch, "stat", backups, children=True)
+    try:
+        code = _run("clean", root, "--apply")
+    finally:
+        if how == "permissions":
+            backups.chmod(stat.S_IRWXU)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert questions == []
+    assert "Notcleaning:" in out
+    assert "cannotbechecked" in out
+    assert all(p.exists() for p in paths)
 
 
 @pytest.mark.parametrize("kind", ["inside", "not empty"])
@@ -845,6 +1396,129 @@ def test_clean_asks_and_cleans_with_a_usable_backup_folder(
     assert len(questions) == 1
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
     assert (backup / "manifest.json").is_file()
+
+
+def test_clean_exits_2_when_another_run_takes_the_backup_folder_first(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A run that loses the race for the backup folder is refused with exit 2, changing nothing."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    real_check = cleanup.check_backup_dir
+
+    def check_then_let_another_run_reserve(root: Path, backup_dir: Path) -> None:
+        """Check for real, then reserve the folder as another run would.
+
+        Args:
+            root: The scanned folder.
+            backup_dir: The backup folder.
+        """
+        real_check(root, backup_dir)
+        backup_dir.mkdir()
+        (backup_dir / "manifest.json").write_text("{}", encoding="utf-8")
+
+    # Only `apply_cleanup` looks the check up in `cleanup`; the command's own check is untouched.
+    monkeypatch.setattr(cleanup, "check_backup_dir", check_then_let_another_run_reserve)
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 2
+    assert "inusebyanotherrun" in out
+    assert all(p.exists() for p in paths)
+    assert [p.name for p in backup.iterdir()] == ["manifest.json"]
+
+
+@pytest.mark.parametrize(
+    ("owner", "function", "broken", "named"),
+    [
+        (os, "remove", "manifest.json.tmp", "manifest"),
+        (cleanup, "_copy_backup", "journal.jsonl", "journal"),
+    ],
+    ids=["manifest after a deletion", "journal before a deletion"],
+)
+def test_clean_exits_3_when_its_records_cannot_be_written(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    owner: object,
+    function: str,
+    broken: str,
+    named: str,
+) -> None:
+    """A manifest or journal write that fails ends the run with exit 3, naming the backup folder.
+
+    The folder in the place of the file makes the write fail on every platform, and the run ends
+    with a message instead of a traceback, which would reach `_run` as an exception.
+    """
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    other = _ladder(root, "b.md", ["b\n", "b\nc\n"])
+    backup = tmp_path / "bk"
+    before_first_call(monkeypatch, owner, function, (backup / broken).mkdir)
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 3
+    assert f"the{named}cannotbewritten" in out
+    assert "".join(str(backup).split()) in out
+    assert all(path.exists() for path in other)
+
+
+@pytest.mark.parametrize(
+    "manifest_broken", [False, True], ids=["manifest fine", "manifest broken"]
+)
+def test_clean_prints_what_an_interrupt_left_and_exits_130(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    manifest_broken: bool,
+) -> None:
+    """Ctrl+C after a deletion ends `clean` with exit 130, the backup folder, and the note.
+
+    The command catches the interrupt itself, because cyclopts would turn it into a bare exit 130
+    and the note about a manifest that could not be rewritten would never be seen.
+
+    Args:
+        root: Source where one deletion succeeds.
+        tmp_path: Parent of the backup.
+        monkeypatch: Interrupts the cleanup after a real deletion.
+        capsys: Captures the diagnostic.
+        manifest_broken: Also block the final manifest rewrite to exercise the attached note.
+    """
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    backup = tmp_path / "bk"
+    real_remove = os.remove
+
+    def remove_then_interrupt(path: str | os.PathLike[str]) -> None:
+        """Delete for real, break the manifest if the test says so, and interrupt like Ctrl+C.
+
+        Args:
+            path: File to delete.
+
+        Raises:
+            KeyboardInterrupt: Always.
+        """
+        real_remove(path)
+        if manifest_broken:
+            (backup / "manifest.json.tmp").mkdir()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "remove", remove_then_interrupt)
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
+
+    out = "".join(capsys.readouterr().out.split())
+    assert code == 130
+    assert "Interrupted" in out
+    assert "".join(str(backup).split()) in out
+    assert ("manifest.json" + "couldnotberewritten" in out) is manifest_broken
 
 
 def test_clean_refuses_red_exit_2(root: Path, tmp_path: Path) -> None:
@@ -911,6 +1585,33 @@ def test_clean_skip_flagged_leaves_a_group_that_changed_during_the_check(
 
     assert code == 0
     assert all(p.exists() for p in paths)
+
+
+def test_check_help_explains_both_reasons_for_omitting_an_entry(
+    capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """The rendered help explains why a flagged group may have no entry to uncomment."""
+    app(["check", "--help"], result_action="return_value", exit_on_error=False)
+    help_text = capsys.readouterr().out
+    assert "rule 9" in help_text
+    assert "line separator" in help_text
+
+
+def test_clean_help_names_the_default_backup_folder(
+    capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """The help renderer must preserve both placeholders in the default path."""
+    app(["clean", "--help"], result_action="return_value", exit_on_error=False)
+    assert "~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>" in capsys.readouterr().out
+
+
+def test_demo_stops_on_unexpected_exit_codes_and_includes_stderr(tmp_path: Path) -> None:
+    """An empty demo or a failed cleanup cannot produce a misleading animation."""
+    with pytest.raises(RuntimeError, match="check exited 0, expected 2"):
+        run_command(tmp_path, "check")
+    with pytest.raises(RuntimeError, match="clean exited") as stopped:
+        run_command(tmp_path, "clean", "--unknown")
+    assert "--unknown" in str(stopped.value)
 
 
 def test_folder_must_exist(tmp_path: Path) -> None:

@@ -14,6 +14,7 @@ import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Annotated
 
 from cyclopts import App, Parameter, validators
@@ -27,6 +28,7 @@ from rich.text import Text
 from numbered_copies import __version__
 from numbered_copies.cleanup import (
     CleanupRefusedError,
+    CleanupStoppedError,
     GroupOutcome,
     PlannedGroup,
     apply_cleanup,
@@ -38,15 +40,16 @@ from numbered_copies.cleanup import (
 from numbered_copies.copies import CopyFile, Group, ScanResult, scan_folder
 from numbered_copies.files import format_size_bytes
 from numbered_copies.rules import (
+    FLAGGED_HEADER,
     RULES,
     FolderReport,
     GroupReport,
     Status,
     check_folder,
     copy_label,
+    flagged_report,
     format_time,
     read_accept_file,
-    write_flagged,
 )
 
 if TYPE_CHECKING:
@@ -87,9 +90,6 @@ _ExistingFolder = Annotated[
 ]
 # One value per flag, so a folder argument after the option is never taken as a pattern.
 _ExcludeDirs = Annotated[list[str] | None, Parameter(name="--exclude-dir", consume_multiple=False)]
-_AcceptFile = Annotated[
-    Path | None, Parameter(validator=validators.Path(exists=True, dir_okay=False))
-]
 
 
 @app.command
@@ -116,10 +116,7 @@ def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int
     table.add_column("Copies (size, modified)")
     table.add_column("Newest", justify="center")
     for group in result.groups:
-        lines = [
-            _copy_line(copy, kept=copy.number == group.max_number)
-            for copy in group.copies.values()
-        ]
+        lines = [_copy_line(copy, group) for copy in group.all_copies]
         table.add_row(escape(group.relative_to(root)), "\n".join(lines), _newest_label(group))
     _console.print(table)
     return 1 if result.unreadable_dirs else 0
@@ -131,12 +128,18 @@ def check(
     /,
     *,
     exclude_dir: _ExcludeDirs = None,
-    accept: _AcceptFile = None,
+    accept: Path | None = None,
     json_path: Annotated[Path | None, Parameter(name="--json")] = None,
     write_flagged_to: Annotated[Path | None, Parameter(name="--write-flagged")] = None,
     diff: bool = False,
 ) -> int:
     """Read every copy, check the ten rules, and show each as green, yellow, or red.
+
+    Exits with 0 for green, 1 for yellow and 2 for red. Report paths must be distinct
+    from one another and from --accept. Only empty files and previous reports of the same
+    kind can be overwritten. All entries in a flagged report must still be commented out.
+    An unusable path or accept file exits 2 before scanning. A write failure after the
+    verdict stops at the first failed write and exits 2. JSON is written first.
 
     Args:
         folder: Folder to check.
@@ -145,35 +148,56 @@ def check(
         accept: Accept file from --write-flagged with the entries of reviewed groups
             uncommented; their red results for rules 2 to 7 count as yellow while their copies
             are unchanged.
-        json_path: Write the full report, with every copy's size, time, and SHA-256, as JSON.
-        write_flagged_to: Write the flagged groups as commented-out accept entries, each after
-            a comment saying why; groups that fail rule 9 cannot be accepted and get no entry.
+        json_path: Write metadata for every copy and SHA-256 for each checked file as JSON.
+        write_flagged_to: List flagged groups with reasons and commented-out accept entries.
+            Groups that fail rule 9 or have a line separator in their relative path get no entry.
         diff: Show line differences between the kept copy and the others for warned and
             flagged text groups.
 
     Returns:
-        int: 0 for green, 1 for yellow, 2 for red (also when the accept file is malformed or
-            an output path is a folder or has no parent folder).
+        int: 0 for green, 1 for yellow, 2 for red (also when the accept file cannot be read or
+            is malformed, an output path is a folder or has no parent folder, or a report
+            cannot be written).
     """
     root = Path(os.path.abspath(folder))
     accepted = _read_accept(accept)
     if accepted is None:
         return 2
-    if not _output_paths_ok({"--json": json_path, "--write-flagged": write_flagged_to}):
+    outputs = _check_outputs({"--json": json_path, "--write-flagged": write_flagged_to}, accept)
+    if outputs is None:
         return 2
     report = _check(root, exclude_dir, accepted)
     _print_report(report, diff=diff, include_warned=False)
     if json_path is not None:
-        json_path.write_text(
-            json.dumps(_report_json(report), indent=2, ensure_ascii=False), encoding="utf-8"
-        )
-        _console.print(f"Report written to {escape(str(json_path))}")
+        try:
+            text = json.dumps(_report_json(report), indent=2, ensure_ascii=False)
+            _write_report(json_path, text, outputs["--json"])
+        except (OSError, ValueError) as error:
+            _print_write_error("--json", json_path, error)
+            return 2
+        else:
+            _console.print(f"Report written to {escape(str(json_path))}")
     if write_flagged_to is not None:
-        count, not_acceptable = write_flagged(report, write_flagged_to)
-        _console.print(
-            f"{count} flagged group(s) written to {escape(str(write_flagged_to))}"
-            + (f"; {not_acceptable} of them cannot be accepted (rule 9)" if not_acceptable else "")
-        )
+        try:
+            text, count, rule_9 = flagged_report(report)
+            _write_report(write_flagged_to, text, outputs["--write-flagged"])
+        except (OSError, ValueError) as error:
+            _print_write_error("--write-flagged", write_flagged_to, error)
+            return 2
+        else:
+            note = ""
+            if rule_9:
+                note = f"; {rule_9} of them cannot be accepted (rule 9)"
+            if count > rule_9:
+                omitted = sum(
+                    g.verdict is Status.RED and g.acceptable and not g.has_accept_entry(root)
+                    for g in report.groups
+                )
+                if omitted:
+                    note += f"; {omitted} without an entry (line separator in path)"
+            _console.print(
+                f"{count} flagged group(s) written to {escape(str(write_flagged_to))}{note}"
+            )
     return int(report.verdict)
 
 
@@ -183,7 +207,7 @@ def clean(
     /,
     *,
     exclude_dir: _ExcludeDirs = None,
-    accept: _AcceptFile = None,
+    accept: Path | None = None,
     skip_flagged: bool = False,
     include_warned: bool = False,
     apply: bool = False,
@@ -195,8 +219,16 @@ def clean(
     Clear and accepted groups are cleaned; warned groups, and accepted groups inside numbered
     folders, only with --include-warned. Any flagged (red) group stops the cleanup unless
     --skip-flagged leaves flagged groups out.
-    Every copy is first copied into the backup folder, which also receives a manifest of all
-    actions with their SHA-256 hashes.
+    Every copy is first copied into the files folder of the backup folder; the manifest.json at
+    the top of that folder lists the plan and all actions with their SHA-256 hashes, and the
+    journal.jsonl beside it records each group's backups before its first deletion and each
+    deletion and rename right after it, even when the run ends abruptly.
+
+    Exits with 0 when done or after a dry run, 1 when cancelled or a group was skipped, 2 when
+    refused before anything changed (a flagged group, an accept file that cannot be used, or a
+    backup folder that is unusable, for example inside FOLDER, not empty, a file, below a file,
+    or one that cannot be created), 3 when the run stopped part-way, also when its manifest or
+    journal could not be written, and 130 when it was interrupted with Ctrl+C.
 
     Args:
         folder: Folder to clean.
@@ -209,12 +241,17 @@ def clean(
             groups inside numbered folders.
         apply: Actually back up, delete, and rename files.
         yes: Do not ask for confirmation before applying.
-        backup_dir: Empty folder outside FOLDER for backups and the manifest; defaults to
-            ~/numbered-copies-backups/<folder name>-<time>.
+        backup_dir: Empty folder outside FOLDER for the backups (in its files folder) and the
+            manifest (at its top). The default is
+            `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`.
+            Adds -2, -3, ... when that name is taken.
 
     Returns:
         int: 0 when done (or a dry run), 1 when cancelled or a group was skipped, 2 when
-            refused, 3 when the run stopped part-way.
+            refused (also when the accept file cannot be used or the backup folder cannot be
+            created or its first manifest written), 3 when the run stopped part-way (also when
+            its manifest or journal could not be written after a group was started), 130 when it
+            was interrupted with Ctrl+C.
     """
     root = Path(os.path.abspath(folder))
     accepted = _read_accept(accept)
@@ -243,12 +280,12 @@ def clean(
         _console.print("[bold]Dry run:[/] nothing was changed. Add --apply to clean these groups.")
         return 0
 
-    backup = (
-        Path(os.path.abspath(backup_dir))
-        if backup_dir is not None
-        else default_backup_dir(root, datetime.now(tz=UTC).astimezone())
-    )
     try:
+        backup = (
+            Path(os.path.abspath(backup_dir))
+            if backup_dir is not None
+            else default_backup_dir(root, datetime.now(tz=UTC).astimezone())
+        )
         check_backup_dir(root, backup)
     except CleanupRefusedError as error:
         _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
@@ -273,6 +310,20 @@ def clean(
     except CleanupRefusedError as error:
         _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
         return 2
+    except CleanupStoppedError as error:
+        _print_outcomes(error.outcomes, backup)
+        _console.print(f"[bold red]Stopped:[/] {escape(str(error))}")
+        return 3
+    except KeyboardInterrupt as interrupt:
+        # Caught here because cyclopts turns an interrupt into a bare exit 130, which would drop
+        # the notes that `apply_cleanup` attached, such as a manifest that could not be rewritten.
+        _console.print(
+            "[bold red]Interrupted:[/] a group that was being cleaned may be half done. "
+            f"Backups and records: {escape(str(backup))}"
+        )
+        for note in getattr(interrupt, "__notes__", []):
+            _console.print(escape(note))
+        return 130
     _print_outcomes(outcomes, backup)
     statuses = {o.status for o in outcomes}
     if "stopped" in statuses:
@@ -300,50 +351,153 @@ def _confirm(question: str) -> bool:
 
 
 def _read_accept(accept: Path | None) -> dict[str, str] | None:
-    """Read the accept file, printing why when it is malformed.
+    """Read the accept file, printing why when it is malformed or cannot be read.
 
     Args:
         accept: The accept file, or None.
 
     Returns:
         dict[str, str] | None: Accepted groups (empty without a file), or None when the file
-            is malformed.
+            is malformed or cannot be read.
     """
     if accept is None:
         return {}
     try:
+        if not S_ISDIR(accept.parent.stat().st_mode):
+            raise ValueError("the parent is not a folder")
+        if not S_ISREG(accept.stat().st_mode):
+            raise ValueError("expected a regular file")
         return read_accept_file(accept)
-    except ValueError as error:
-        _console.print(f"[bold red]Cannot use the accept file:[/] {escape(str(error))}")
+    except (OSError, ValueError) as error:
+        _console.print(
+            f"[bold red]Cannot use the accept file:[/] --accept {escape(str(accept))}: "
+            f"{escape(str(error))}"
+        )
         return None
 
 
-def _output_paths_ok(paths: dict[str, Path | None]) -> bool:
-    """Check that no output path is a folder and each one's parent folder exists, before any scan.
-
-    Only those two mistakes are caught, so that a typo costs no check; whether the file can
-    be written, for example with the permissions of its folder, shows when it is written.
-    The reason is printed for every path that fails.
+def _print_write_error(option: str, path: Path, error: OSError | ValueError) -> None:
+    """Print which report could not be written, where, and why.
 
     Args:
-        paths: Option name mapped to the path given for it, or None when not given.
+        option: The option that names the report, such as ``"--json"``.
+        path: The path given for it.
+        error: Why the file could not be written.
+    """
+    _console.print(
+        f"[bold red]Cannot write {option}:[/] {escape(str(path))}: {escape(str(error))}"
+    )
+
+
+def _check_outputs(
+    paths: dict[str, Path | None], accept: Path | None
+) -> dict[str, os.stat_result | None] | None:
+    """Check all destinations and their aliases before scanning or writing either report.
+
+    Args:
+        paths: Output option names and the paths supplied for them.
+        accept: The input file to protect, if present.
 
     Returns:
-        bool: False when a path is an existing folder or its parent folder does not exist.
+        dict[str, os.stat_result | None] | None: The original file information for each
+            requested report, with None for a free name. Return None on any refusal.
     """
+    checked: dict[str, os.stat_result | None] = {}
+    seen = {"--accept": accept} if accept is not None else {}
     ok = True
     for option, path in paths.items():
         if path is None:
             continue
-        if path.is_dir():
-            problem = "is a folder, not a file"
-        elif not path.parent.is_dir():
-            problem = "cannot be written: its parent folder does not exist"
-        else:
-            continue
-        _console.print(f"[bold red]Cannot use {option}:[/] {escape(str(path))} {problem}")
-        ok = False
-    return ok
+        try:
+            if not S_ISDIR(path.parent.stat().st_mode):
+                raise ValueError("its parent is not a folder")
+            try:
+                existing = path.stat()
+            except FileNotFoundError:
+                if path.is_symlink() or path.is_junction():
+                    raise ValueError("the destination is a broken link") from None
+                existing = None
+            for other_option, other in seen.items():
+                if path.resolve() == other.resolve() or (
+                    existing is not None
+                    and (other_option == "--accept" or checked[other_option] is not None)
+                    and os.path.samefile(path, other)
+                ):
+                    raise ValueError(f"names the same file as {other_option}")
+            if existing is not None:
+                if not S_ISREG(existing.st_mode):
+                    raise ValueError("expected a regular file")
+                if existing.st_size:
+                    _check_previous_report(option, path)
+            checked[option] = existing
+            seen[option] = path
+        except (OSError, ValueError, RuntimeError) as error:
+            _console.print(
+                f"[bold red]Cannot use {option}:[/] {escape(str(path))} {escape(str(error))}"
+            )
+            ok = False
+    return checked if ok else None
+
+
+def _check_previous_report(option: str, path: Path) -> None:
+    """Refuse an unrelated file or a flagged report containing a user's review.
+
+    Args:
+        option: Report type, either --json or --write-flagged.
+        path: Nonempty file that would be replaced.
+
+    Raises:
+        ValueError: If the file cannot be recognized as a reusable report.
+        OSError: If the file cannot be read.
+    """
+    content = path.read_bytes().decode("utf-8-sig")
+    if option == "--json":
+        try:
+            report = json.loads(content)
+        except (ValueError, RecursionError):
+            report = None
+        if isinstance(report, dict) and "backup_dir" in report:
+            raise ValueError("refusing to overwrite a cleanup manifest")
+        tool = report.get("tool") if isinstance(report, dict) else None
+        if not isinstance(tool, str) or not tool.startswith("numbered-copies"):
+            raise ValueError(
+                "refusing to overwrite a file that is not a numbered-copies JSON report"
+            )
+    else:
+        header, *lines = content.replace("\r\n", "\n").split("\n")
+        if header != FLAGGED_HEADER:
+            raise ValueError("refusing to overwrite a file that is not a flagged report")
+        if any(line.strip() and not line.lstrip().startswith("#") for line in lines):
+            raise ValueError("refusing to overwrite a flagged report with uncommented entries")
+
+
+def _write_report(path: Path, text: str, previous: os.stat_result | None) -> None:
+    """Create a report exclusively or update the unchanged file checked before the scan.
+
+    Args:
+        path: Validated output path.
+        text: Complete contents to write.
+        previous: Pre-scan file information, or None if the name was free.
+
+    Raises:
+        OSError: If opening, writing or truncating the report fails.
+        ValueError: If the destination changed or the report cannot be encoded.
+    """
+    data = text.replace("\n", os.linesep).encode("utf-8")
+    if previous is None:
+        with path.open("xb") as output:
+            output.write(data)
+        return
+    with path.open("r+b") as existing:
+        current = os.fstat(existing.fileno())
+        if (
+            not os.path.samestat(previous, current)
+            or previous.st_size != current.st_size
+            or previous.st_mtime_ns != current.st_mtime_ns
+        ):
+            raise ValueError("the destination changed during the scan")
+        existing.write(data)
+        existing.truncate()
 
 
 def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) -> FolderReport:
@@ -371,10 +525,15 @@ def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) 
     unacceptable = sorted(
         path for path in accepted if path in groups and not groups[path].acceptable
     )
+    omitted = [
+        path
+        for path in accepted
+        if path in groups and groups[path].acceptable and not groups[path].has_accept_entry(root)
+    ]
     stale = sorted(
         path
         for path in accepted
-        if path in groups and groups[path].acceptable and not groups[path].accepted
+        if path in groups and groups[path].has_accept_entry(root) and not groups[path].accepted
     )
     if unknown:
         _console.print(
@@ -385,6 +544,11 @@ def _check(root: Path, exclude_dir: list[str] | None, accepted: dict[str, str]) 
         _console.print(
             f"[yellow]{len(unacceptable)} accepted group(s) fail rule 9 and cannot be "
             "accepted:[/] " + ", ".join(escape(path) for path in unacceptable)
+        )
+    if omitted:
+        _console.print(
+            f"[yellow]{len(omitted)} group(s) cannot be accepted because their paths contain "
+            "a line separator:[/] " + ", ".join(escape(repr(path)) for path in omitted)
         )
     if stale:
         _console.print(
@@ -400,7 +564,7 @@ def _print_scan_summary(result: ScanResult) -> None:
     Args:
         result: The scan.
     """
-    copies = [c for g in result.groups for c in g.copies.values()]
+    copies = [c for g in result.groups for c in g.all_copies]
     size = sum(c.size for c in copies if c.size is not None)
     _console.print(f"[bold]Folder:[/] {escape(str(result.root))}")
     _console.print(
@@ -519,9 +683,10 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
     elif report.verdict is Status.YELLOW:
         message = _yellow_message(report, counted, include_warned=include_warned)
     else:
-        # Groups that fail rule 9 cannot be accepted, so `--accept` is offered only for others.
         accept = (
-            "accept reviewed groups with --accept, " if any(g.acceptable for g in flagged) else ""
+            "accept reviewed groups with --accept, "
+            if any(g.has_accept_entry(root) for g in flagged)
+            else ""
         )
         message = (
             f"{counted}. Review the flagged ones (--diff), {accept}or leave them out with "
@@ -578,10 +743,11 @@ def _group_table(title: str, reports: list[GroupReport], root: Path) -> Table:
     for report in reports:
         group = report.group
         copies = []
-        for number, copy in group.copies.items():
-            text = report.contents[number].text
+        for copy in group.all_copies:
+            content = report.content_for(copy)
+            text = content.text if content is not None else None
             chars = f", {len(text):,} chars" if text is not None else ""
-            copies.append(_copy_line(copy, kept=number == group.max_number, extra=chars))
+            copies.append(_copy_line(copy, group, extra=chars))
         results = [
             f"{_MARK[r.status]} {r.rule}: {escape(r.detail)}"
             for r in report.results
@@ -722,22 +888,7 @@ def _report_json(report: FolderReport) -> dict[str, object]:
                 "verdict": g.verdict.name.lower(),
                 "accepted": g.accepted,
                 "kept": g.group.max_number,
-                "copies": [
-                    {
-                        "number": number,
-                        "name": copy.path.name,
-                        "size": copy.size,
-                        "mtime_ns": copy.mtime_ns,
-                        "sha256": g.contents[number].sha256,
-                        "kind": g.contents[number].kind,
-                        "characters": (
-                            len(text) if (text := g.contents[number].text) is not None else None
-                        ),
-                        "error": g.contents[number].error,
-                        "changed_during_check": g.contents[number].changed_during_check,
-                    }
-                    for number, copy in g.group.copies.items()
-                ],
+                "copies": [_copy_json(g, copy) for copy in g.group.all_copies],
                 "results": [
                     {"rule": r.rule, "status": r.status.name.lower(), "detail": r.detail}
                     for r in g.results
@@ -746,6 +897,34 @@ def _report_json(report: FolderReport) -> dict[str, object]:
             for g in report.groups
         ],
     }
+
+
+def _copy_json(report: GroupReport, copy: CopyFile) -> dict[str, object]:
+    """Describe a scanned file without borrowing another file's content for the same slot.
+
+    Args:
+        report: The checked group.
+        copy: One of the files in the scan, including any extra file sharing a number.
+
+    Returns:
+        dict[str, object]: Metadata for every file and content fields only where checked.
+    """
+    group = report.group
+    content = report.content_for(copy)
+    data: dict[str, object] = {
+        "number": copy.number,
+        "name": copy.path.name,
+        "size": copy.size,
+        "mtime_ns": copy.mtime_ns,
+        "sha256": content.sha256 if content else None,
+        "kind": content.kind if content else None,
+        "characters": len(content.text) if content and content.text is not None else None,
+        "error": content.error if content else None,
+        "changed_during_check": content.changed_during_check if content else None,
+    }
+    if copy.number in group.slot_collisions:
+        data["collision"] = True
+    return data
 
 
 def _newest_label(group: Group) -> str:
@@ -758,19 +937,23 @@ def _newest_label(group: Group) -> str:
         str: The labels in ascending order, such as ``"(2)"`` or ``"plain, (2)"``, or ``"?"``
             when no copy could be stat'ed.
     """
-    times = {n: c.mtime_ns for n, c in group.copies.items() if c.mtime_ns is not None}
+    times = [copy.mtime_ns for copy in group.all_copies if copy.mtime_ns is not None]
     if not times:
         return "?"
-    newest = max(times.values())
-    return ", ".join(copy_label(n) for n, time in sorted(times.items()) if time == newest)
+    newest = max(times)
+    return ", ".join(
+        escape(copy.path.name) if copy.number in group.slot_collisions else copy_label(copy.number)
+        for copy in group.all_copies
+        if copy.mtime_ns == newest
+    )
 
 
-def _copy_line(copy: CopyFile, *, kept: bool, extra: str = "") -> str:
+def _copy_line(copy: CopyFile, group: Group, *, extra: str = "") -> str:
     """Describe one copy on one line: label, size, modification time, and extras.
 
     Args:
         copy: The copy.
-        kept: Whether it is the kept copy, which gets a marker.
+        group: The group, to distinguish a shared number from a unique kept copy.
         extra: Text appended after the time, such as a character count.
 
     Returns:
@@ -780,7 +963,9 @@ def _copy_line(copy: CopyFile, *, kept: bool, extra: str = "") -> str:
     size = f"{copy.size:,} B" if copy.size is not None else "?"
     when = format_time(copy.mtime_ns) if copy.mtime_ns is not None else "?"
     line = f"{copy_label(copy.number)} {size}, {when}{extra}"
-    return f"[bold]{line}  <- kept[/]" if kept else line
+    if copy.number in group.slot_collisions:
+        return f"{line}  {escape(copy.path.name)} (shared number)"
+    return f"[bold]{line}  <- kept[/]" if copy.number == group.max_number else line
 
 
 def main() -> None:

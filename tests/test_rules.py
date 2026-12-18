@@ -2,12 +2,14 @@
 
 import os
 import re
+import sys
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from numbered_copies import copies
+from numbered_copies.cleanup import plan_cleanup
 from numbered_copies.copies import FileContent, Group, read_content, scan_folder
 from numbered_copies.rules import (
     FolderReport,
@@ -16,13 +18,36 @@ from numbered_copies.rules import (
     check_folder,
     evaluate_group,
     fingerprint,
+    flagged_report,
     format_time,
     read_accept_file,
-    write_flagged,
 )
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 GROWING: dict[int, tuple[str | bytes, int]] = {0: ("a\n", 0), 1: ("a\nb\n", 10)}  # a clear group
+FLAGGED: dict[int, tuple[str | bytes, int]] = {0: ("longer text", 0), 1: ("short", 10)}  # rule 3
+
+# U+2028: `str.splitlines()` ends a line here, and a Windows file name may hold it.
+LINE_SEPARATOR = chr(0x2028)
+
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows file names cannot hold these characters"
+)
+# Characters that `str.splitlines()` ends a line at, each with the visible escape that
+# `flagged_report` generates instead. Windows file names may hold the first three; Linux and macOS
+# names hold all of them.
+LINE_ENDS = [
+    pytest.param("\x85", r"\x85", id="next-line"),
+    pytest.param(LINE_SEPARATOR, r"\u2028", id="line-separator"),
+    pytest.param(chr(0x2029), r"\u2029", id="paragraph-separator"),
+    pytest.param("\n", r"\n", marks=posix_only, id="line-feed"),
+    pytest.param("\r", r"\r", marks=posix_only, id="carriage-return"),
+    pytest.param("\v", r"\x0b", marks=posix_only, id="vertical-tab"),
+    pytest.param("\f", r"\x0c", marks=posix_only, id="form-feed"),
+    pytest.param("\x1c", r"\x1c", marks=posix_only, id="file-separator"),
+    pytest.param("\x1d", r"\x1d", marks=posix_only, id="group-separator"),
+    pytest.param("\x1e", r"\x1e", marks=posix_only, id="record-separator"),
+]
 
 
 def test_clear_group_all_green(tmp_path: Path) -> None:
@@ -181,6 +206,55 @@ def test_rule8_lost_lines_yellow(tmp_path: Path) -> None:
     assert _status(report, 8) is Status.YELLOW
     assert "1 line" in next(r.detail for r in report.results if r.rule == 8)
     assert report.verdict is Status.YELLOW
+
+
+def test_rule8_counts_repeated_lines(tmp_path: Path) -> None:
+    """A line the kept copy has fewer times than an older copy is lost once per missing repeat."""
+    _ladder(
+        tmp_path,
+        "n.md",
+        {0: ("# A\n- task\n# B\n- task\n", 0), 1: ("# A\n- task\n# B\nmore text\n", 10)},
+    )
+    _ladder(tmp_path, "m.md", {0: ("x\nx\nx\n", 0), 1: ("x\nnew text\n", 10)})
+
+    one_missing = _evaluate(_group(tmp_path, "n.md"))
+    two_missing = _evaluate(_group(tmp_path, "m.md"))
+
+    assert _status(one_missing, 8) is Status.YELLOW
+    assert _detail(one_missing, 8) == "1 line of other copies not in (1) (plain: 1)"
+    assert one_missing.verdict is Status.YELLOW
+    assert _detail(two_missing, 8) == "2 lines of other copies not in (1) (plain: 2)"
+
+
+def test_rule8_stays_green_when_the_kept_copy_repeats_every_line_as_often(tmp_path: Path) -> None:
+    """Moved lines and extra repeats in the kept copy lose nothing."""
+    _ladder(
+        tmp_path,
+        "a.md",
+        {0: ("---\nx\n\n---\ny\n", 0), 1: ("y\n---\n---\nx\nx\n---\nnew\n", 10)},
+    )
+
+    report = _evaluate(_group(tmp_path))
+
+    assert _status(report, 8) is Status.GREEN
+    assert report.verdict is Status.GREEN
+
+
+def test_rule8_counts_a_shared_missing_repeat_once(tmp_path: Path) -> None:
+    """Each line counts once in the total, at its largest shortfall in any copy."""
+    _ladder(
+        tmp_path,
+        "a.md",
+        {
+            0: ("- task\n- task\n- task\n", 0),
+            1: ("- task\n- task\nmore\n", 10),
+            2: ("- task\nmore\nand more text\n", 20),
+        },
+    )
+
+    detail = _detail(_evaluate(_group(tmp_path)), 8)
+
+    assert detail == "2 lines of other copies not in (2) (plain: 2, (1): 1)"
 
 
 def test_unreadable_copy_is_red(tmp_path: Path) -> None:
@@ -350,6 +424,19 @@ def test_too_large_middle_copy_is_named_while_the_rest_is_compared(
         assert "(1) too large to compare" in _detail(report, rule)
 
 
+@pytest.mark.parametrize(("plain", "kept"), [(b"\x00", "text"), ("text", b"\x00")])
+def test_rule_5_names_skipped_files_even_when_text_and_binary_differ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plain: str | bytes, kept: str | bytes
+) -> None:
+    """A red kind change still explains that copy 1 was too large for comparison."""
+    monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
+    _ladder(tmp_path, "a.md", {0: (plain, 0), 1: ("x" * 20, 10), 2: (kept, 20)})
+    report = _evaluate(_group(tmp_path))
+    assert _status(report, 5) is Status.RED
+    assert "UTF-8" in _detail(report, 5)
+    assert "(1) too large to compare" in _detail(report, 5)
+
+
 def test_copy_rewritten_after_the_scan_is_red_for_rule_9_and_not_evaluated(
     tmp_path: Path,
 ) -> None:
@@ -477,13 +564,54 @@ def test_rule10_warns_groups_inside_numbered_folders(tmp_path: Path) -> None:
     assert by_path["plain.md"].verdict is Status.GREEN
 
 
+@pytest.mark.parametrize(
+    "folder", ["1. Projects (1)", "D.v1 (1)", pytest.param("D.v1\np (1)", marks=posix_only)]
+)
+def test_rule10_warns_groups_inside_numbered_folders_with_a_dot(
+    tmp_path: Path, folder: str
+) -> None:
+    """A dot before " (N)" does not hide a numbered folder from the folder or its groups."""
+    _ladder(tmp_path / folder, "n.md", GROWING)
+    _ladder(tmp_path / folder / "sub", "n.md", GROWING)
+
+    report = check_folder(scan_folder(tmp_path))
+
+    assert [d.name for d in report.scan.numbered_dirs] == [folder]
+    assert plan_cleanup(report, skip_flagged=False)[0] == []
+    assert _status(report, 10) is Status.YELLOW
+    assert len(report.groups) == 2
+    for group in report.groups:
+        assert _detail(group, 10) == f"inside the numbered folder {folder}"
+        assert group.verdict is Status.YELLOW
+
+
+@pytest.mark.parametrize(
+    "folder",
+    ["v1.2", "Report (final)", "1. Projects", pytest.param("D.v1 (1)\n", marks=posix_only)],
+)
+def test_rule10_leaves_groups_inside_other_folders_with_a_dot_clear(
+    tmp_path: Path, folder: str
+) -> None:
+    """A folder whose name merely holds a dot or parentheses is not numbered."""
+    _ladder(tmp_path / folder, "n.md", GROWING)
+
+    report = check_folder(scan_folder(tmp_path))
+
+    assert report.scan.numbered_dirs == []
+    assert _status(report, 10) is Status.GREEN
+    assert all(r.rule != 10 for r in report.groups[0].results)
+    assert report.groups[0].verdict is Status.GREEN
+    assert report.verdict is Status.GREEN
+
+
 def test_rule10_does_not_warn_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> None:
     """The scanned folder itself never counts, even if its own name looks numbered."""
     _ladder(tmp_path / "Projects (1)", "f.md", {0: ("a\n", 0), 1: ("a\nb\n", 10)})
 
     report = check_folder(scan_folder(tmp_path / "Projects (1)"))
 
-    assert [r.rule for r in report.groups[0].results] == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert all(r.rule != 10 for r in report.groups[0].results)
+    assert report.groups[0].verdict is Status.GREEN
     assert report.verdict is Status.GREEN
 
 
@@ -547,9 +675,10 @@ def test_write_flagged_starts_every_entry_commented_out(tmp_path: Path) -> None:
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    counts = write_flagged(report, flagged_file)
+    text, count, blocked = flagged_report(report)
+    flagged_file.write_text(text, encoding="utf-8")
 
-    assert counts == (2, 0)
+    assert (count, blocked) == (2, 0)
     assert read_accept_file(flagged_file) == {}
 
 
@@ -560,7 +689,8 @@ def test_accept_file_round_trip(tmp_path: Path) -> None:
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    write_flagged(report, flagged_file)
+    text, _, _ = flagged_report(report)
+    flagged_file.write_text(text, encoding="utf-8")
     _uncomment(flagged_file, "sub/bad.md")
     accepted = read_accept_file(flagged_file)
     rechecked = check_folder(scan_folder(tmp_path), accepted=accepted)
@@ -579,17 +709,93 @@ def test_write_flagged_writes_rule_9_groups_as_comments_only(tmp_path: Path) -> 
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    counts = write_flagged(report, flagged_file)
-    text = flagged_file.read_text(encoding="utf-8")
+    text, count, blocked = flagged_report(report)
+    flagged_file.write_text(text, encoding="utf-8")
     flagged_file.write_text(re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", "", text), encoding="utf-8")
 
     empty = next(g for g in report.groups if g.group.plain_name == "e.md")
     bad = next(g for g in report.groups if g.group.plain_name == "bad.md")
-    assert counts == (2, 1)
+    assert (count, blocked) == (2, 1)
     assert "rule 9: (1) is empty" in text
     assert re.search(r"cannot be accepted.*e\.md", text)
     assert fingerprint(empty.contents) not in text
     assert read_accept_file(flagged_file) == {"bad.md": fingerprint(bad.contents)}
+
+
+def test_a_line_end_in_a_file_name_cannot_smuggle_an_entry_into_the_flagged_file(
+    tmp_path: Path,
+) -> None:
+    """A name that holds a line separator and then another group's entry accepts nothing."""
+    fp = _reviewed_fingerprint(tmp_path)
+    _ladder(tmp_path, f"y{LINE_SEPARATOR}{fp}  x.md", FLAGGED)
+    flagged_file = tmp_path / "flagged.txt"
+
+    text, _, _ = flagged_report(check_folder(scan_folder(tmp_path)))
+    flagged_file.write_text(text, encoding="utf-8")
+    accepted = read_accept_file(flagged_file)
+
+    assert accepted == {}
+    planned, left_out = plan_cleanup(
+        check_folder(scan_folder(tmp_path), accepted=accepted), skip_flagged=True
+    )
+    assert planned == []
+    assert len(left_out) == 2
+
+
+def test_a_line_end_in_a_name_a_reason_quotes_cannot_smuggle_an_entry(tmp_path: Path) -> None:
+    """The red results written above a group are comments whatever the names in them hold."""
+    fp = _reviewed_fingerprint(tmp_path / "reviewed")
+    scanned = tmp_path / "scanned"
+    _ladder(scanned, f"a{LINE_SEPARATOR}{fp}  x.md", GROWING)
+    _ladder(scanned, f"A{LINE_SEPARATOR}{fp}  x.md", {2: ("a\nb\nc\n", 20)})
+    report = check_folder(scan_folder(scanned))
+    flagged_file = tmp_path / "flagged.txt"
+
+    text, count, blocked = flagged_report(report)
+    flagged_file.write_text(text, encoding="utf-8")
+
+    assert (count, blocked) == (1, 0)
+    assert "spellings differ" in text
+    assert text.splitlines() == text.removesuffix("\n").split("\n")
+    assert read_accept_file(flagged_file) == {}
+
+
+def test_a_line_end_in_the_scanned_folders_path_cannot_smuggle_an_entry(tmp_path: Path) -> None:
+    """The scanned folder's path, which heads the file, is a comment whatever it holds."""
+    fp = _reviewed_fingerprint(tmp_path / "reviewed")
+    scanned = tmp_path / f"sync{LINE_SEPARATOR}{fp}  x.md"
+    _ladder(scanned, "x.md", FLAGGED)
+    flagged_file = tmp_path / "flagged.txt"
+
+    text, _, _ = flagged_report(check_folder(scan_folder(scanned)))
+    flagged_file.write_text(text, encoding="utf-8")
+
+    assert r"sync\u2028" in text
+    assert text.splitlines() == text.removesuffix("\n").split("\n")
+    assert read_accept_file(flagged_file) == {}
+
+
+@pytest.mark.parametrize(("char", "escape"), LINE_ENDS)
+def test_write_flagged_writes_a_group_with_a_line_end_in_its_path_as_comments_only(
+    tmp_path: Path, char: str, escape: str
+) -> None:
+    """Such a group has no entry to uncomment, whichever character ends the line."""
+    _ladder(tmp_path, "bad.md", FLAGGED)
+    _ladder(tmp_path / f"dir{char}name", "bad.md", FLAGGED)
+    report = check_folder(scan_folder(tmp_path))
+    flagged_file = tmp_path / "flagged.txt"
+
+    text, count, blocked = flagged_report(report)
+    flagged_file.write_text(text, encoding="utf-8")
+    unedited = read_accept_file(flagged_file)
+    flagged_file.write_text(re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", "", text), encoding="utf-8")
+
+    plain = next(g for g in report.groups if g.group.relative_to(tmp_path) == "bad.md")
+    assert (count, blocked) == (2, 0)
+    assert text.splitlines() == text.removesuffix("\n").split("\n")
+    assert re.search(rf"cannot be accepted.*dir{re.escape(escape)}name/bad\.md", text)
+    assert unedited == {}
+    assert read_accept_file(flagged_file) == {"bad.md": fingerprint(plain.contents)}
 
 
 def test_hand_written_entry_does_not_accept_a_group_that_fails_rule_9(tmp_path: Path) -> None:
@@ -646,6 +852,7 @@ def test_accept_file_keeps_paths_exactly_as_written(tmp_path: Path) -> None:
         f"# comment\n\n   # indented comment\n{fp}  docs/ends with space.md \n"
         f"{fp}   lead.md\n {fp}  docs/a.md\n\t{fp}  sub\\b.md\r\n",
         encoding="utf-8",
+        newline="",
     )
 
     assert read_accept_file(accept_file) == {
@@ -656,10 +863,43 @@ def test_accept_file_keeps_paths_exactly_as_written(tmp_path: Path) -> None:
     }
 
 
+def test_bare_terminal_cr_belongs_to_the_accepted_path(tmp_path: Path) -> None:
+    """An unterminated entry cannot turn a different name into an acceptance for x.md."""
+    fp = _reviewed_fingerprint(tmp_path)
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_bytes(f"# comment\r\n{fp}  x.md\r".encode())
+    entries = read_accept_file(accept_file)
+    assert entries == {"x.md\r": fp}
+    report = check_folder(scan_folder(tmp_path), accepted=entries)
+    assert report.verdict is Status.RED
+    assert not report.groups[0].accepted
+
+
+def test_accept_file_reads_windows_line_ends(tmp_path: Path) -> None:
+    r"""A file saved with `\r\n` line ends gives the same paths as one with `\n`."""
+    fp = "0123456789abcdef"
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_bytes(f"# comment\r\n\r\n{fp}  docs/a.md\r\n{fp}  b.md \r\n".encode())
+
+    assert read_accept_file(accept_file) == {"docs/a.md": fp, "b.md ": fp}
+
+
+def test_accept_file_lines_end_only_at_a_line_feed(tmp_path: Path) -> None:
+    """The other characters `str.splitlines()` ends a line at stay inside their line."""
+    fp = "0123456789abcdef"
+    other_line_ends = "\r\v\f\x1c\x1d\x1e\x85" + LINE_SEPARATOR + chr(0x2029)
+    accept_file = tmp_path / "accept.txt"
+    accept_file.write_bytes(
+        f"# note{other_line_ends}{fp}  x.md\n{fp}  y.md\n# {other_line_ends}\n".encode()
+    )
+
+    assert read_accept_file(accept_file) == {"y.md": fp}
+
+
 @pytest.mark.parametrize(
     "line",
     [
-        "0123456789abcdef docs/a.md",  # one space, not the two write_flagged writes
+        "0123456789abcdef docs/a.md",  # one space, not the two flagged_report emits
         "0123456789abcdef\tdocs/a.md",
         "0123456789abcdef  ",  # no path
         "0123456789abcdef      ",  # only spaces
@@ -768,6 +1008,19 @@ def _ladder(folder: Path, name: str, copies: dict[int, tuple[str | bytes, int]])
             path.write_text(content, encoding="utf-8", newline="")
         mtime = T0 + seconds * 10**9
         os.utime(path, ns=(mtime, mtime))
+
+
+def _reviewed_fingerprint(folder: Path) -> str:
+    """Create the flagged group ``x.md`` and return the fingerprint a review of it records.
+
+    Args:
+        folder: Folder to create the group in.
+
+    Returns:
+        str: The group's fingerprint.
+    """
+    _ladder(folder, "x.md", FLAGGED)
+    return fingerprint(check_folder(scan_folder(folder)).groups[0].contents)
 
 
 def _group(folder: Path, name: str = "a.md") -> Group:

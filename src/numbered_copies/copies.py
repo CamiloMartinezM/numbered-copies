@@ -29,6 +29,7 @@ __all__ = [
     "Group",
     "ScanResult",
     "group_key",
+    "is_numbered_folder_name",
     "parse_copy_name",
     "read_content",
     "scan_folder",
@@ -90,6 +91,7 @@ class Group:
             number.
         copies: Files of the group keyed by copy number, ascending; 0 is the plain file. When
             several files share a number, this holds the first of them by name.
+        all_copies: Every scanned file, ordered by copy number and name, for display.
         nested: True when the plain name of this group is a copy name of another group's plain
             name in the same folder, or the other way round, as in ``a.md``, ``a (1).md``,
             ``a (1) (1).md``. The file between them need not exist: ``a.md``, ``a (1).md``,
@@ -105,6 +107,7 @@ class Group:
     folder: Path
     plain_name: str
     copies: dict[int, CopyFile]
+    all_copies: list[CopyFile]
     nested: bool
     spelling_files: list[str]
     slot_collisions: dict[int, list[str]]
@@ -144,7 +147,7 @@ class ScanResult:
         root: The scanned folder as given.
         files_scanned: Number of files seen.
         groups: Groups sorted by their relative path.
-        numbered_dirs: Folders whose names look like numbered copies (reported, not grouped).
+        numbered_dirs: Folders recognized by `is_numbered_folder_name` (reported, not grouped).
         unreadable_dirs: Folders that could not be listed, so their files are missing.
         lone_files: Numbered files with a number below 1000 that belong to no group: no plain
             file and no other copy of their plain name in their folder, such as a lone
@@ -192,7 +195,7 @@ def parse_copy_name(name: str) -> tuple[str, int] | None:
     ``archive.tar (1).gz`` are both copy 1 of ``archive.tar.gz``.
 
     Args:
-        name: A file or folder name.
+        name: A file name. Folder names go through `is_numbered_folder_name`.
 
     Returns:
         tuple[str, int] | None: ``(plain_name, number)``, or None when `name` is not a copy.
@@ -214,6 +217,33 @@ def parse_copy_name(name: str) -> tuple[str, int] | None:
     if match is None:
         return None
     return match["stem"] + suffix, int(match["number"])
+
+
+def is_numbered_folder_name(name: str) -> bool:
+    """Tell whether a folder name is numbered, that is, ends in ``" (N)"``.
+
+    The text after the last dot of a folder name is not an extension, so unlike
+    `parse_copy_name` this looks at the end of the whole name: ``1. Projects (1)`` and
+    ``D.v1 (1)`` are numbered. A name that `parse_copy_name` reads as a copy stays numbered, so
+    ``Report (1).pdf`` and ``archive (1).tar.gz`` still count as folder names. N follows the
+    rules for files: a positive number without leading zeros.
+
+    Args:
+        name: The name of a folder, without its parent folders.
+
+    Returns:
+        bool: True when the folder is numbered.
+
+    Examples:
+        >>> is_numbered_folder_name("1. Projects (1)")
+        True
+        >>> is_numbered_folder_name("v1.2")
+        False
+    """
+    if re.fullmatch(r".+ \([1-9][0-9]*\)", name, flags=re.DOTALL):
+        return True
+    # Retain the older extension forms without admitting a trailing newline as a suffix.
+    return bool(PurePath(name).suffix) and parse_copy_name(name) is not None
 
 
 def group_key(plain_name: str) -> str:
@@ -293,7 +323,7 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
 
     groups.sort(key=lambda group: group.relative_to(root))
     lone_files.sort(key=lambda path: path.relative_to(root).as_posix())
-    numbered_dirs = [d for d in dirs if parse_copy_name(d.name) is not None]
+    numbered_dirs = [d for d in dirs if is_numbered_folder_name(d.name)]
     return ScanResult(
         root=root,
         files_scanned=len(files),
@@ -420,10 +450,14 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
 
     groups = []
     for key, members in numbered.items():
-        copies = {
-            number: _stat_copy(folder / slot_names[0], number)
+        all_copies = [
+            _stat_copy(folder / name, number)
             for number, slot_names in sorted(members.items())
-        }
+            for name in slot_names
+        ]
+        copies: dict[int, CopyFile] = {}
+        for copy in all_copies:
+            copies.setdefault(copy.number, copy)
         file_of_spelling: dict[str, str] = {}
         for number, slot_names in sorted(members.items()):
             spelling = slot_names[0] if number == 0 else spelling_of_copy[slot_names[0]]
@@ -438,6 +472,7 @@ def _groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[
                 folder,
                 plain_names[key],
                 copies,
+                all_copies,
                 key in nested_keys,
                 list(file_of_spelling.values()),
                 collisions,
