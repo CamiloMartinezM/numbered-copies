@@ -324,7 +324,7 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
 
     Raises:
         CleanupRefusedError: If `backup_dir` overlaps `root`, is on another filesystem,
-            is or lies below a file, holds files already or cannot be examined.
+            is or lies below a file or link, holds files already or cannot be examined.
     """
     try:
         root_abs, backup_abs = root.resolve(), backup_dir.resolve()
@@ -349,6 +349,7 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
                     f"Choose a backup folder on the same filesystem as {root}: {backup_dir}"
                 )
             break
+        fileops.check_folders(backup_dir, missing_ok=True)
         if _exists(backup_dir) and any(backup_dir.iterdir()):
             raise CleanupRefusedError(f"The backup folder must be empty: {backup_dir}")
     except (OSError, RuntimeError) as error:
@@ -364,7 +365,8 @@ def apply_cleanup(
 ) -> list[GroupOutcome]:
     """Clean the planned groups one by one, backing up every copy before moving any.
 
-    Check the group again after flushing its verified backups and their journal entries.
+    Recheck the group and the paths to its snapshots and originals after flushing the
+    backups and their journal entries. These checks do not lock out concurrent writers.
     For keep-all, rename each numbered file in place. Otherwise move older originals
     from the highest number down, verifying each before and after the move. Find the
     kept copy by hash and give it the plain name. Every move and
@@ -697,8 +699,8 @@ def _flagged_refusal(flagged: list[GroupReport], root: Path) -> str:
 def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
     """Reserve the backup folder for this run, so that no other run writes into it.
 
-    The parent folders of a folder that was missing are created first, in whatever way they
-    can be. The folder itself is then created with ``mkdir`` and no ``exist_ok``, so only one
+    Create missing parent folders first, checking for links along the way.
+    The folder itself is then created with ``mkdir`` and no ``exist_ok``, so only one
     run creates it. Either way the run then creates ``manifest.json`` exclusively, which
     settles two runs that both found the folder empty. `_write_manifest` replaces that empty
     file at once, and may replace the manifest again whenever the run needs to. Only a
@@ -715,23 +717,19 @@ def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
             read-only folder or a file where a parent folder should be, stops the reservation.
     """
     try:
-        parents_to_flush = []
         if not existed:
-            for parent in backup_dir.parents:
-                parents_to_flush.append(parent)
-                if _exists(parent):
-                    break
-            backup_dir.parent.mkdir(parents=True, exist_ok=True)
+            fileops.check_folders(backup_dir.parent, create=True)
         try:
             if not existed:
                 backup_dir.mkdir()
+            fileops.check_folders(backup_dir)
             (backup_dir / _MANIFEST).touch(exist_ok=False)
         except FileExistsError as error:
             raise CleanupRefusedError(
                 f"The backup folder is in use by another run: {backup_dir}"
             ) from error
-        for parent in parents_to_flush:
-            fileops.fsync_folder(parent)
+        if not existed:
+            fileops.fsync_folder(backup_dir.parent)
     except OSError as error:
         raise CleanupRefusedError(
             f"The backup folder cannot be used: {backup_dir}: {error}"
@@ -817,8 +815,7 @@ def _clean_group(
 
     # 1. Every copy must still be exactly what the check saw, the group must be changeable, and
     # the plain name must be free for the kept copy.
-    if trust_from is not None or planned.report.keep_all:
-        fileops.check_folders(group.folder)
+    fileops.check_folders(group.folder)
     for number, copy in group.copies.items():
         if not matches(copy, hashes[number]):
             label = "plain file" if number == 0 else f"({number})"
@@ -831,15 +828,18 @@ def _clean_group(
         return GroupOutcome(name, "skipped", f"{blocker}; untouched")
 
     # A group can be on a mount below the scanned root.
+    fileops.check_folders(backup_dir)
     if group.folder.stat().st_dev != backup_dir.stat().st_dev:
         return GroupOutcome(name, "skipped", "backup is on a different filesystem", actions)
 
     # 2. Back up every copy, the kept one first, flush each backup to disk, and verify it after the
     # flush, so that nothing done to the file can change a backup unnoticed.
     files, originals = _backup_folders(backup_dir, root, group.folder)
-    files.mkdir(parents=True, exist_ok=True)
-    originals.mkdir(parents=True, exist_ok=True)
+    fileops.check_folders(files, create=True)
+    fileops.check_folders(originals, create=True)
+    folders = group.folder, files, originals
     for copy in reversed(group.copies.values()):
+        _check_group_folders(folders)
         backup = files / copy.path.name
         try:
             verified = copy_verified(copy.path, backup, hashes[copy.number])
@@ -862,20 +862,28 @@ def _clean_group(
 
     # Finish all preparatory I/O before the final group check. A sync client can edit a
     # copy or add a new one while the directories and the journal are being flushed.
+    _check_group_folders(folders)
     _flush_backup_folders(backup_dir, files, originals)
     _append_journal(backup_dir, name, actions)
 
     # 3. Every copy, the kept one too, must still be what the check saw, now that it is backed up,
     # and the folder must hold no other file of the group's name, such as a newer copy that a sync
     # client added since the check.
-    if trust_from is not None or planned.report.keep_all:
-        fileops.check_folders(group.folder)
+    _check_group_folders(folders)
     for number, copy in group.copies.items():
+        snapshot = files / copy.path.name
+        if not S_ISREG(snapshot.lstat().st_mode):
+            raise OSError(f"Expected a regular backup file: {snapshot}")
         if not matches(copy, hashes[number]):
             detail = f"{copy.path.name} changed after its backup; nothing moved"
             return GroupOutcome(name, "skipped", detail, actions)
     if planned.report.keep_all:
         return _keep_all(planned, name, backup_dir, actions)
+    # Check every destination before the first move. The rename still refuses late arrivals.
+    for copy in planned.move:
+        original = originals / copy.path.name
+        if _exists(original, follow_links=False):
+            raise FileExistsError(f"Original name already taken: {original}")
     unseen = _other_group_files(planned, {copy.path.name for copy in group.copies.values()})
     if unseen:
         detail = f"{', '.join(unseen)} appeared after the check; nothing moved"
@@ -898,6 +906,7 @@ def _clean_group(
             if _has_moved(actions):
                 return GroupOutcome(name, "stopped", detail, actions)
             return GroupOutcome(name, "skipped", f"{detail}; nothing moved", actions)
+        _check_group_folders(folders)
         try:
             rename_without_replacing(copy.path, original)
         except OSError as error:
@@ -912,8 +921,8 @@ def _clean_group(
             actions,
             {"action": "move", "from": str(copy.path), "to": str(original)},
         )
-        fileops.fsync_folder(originals)
-        fileops.fsync_folder(group.folder)
+        _flush_changed_folders(originals, group.folder)
+        _check_group_folders(folders)
         if not matches(copy, hashes[copy.number], path=original):
             detail = (
                 f"{copy.path.name} changed during the move. Compare {original} with the verified "
@@ -927,7 +936,20 @@ def _clean_group(
         ):
             return GroupOutcome(name, "stopped", f"{copy.path.name} reappeared", actions)
 
-    return _finish_group(planned, name, kept_sha, backup_dir, actions)
+    return _finish_group(planned, name, kept_sha, backup_dir, actions, folders)
+
+
+def _check_group_folders(folders: tuple[Path, ...]) -> None:
+    """Reject links and junctions in the source, snapshots and originals or their ancestors."""
+    for folder in folders:
+        fileops.check_folders(folder)
+
+
+def _flush_changed_folders(*folders: Path) -> None:
+    """Recheck each changed folder after the journal write before opening it to flush."""
+    for folder in folders:
+        fileops.check_folders(folder)
+        fileops.fsync_folder(folder)
 
 
 def _keep_all(
@@ -980,6 +1002,7 @@ def _finish_group(
     kept_sha: str | None,
     backup_dir: Path,
     actions: list[dict[str, object]],
+    folders: tuple[Path, ...],
 ) -> GroupOutcome:
     """Find the kept copy, give it the plain name and verify the final group.
 
@@ -989,6 +1012,7 @@ def _finish_group(
         kept_sha: Hash of the kept copy at check time.
         backup_dir: Run folder containing the journal.
         actions: Completed actions, including any rename recorded here.
+        folders: Source, snapshot and original folders for this group.
 
     Returns:
         GroupOutcome: Done if only the verified plain file remains, stopped otherwise.
@@ -998,7 +1022,9 @@ def _finish_group(
         _RecordError: If the rename cannot be recorded.
     """
     ((kept, target),) = planned.rename
+    _check_group_folders(folders)
     found = _find_by_hash(planned, kept_sha)
+    _check_group_folders(folders)
     if found is None:
         return GroupOutcome(name, "stopped", "the kept copy is no longer found", actions)
     if found == target:
@@ -1017,6 +1043,7 @@ def _finish_group(
             return GroupOutcome(name, "stopped", "another file took the plain name", actions)
         except OSError as error:
             # The sync client may have moved the kept copy itself in the meantime.
+            _check_group_folders(folders)
             if _find_by_hash(planned, kept_sha) != target:
                 if _exists(target, follow_links=False):
                     return GroupOutcome(
@@ -1032,7 +1059,8 @@ def _finish_group(
         actions,
         {"action": action, "from": str(source), "to": str(target), "sha256": kept_sha},
     )
-    fileops.fsync_folder(target.parent)
+    _flush_changed_folders(target.parent)
+    _check_group_folders(folders)
 
     if _sha256(target) != kept_sha:
         return GroupOutcome(
@@ -1084,11 +1112,12 @@ def _append_journal(backup_dir: Path, group: str, actions: list[dict[str, object
     try:
         # ASCII JSON escapes round-trip filesystem names that include lone surrogates.
         lines = "".join(json.dumps({"group": group, **action}) + "\n" for action in actions)
+        fileops.check_folders(backup_dir)
         with (backup_dir / _JOURNAL).open("a", encoding="utf-8", newline="\n") as journal:
             journal.write(lines)
             journal.flush()
             os.fsync(journal.fileno())
-        fileops.fsync_folder(backup_dir)
+        _flush_changed_folders(backup_dir)
     except (OSError, TypeError, ValueError, OverflowError) as error:
         raise _RecordError(f"the journal cannot be written: {error}") from error
 
@@ -1464,8 +1493,10 @@ def _write_manifest(backup_dir: Path, manifest: dict[str, object]) -> None:
         contents = json.dumps(manifest, indent=2)
     except (TypeError, ValueError, OverflowError) as error:
         raise OSError(f"cannot encode the manifest: {error}") from error
+    fileops.check_folders(backup_dir)
     with temporary.open("w", encoding="utf-8") as handle:
         handle.write(contents)
         handle.flush()
         os.fsync(handle.fileno())
+    fileops.check_folders(backup_dir)
     os.replace(temporary, path)
