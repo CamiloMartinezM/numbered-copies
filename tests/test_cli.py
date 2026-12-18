@@ -699,6 +699,47 @@ def test_check_json_report_fields(root: Path, tmp_path: Path) -> None:
     assert {r["rule"] for r in group["results"]} == set(range(2, 10))
 
 
+def test_check_json_preserves_a_lone_surrogate_and_readable_unicode(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scanned name can mix readable Unicode and an escaped filesystem byte."""
+    lone = root / "café-\udcff (1).md"
+    scan = ScanResult(root, 1, [], [], [], [lone])
+    monkeypatch.setattr(cli, "scan_folder", Mock(return_value=scan))
+    monkeypatch.setattr(cli, "_console", Console(file=io.StringIO()))
+    path = tmp_path / "report.json"
+
+    assert _run("check", root, "--json", path) == 0
+
+    text = path.read_text(encoding="utf-8")
+    assert "café" in text
+    assert json.loads(text)["lone_files"] == [str(lone)]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX byte names")
+def test_check_json_round_trips_non_utf8_filenames(root: Path, tmp_path: Path) -> None:
+    """The lone path, relative group path and copy names recover their original bytes."""
+    lone = b"lone-\xff (1).md"
+    try:
+        (root / os.fsdecode(lone)).touch()
+    except OSError as error:
+        pytest.skip(f"this file system cannot store the test name: {error}")
+    if lone not in os.listdir(os.fsencode(root)):
+        pytest.skip("this volume translates the test name")
+    _ladder(root / "sub", os.fsdecode(b"note-\xff.md"), ["a\n", "a\nb\n"])
+    path = tmp_path / "report.json"
+
+    assert _run("check", root, "--json", path) == 0
+
+    report = json.loads(path.read_text(encoding="utf-8"))
+    (lone_path,) = report["lone_files"]
+    assert os.fsencode(lone_path) == os.path.join(os.fsencode(root), lone)
+    (group,) = report["groups"]
+    assert os.fsencode(group["group"]) == b"sub/note-\xff.md"
+    names = [os.fsencode(c["name"]) for c in group["copies"]]
+    assert names == [b"note-\xff.md", b"note-\xff (1).md"]
+
+
 @pytest.mark.parametrize("option", ["--json", "--write-flagged"])
 @pytest.mark.parametrize("problem", ["missing parent folder", "existing folder"])
 def test_check_rejects_an_unusable_output_path_before_scanning(

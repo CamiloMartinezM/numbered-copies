@@ -230,7 +230,11 @@ def check(
     if json_path is not None:
         try:
             text = json.dumps(_report_json(report), indent=2, ensure_ascii=False)
-            _write_report(json_path, text, outputs["--json"], trust_from)
+            # UTF-8 leaves ordinary Unicode readable and backslashreplace turns lone
+            # surrogates from filesystem names into JSON \uXXXX escapes.
+            _write_report(
+                json_path, text, outputs["--json"], trust_from, errors="backslashreplace"
+            )
         except (OSError, ValueError) as error:
             _print_write_error("--json", json_path, error)
             return 2
@@ -902,7 +906,12 @@ def _protect_trusted_tree(path: Path, trust_from: Path) -> None:
 
 
 def _write_report(
-    path: Path, text: str, previous: os.stat_result | None, trust_from: Path | None
+    path: Path,
+    text: str,
+    previous: os.stat_result | None,
+    trust_from: Path | None,
+    *,
+    errors: str = "strict",
 ) -> None:
     """Create a report exclusively or update the unchanged file checked before the scan.
 
@@ -911,12 +920,13 @@ def _write_report(
         text: Complete contents to write.
         previous: Pre-scan file information, or None if the name was free.
         trust_from: Independent tree to protect again after the scan.
+        errors: UTF-8 encoding error handler. Review files require exact, unescaped paths.
 
     Raises:
         OSError: If opening, writing or truncating the report fails.
         ValueError: If the destination changed or the report cannot be encoded.
     """
-    data = text.replace("\n", os.linesep).encode("utf-8")
+    data = text.replace("\n", os.linesep).encode("utf-8", errors=errors)
     if trust_from is not None:
         _protect_trusted_tree(path.absolute(), trust_from)
     if previous is None:
