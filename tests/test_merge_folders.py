@@ -1,5 +1,6 @@
 """Exercise a single explicit folder merge through the command line."""
 
+import ctypes
 import hashlib
 import io
 import json
@@ -262,6 +263,70 @@ def test_unlisted_alias_of_a_target_is_occupied(
     assert not backup.exists()
 
 
+@pytest.mark.parametrize("kind", ["file", "folder", "unrelated"])
+def test_generated_copy_preserves_planned_names(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    """Keep a literal file or folder name even when NTFS would give it to the copy."""
+    source, destination, backup = trees
+    plain, copy = "ABCDEF long name.md", "ABCDEF long name (1).md"
+    (source / "notes.md").rename(source / plain)
+    (destination / "notes.md").rename(destination / plain)
+    name = "OTHER~2.MD" if kind == "unrelated" else _short_name(source.parent, plain, copy)
+    if kind == "folder":
+        (source / name).mkdir()
+        (source / name / "child").write_bytes(b"child")
+        action = f"Create folder: {destination / name}"
+    else:
+        (source / name).write_bytes(b"separate")
+        action = f"Move: {source / name} -> {destination / name}"
+    incoming, existing = _contents(source), _contents(destination)
+    folder_id = destination.stat().st_ino
+    plain_id = (destination / plain).stat().st_ino
+
+    assert _run("merge-folders", source, "--backup-dir", backup) == 0
+    preview = capsys.readouterr().out
+    move = f"Move: {source / plain} -> {destination / copy}"
+    assert preview.index(action) < preview.index(move)
+    assert _contents(source) == incoming
+    assert _contents(destination) == existing
+    assert not backup.exists()
+
+    assert _apply(source, backup) == 0
+    applied = capsys.readouterr().out
+    assert applied.startswith(preview.partition("Dry run.")[0])
+    assert not source.exists()
+    assert destination.stat().st_ino == folder_id
+    assert (destination / plain).stat().st_ino == plain_id
+    assert _contents(destination) == {**incoming, **existing, copy: incoming[plain]}
+    assert _contents(backup / "files" / source.name) == incoming
+    assert _contents(backup / "files" / destination.name) == existing
+
+
+def test_new_short_name_after_move_stops_with_recovery(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unchanged long name can acquire a different alias in its new folder."""
+    source, destination, backup = trees
+    existing, incoming = "ABCDEF different name.md", "ABCDEF long name.md"
+    name = _short_name(source.parent, existing, incoming)
+    (destination / "notes.md").rename(destination / existing)
+    (source / "notes.md").rename(source / incoming)
+    (source / name).write_bytes(b"separate")
+    before = _contents(source), _contents(destination)
+
+    assert _run("merge-folders", source) == 0
+    assert _apply(source, backup) == 3
+    out = capsys.readouterr().out.partition("Stopped:")[2]
+    for detail in (str(destination / name), "short name", "Keep sync paused", "manifest.json"):
+        assert detail in out
+    assert _contents(source) == {name: b"separate"}
+    assert _contents(destination) == {existing: b"existing", incoming: b"incoming"}
+    assert (destination / name).samefile(destination / incoming)
+    assert _contents(backup / "files" / source.name) == before[0]
+    assert _contents(backup / "files" / destination.name) == before[1]
+
+
 @pytest.mark.parametrize("side", [0, 1])
 def test_incomplete_listing_or_link_on_either_side_blocks_apply(
     trees: tuple[Path, Path, Path], side: int, monkeypatch: pytest.MonkeyPatch
@@ -411,6 +476,7 @@ def test_stop_after_move_without_rollback_or_recursive_deletion(
     """A partial merge leaves both snapshots and a plan that locates the moved file."""
     source, destination, backup = trees
     (source / "second").write_bytes(b"later")
+    (destination / "second").write_bytes(b"untouched")
     rename = cleanup.rename_without_replacing
 
     def move_then_stop(old: Path, new: Path) -> None:
@@ -428,6 +494,7 @@ def test_stop_after_move_without_rollback_or_recursive_deletion(
             b"incoming",
             b"existing",
             b"later",
+            b"untouched",
         }
         assert any(f["path"] == str(old) and f["to"] == str(new) for f in records)
         rename(old, new)
@@ -447,10 +514,39 @@ def test_stop_after_move_without_rollback_or_recursive_deletion(
     assert "manifest.json" in out
     assert "sync paused" in out
     assert (source / "second").read_bytes() == b"later"
+    assert (destination / "second").read_bytes() == b"untouched"
     assert (destination / "notes (1).md").exists()
     assert (destination / "notes.md").read_bytes() == (
         b"edit" if event == "plain edited" else b"existing"
     )
+
+
+def _short_name(tmp_path: Path, existing: str, incoming: str) -> str:
+    """Read the real NTFS alias in a separate disposable folder.
+
+    Args:
+        tmp_path: Parent of the test trees.
+        existing: File to create first, as in the destination.
+        incoming: File whose short name another entry needs.
+
+    Returns:
+        The short name assigned to the second file, skipping if unavailable.
+    """
+    if sys.platform != "win32":
+        pytest.skip("Windows short names")
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    (probe / existing).touch()
+    target = probe / incoming
+    target.touch()
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetShortPathNameW(str(target), buffer, len(buffer))
+    assert 0 < length < len(buffer)
+    name = Path(buffer.value).name
+    if name == incoming:
+        pytest.skip("No NTFS short name on this volume")
+    assert (probe / name).samefile(target)
+    return name
 
 
 def _contents(root: Path) -> dict[str, bytes | None]:

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `merge-folders` now moves files that keep their names before creating numbered copies in the same folder. This prevents a generated copy from taking another incoming name as its NTFS short name. If a new alias still blocks a later move, the command stops and explains how to check the folder listing before recovery (#110).
+
 - After recording backups in the journal, `clean --apply` checks again that a missing plain name is free. If the lookup fails or finds an entry, including an NTFS short name absent from the folder listing, cleanup skips the group before moving any copies (#100).
 
 - `clean --apply` rechecks the source and backup folders and their ancestors for directory links and Windows junctions. Detecting a link before the first move skips the group. Detecting one after a move stops the run. These checks do not lock out other writers (#94).
