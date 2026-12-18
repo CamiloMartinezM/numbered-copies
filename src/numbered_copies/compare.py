@@ -194,11 +194,7 @@ def apply_restore(plan: list[Restore], vault: Path, mirror: Path, backup: Path) 
     manifest = backup / "manifest.json"
     recovery = {"vault": str(vault), "mirror": str(mirror), "plan": records}
     contents = json.dumps(recovery, indent=2).encode()
-    with manifest.open("xb") as handle:
-        handle.write(contents)
-        handle.flush()
-        os.fsync(handle.fileno())
-    fileops.fsync_folder(backup)
+    fileops.write_new_file(manifest, contents)
 
     for item, record in zip(plan, records, strict=True):
         fileops.check_folders(Path(record["original"]).parent, create=True)
