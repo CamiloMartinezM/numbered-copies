@@ -18,7 +18,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from stat import S_ISDIR, S_ISREG
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from typing import TYPE_CHECKING, Literal
 
 from numbered_copies import __version__, fileops, keep_all
@@ -894,6 +894,10 @@ def _clean_group(
     if unseen:
         detail = f"{', '.join(unseen)} appeared after the check; nothing moved"
         return GroupOutcome(name, "skipped", detail, actions)
+    # An NTFS short name can take the plain name without appearing in the listing.
+    blocker = _plain_name_holder(planned)
+    if blocker is not None:
+        return GroupOutcome(name, "skipped", f"{blocker}; nothing moved", actions)
     trusted = planned.report.trusted_path
     if trusted is not None and (
         trust_from is None
@@ -1250,7 +1254,7 @@ def move_blocker(folder: Path, paths: list[Path]) -> str | None:
 
 
 def _plain_name_holder(planned: PlannedGroup) -> str | None:
-    """Say what holds the plain name the kept copy will take, before anything is touched.
+    """Say what holds the plain name before backup and again before the first move.
 
     A group with a plain file has nothing to check: the plain name is that file, which the
     caller verified and which the cleanup moves before the rename. A group without one needs
@@ -1273,11 +1277,13 @@ def _plain_name_holder(planned: PlannedGroup) -> str | None:
     if 0 in planned.report.group.copies:
         return None
     target = planned.report.group.plain_path
-    if not _exists(target, follow_links=False):
+    try:
+        mode = target.stat(follow_symlinks=False).st_mode
+    except FileNotFoundError:
         return None
-    if target.is_symlink() or target.is_junction():
+    if S_ISLNK(mode) or target.is_junction():
         kind = "a link"
-    elif target.is_dir():
+    elif S_ISDIR(mode):
         kind = "a folder"
     else:
         kind = "another file"

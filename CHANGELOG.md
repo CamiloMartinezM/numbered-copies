@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- After recording backups in the journal, `clean --apply` checks again that a missing plain name is free. If the lookup fails or finds an entry, including an NTFS short name absent from the folder listing, cleanup skips the group before moving any copies (#100).
+
 - `clean --apply` rechecks the source and backup folders and their ancestors for directory links and Windows junctions. Detecting a link before the first move skips the group. Detecting one after a move stops the run. These checks do not lock out other writers (#94).
 
 - On Windows, `clean --apply` now exits 2 before confirmation or backup when the source volume matches the tested streamed Google Drive setup or its properties cannot be checked. This includes reviewed `keep-all` renames. Detection is limited to the observed signature. Use `scan`, `check` or a dry run for review (#89, #90).

@@ -3208,16 +3208,17 @@ def test_an_interrupt_is_not_hidden_by_a_manifest_that_cannot_be_written(
 
 def test_missing_plain_file_group_renames_kept_copy(root: Path, tmp_path: Path) -> None:
     """An accepted group without a plain file moves the lower copies and renames (max)."""
-    _ladder(root, "x.md", ["unused", "x1", "x22"])
-    (root / "x.md").unlink()
+    first, _kept = _copies_without_plain_file(root, "x.md")
     report = _check(root, accepted=_accept(root, "x.md"))
     planned = plan_cleanup(report, skip_flagged=False)
+    backup = tmp_path / "backup"
 
-    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
 
     assert outcome.status == "done"
     assert sorted(p.name for p in root.iterdir()) == ["x.md"]
     assert (root / "x.md").read_text(encoding="utf-8") == "x22"
+    assert (backup / "originals" / first.name).read_bytes() == b"x1"
 
 
 @pytest.mark.parametrize(
@@ -3286,6 +3287,71 @@ def test_plain_name_that_cannot_be_looked_at_skips_its_group_before_any_backup(
     assert not (tmp_path / "backup" / "files" / "x (1).md").exists()
 
 
+@pytest.mark.parametrize(
+    "holder", ["NTFS short name", "file", "folder", "dangling link", "denied", "invalid parent"]
+)
+def test_unlisted_plain_name_rechecked_after_backup_journal_flush(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holder: str
+) -> None:
+    """Direct lookup must still show a free name before either copy moves.
+
+    Args:
+        root: Source folder with copies 1 and 2.
+        tmp_path: Parent of the backup.
+        monkeypatch: Changes the lookup after the real backup journal flush.
+        holder: A real short name, a simulated alias or a failed lookup.
+    """
+    plain = root / "LONGFO~1.MD"
+    copies = _copies_without_plain_file(root, plain.name)
+    planned = plan_cleanup(_check(root, _accept(root, plain.name)), skip_flagged=False)
+    backup = tmp_path / "backup"
+    long_name = root / "Long Folder.md"
+    real_stat = Path.stat
+
+    def lookup(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        """Simulate a failed path lookup or an alias absent from the listing.
+
+        Args:
+            path: Name being checked.
+            follow_symlinks: Whether to follow the final link.
+
+        Returns:
+            os.stat_result: Metadata for the alias target or the original path.
+
+        Raises:
+            NotADirectoryError: When the parent cannot be traversed.
+        """
+        if path == plain and holder == "invalid parent":
+            raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(path))
+        return real_stat(long_name if path == plain else path, follow_symlinks=follow_symlinks)
+
+    def claim_name() -> None:
+        """Make the plain name unavailable while leaving its spelling unlisted."""
+        if holder == "denied":
+            deny_path(monkeypatch, "stat", plain)
+            return
+        if holder == "NTFS short name":
+            long_name.mkdir()
+            if not plain.exists() or not plain.samefile(long_name):
+                pytest.skip("this volume did not assign the expected NTFS short name")
+            return
+        if holder == "file":
+            long_name.write_bytes(b"incoming")
+        elif holder == "folder":
+            long_name.mkdir()
+        elif holder == "dangling link":
+            make_dangling_link(long_name, tmp_path)
+        monkeypatch.setattr(Path, "stat", lookup)
+
+    _after_journal(monkeypatch, "backup", claim_name)
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "skipped"
+    assert plain.name in outcome.detail
+    assert [path.read_bytes() for path in copies] == [b"x1", b"x22"]
+    assert [row["action"] for row in _journal(backup)] == ["backup", "backup"]
+
+
 @pytest.mark.parametrize("holder", ["folder", "dangling link"])
 def test_plain_name_taken_during_the_run_still_stops_the_group_at_the_rename(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holder: str
@@ -3326,16 +3392,23 @@ def test_plain_name_that_cannot_be_looked_at_before_the_rename_stops_the_group(
     assert not (root / "x.md").exists()
 
 
+@pytest.mark.parametrize("missing_plain", [False, True])
 def test_file_that_takes_the_plain_name_right_before_the_rename_is_not_replaced(
-    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, missing_plain: bool
 ) -> None:
     """A file written to the plain name after the last look survives, and the group stops.
 
-    The look is the check just before the rename; a sync client that writes in the gap between it
-    and the rename used to have its file replaced on Linux and macOS, without a backup.
+    Args:
+        root: Source folder.
+        tmp_path: Parent of the backup.
+        monkeypatch: Injects a file just before the exclusive rename.
+        missing_plain: Whether the plain name was already free at scan time.
     """
-    _plain, _first, kept = _ladder(root, "x.md", _growing(3))
-    planned = plan_cleanup(_check(root), skip_flagged=True)
+    plain, _first, kept = _ladder(root, "x.md", _growing(3))
+    if missing_plain:
+        plain.unlink()
+    accepted = _accept(root, plain.name) if missing_plain else None
+    planned = plan_cleanup(_check(root, accepted), skip_flagged=False)
     real_rename = cleanup.rename_without_replacing
 
     def file_arrives_then_rename(source: Path, target: Path) -> None:
