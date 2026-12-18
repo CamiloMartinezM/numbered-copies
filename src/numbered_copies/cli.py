@@ -4,6 +4,7 @@
 rules, and exits with 0, 1, or 2 for a green, yellow, or red folder. `clean` runs the same
 check, prints what it would do, and changes files only with ``--apply``.
 `compare` reports possible reverts and can restore explicitly reviewed notes.
+`review-trash` checks local evidence for returning or missing notes.
 `merge-folders` brings one numbered folder into its plain sibling for review.
 """
 
@@ -28,6 +29,7 @@ from rich.table import Table
 from rich.text import Text
 
 from numbered_copies import __version__, fileops, keep_all
+from numbered_copies import review_trash as trash
 from numbered_copies.cleanup import (
     CleanupRefusedError,
     CleanupStoppedError,
@@ -63,7 +65,7 @@ if TYPE_CHECKING:
 
     from numbered_copies.rules import Review
 
-__all__ = ["app", "check", "clean", "compare", "main", "merge_folders", "scan"]
+__all__ = ["app", "check", "clean", "compare", "main", "merge_folders", "review_trash", "scan"]
 
 _console = Console(highlight=False)
 
@@ -72,7 +74,7 @@ app = App(
     help=(
         "Find numbered copies such as 'name (1).ext' left by sync clients, check whether the "
         "highest-numbered copy is clearly the one to keep, and clean up safely. "
-        "Compare a vault with a local mirror before cleanup to find possible reverts."
+        "Compare a vault with a local mirror and review local trash evidence before cleanup."
     ),
     version=__version__,
     default_parameter=Parameter(negative=()),
@@ -468,6 +470,103 @@ def compare(
 
 
 @app.command
+def review_trash(
+    vault: Path,
+    mirror: Path,
+    /,
+    *,
+    sync_plans: Path | None = None,
+    drive_trash: Path | None = None,
+    quarantine: str | None = None,
+    restore: str | None = None,
+    sha256: str | None = None,
+    download: Path | None = None,
+    apply: bool = False,
+    backup_dir: Path | None = None,
+    yes: bool = False,
+) -> int:
+    """Review possible returns and losses using local Markdown notes and trash evidence.
+
+    Pause sync and close editors. Plans prove neither execution nor intent. Review
+    one file at a time. Preview by default. No cloud or system trash access.
+
+    Exits 0 on success, 1 on cancellation, 2 on refusal or incomplete input,
+    3 if a change stops and 130 on interruption.
+
+    Args:
+        vault: Live notes and optional local .trash folder.
+        mirror: Separate local mirror, including any numbered copies.
+        sync_plans: Local Markdown from Remotely Save's Export Sync Plans.
+        drive_trash: Complete local Drive files.list JSON for trashed files.
+        quarantine: Exact vault/ or mirror/ path of one reviewed possible return.
+        restore: Exact missing vault-relative path to copy from .trash or --download.
+        sha256: Full displayed SHA-256 of the selected source.
+        download: Local file matching one path-annotated Drive checksum for --restore.
+        apply: Move the selected return into originals/ or install the selected restore.
+        backup_dir: Empty or missing external folder on the affected filesystem.
+            Required with --apply.
+        yes: Skip the confirmation prompt for --apply.
+
+    Returns:
+        int: The review or action exit code.
+    """
+    try:
+        if apply and backup_dir is None:
+            raise ValueError("--apply requires --backup-dir.")
+        if download and restore is None:
+            raise ValueError("--download requires --restore.")
+        for path in (vault, mirror, sync_plans, drive_trash, download, backup_dir):
+            if path and path.anchor and not path.is_absolute():
+                raise ValueError(f"Choose an unambiguous local path: {path}")
+        inputs = trash.Inputs(
+            vault.absolute(),
+            mirror.absolute(),
+            sync_plans.absolute() if sync_plans else None,
+            drive_trash.absolute() if drive_trash else None,
+            download.absolute() if download else None,
+        )
+        backup = backup_dir.absolute() if backup_dir else None
+        result = trash.review(inputs)
+        _print_line("Local evidence only. Plans prove neither execution nor intent.")
+        for line in result.lines:
+            _print_line(line)
+        if quarantine is None and restore is None and sha256 is None and not apply:
+            _print_line("Read-only review. Nothing changed.")
+            return 0
+        action = trash.select(result, quarantine, restore, sha256, backup)
+    except (OSError, ValueError, CleanupRefusedError, RecursionError) as error:
+        _print_line(f"Refused: {error}")
+        return 2
+    if action.restore:
+        for folder in action.create:
+            _print_line(f"Create folder: {folder}")
+        _print_line(f"Restore vault/{action.name} from {action.source}")
+    else:
+        _print_line(f"Quarantine {quarantine} in originals/{action.name}")
+    _print_line(f"Source SHA-256 {action.file.sha256}")
+    if not apply:
+        _print_line("Dry run. Nothing changed. Add --apply and --backup-dir to proceed.")
+        return 0
+    assert backup is not None
+    _print_line(f"Backup folder: {backup}")
+    if not yes and not _confirm("Keep sync paused. Apply this one decision?"):
+        _print_line("Cancelled. Nothing changed.")
+        return 1
+    try:
+        trash.apply_review(result, action, backup)
+    except (OSError, ValueError, CleanupRefusedError, RecursionError, KeyboardInterrupt) as error:
+        interrupted = isinstance(error, KeyboardInterrupt)
+        _print_line("Interrupted." if interrupted else f"Stopped: {error}")
+        _print_line(
+            f"Keep sync paused. Check {backup} for manifest.json, files/, originals/ and staged/."
+        )
+        _print_line("Inspect both paths and compare hashes before manual recovery.")
+        return 130 if interrupted else 3
+    _print_line(f"Applied one decision. Recovery files: {backup}")
+    return 0
+
+
+@app.command
 def merge_folders(
     source: Path,
     /,
@@ -504,21 +603,21 @@ def merge_folders(
             raise ValueError("--apply requires --backup-dir.")
         plan = plan_merge(_merge_path(source), backup)
     except (OSError, ValueError, CleanupRefusedError) as error:
-        _merge_line(f"Refused: {error}")
+        _print_line(f"Refused: {error}")
         return 2
-    _merge_line(f"Source: {plan.source}")
-    _merge_line(f"Destination: {plan.destination}")
+    _print_line(f"Source: {plan.source}")
+    _print_line(f"Destination: {plan.destination}")
     for folder in plan.create:
-        _merge_line(f"Create folder: {folder}")
+        _print_line(f"Create folder: {folder}")
     for old, new in plan.moves.items():
-        _merge_line(f"Move: {old} -> {new}")
+        _print_line(f"Move: {old} -> {new}")
     for folder in plan.remove:
-        _merge_line(f"Remove empty folder: {folder}")
+        _print_line(f"Remove empty folder: {folder}")
     if not apply:
         _console.print("Dry run. Nothing changed. Add --apply and --backup-dir to merge.")
         return 0
     assert backup is not None
-    _merge_line(f"Backup folder: {backup}")
+    _print_line(f"Backup folder: {backup}")
     if not yes and not _confirm("Keep sync paused. Merge these folders?"):
         _console.print("Cancelled. Nothing changed.")
         return 1
@@ -527,12 +626,12 @@ def merge_folders(
     except (OSError, ValueError, CleanupRefusedError, KeyboardInterrupt) as error:
         interrupted = isinstance(error, KeyboardInterrupt)
         reason = "Interrupted" if interrupted else f"Stopped: {error}"
-        _merge_line(f"{reason}. Keep sync paused. The merge may be partial.")
-        _merge_line(f"Check {backup} for manifest.json and files/.")
+        _print_line(f"{reason}. Keep sync paused. The merge may be partial.")
+        _print_line(f"Check {backup} for manifest.json and files/.")
         _console.print("Compare both paths and hashes before recovery.")
         return 130 if interrupted else 3
-    _merge_line(f"Merged. Recovery files: {backup}")
-    _merge_line(f"Run check on {plan.destination} and review the copies before cleanup.")
+    _print_line(f"Merged. Recovery files: {backup}")
+    _print_line(f"Run check on {plan.destination} and review the copies before cleanup.")
     return 0
 
 
@@ -546,7 +645,7 @@ def _merge_path(path: Path) -> Path:
     return path
 
 
-def _merge_line(line: str) -> None:
+def _print_line(line: str) -> None:
     """Keep each action on one line even with long paths or embedded line breaks."""
     _console.print(Text(line if line.isprintable() else repr(line)), soft_wrap=True)
 

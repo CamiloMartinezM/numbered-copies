@@ -14,7 +14,9 @@ Instructions for anyone, human or coding agent, who changes this repository.
 - `src/numbered_copies/cleanup.py`: cleanup plan, backups, manifest.
 - `src/numbered_copies/merge.py`: merge one numbered folder into its plain sibling with verified snapshots of both trees.
 - `src/numbered_copies/compare.py`: local vault comparison and recovery of reviewed notes.
-- `src/numbered_copies/cli.py`: the `scan`, `check`, `clean`, `merge-folders` and `compare` commands (cyclopts and rich).
+- `src/numbered_copies/trash_exports.py`: local Remotely Save plan and Drive trash export readers.
+- `src/numbered_copies/review_trash.py`: local evidence for missing and returning notes and one reviewed quarantine or restore.
+- `src/numbered_copies/cli.py`: the `scan`, `check`, `clean`, `merge-folders`, `compare` and `review-trash` commands (cyclopts and rich).
 - `scripts/make_demo_gif.py`: draws `docs/demo.gif`, the animation at the top of README.md, from what `check` and `clean` print for a demo folder.
 - `.github/workflows/ci.yml`: lint, types and the tests on Linux, macOS and Windows under Python 3.12 to 3.14, with combined coverage and the badges.
 
@@ -23,6 +25,7 @@ Instructions for anyone, human or coding agent, who changes this repository.
 - `scan` and `check` are read-only and may run on any folder.
 - `clean --apply` moves older originals to the backup folder and renames kept copies. For a reviewed `keep-all` group, it renames every numbered file in place. Run it only on throwaway folders, or on a real folder whose owner has approved that exact folder and those options. Moving a file out of a synced folder can delete the cloud copy.
 - `compare` is read-only by default. `compare --apply` moves the selected vault notes into the backup folder and installs their kept copies. Use the same approval precautions as for `clean --apply` and keep sync paused throughout recovery.
+- `review-trash` previews by default. Applying moves one live vault or mirror note into the backup folder or installs a copy at a missing vault path. Apply the `clean --apply` precautions to both trees, the exact selection, digest, supplied evidence and backup folder. Keep sync paused through recovery. Never infer approval from a plan. Use only local files and synthetic exports for tests. Keep private plans, note paths, hashes and Drive IDs out of the repository.
 - `merge-folders` previews by default. With `--apply` it moves files into the plain sibling and removes empty source folders. Apply the `clean --apply` approval precautions to both trees and the backup folder. Keep sync paused through recovery and review the resulting groups with `check`.
 - Tests build their folders in `tmp_path`; never point a test at a real folder.
 

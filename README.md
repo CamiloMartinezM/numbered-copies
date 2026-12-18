@@ -18,6 +18,7 @@
   <a href="#usage">Usage</a> ·
   <a href="#merging-a-numbered-folder">Merge a folder</a> ·
   <a href="#comparing-a-vault-with-a-mirror">Compare a vault</a> ·
+  <a href="#reviewing-missing-and-returning-notes">Review trash</a> ·
   <a href="#rules">Rules</a> ·
   <a href="#using-a-trusted-local-copy">Trusted copies</a> ·
   <a href="#reviewing-flagged-groups">Reviewing flagged groups</a> ·
@@ -40,6 +41,7 @@ Sync clients sometimes leave several versions of one file side by side: `notes.m
 - **Handles renumbering.** It moves older copies from the highest number down and finds the kept copy by its hash when the sync client renumbers the files.
 - **Read-only by default.** `scan` reads metadata. `check` reads the copies and only writes reports you request with `--json` or `--write-flagged`.
 - **Find possible reverts.** Before cleanup, `compare` checks vault notes against the mirror's numbered copies. You can restore individual notes after review.
+- **Review missing and returning notes.** `review-trash` brings together local notes, vault trash and optional exports. You can quarantine or restore one reviewed file at a time.
 
 ## Where numbered copies come from
 
@@ -160,6 +162,79 @@ Before moving any note, the command writes `manifest.json` with the planned path
 **If a restore stops**, keep sync paused. Earlier notes may already be restored and a vault path may be empty. The manifest is a plan. Check which paths exist and compare their hashes with the record. Look for late edits in `originals/` and at the vault path. Preserve them separately before copying a verified snapshot from `files/` back to an empty vault path. A file left in `staged/` may still be awaiting installation. Verify the vault before cleanup or resuming sync.
 
 `compare` exits 0 for a complete report, preview or successful restore, even when notes differ. It exits 1 for an incomplete report or cancellation, 2 for a refused request, 3 for a stopped restore and 130 for Ctrl+C.
+
+## Reviewing missing and returning notes
+
+When a deleted note seems to return, another same-name file may have survived on Drive. A failed remote listing can also make a sync client move a note into local trash and later plan to download it again. **Pause all sync clients, close editors and make both trees available locally.** Keep sync paused through recovery. Moving a local file can propagate a deletion when sync resumes.
+
+```sh
+numbered-copies review-trash ~/Vault ~/Mirror
+numbered-copies review-trash ~/Vault ~/Mirror --sync-plans plans.md --drive-trash trash.json
+```
+
+Both exports are optional. The command checks Markdown notes in both trees, including plain files, lone numbered files and complete groups. It shows exact relative paths, available SHA-256 hashes and the reasons for each finding. It omits unchanged plain pairs without evidence. Only `Vault/.trash` supplies local trash. Other `.trash` folders, `.obsidian`, `_debug_remotely_save` and the supplied exports stay out of the live scan.
+
+A number of 1000 or more may be a year. A plan for `Holiday.md` cannot authorize moving `Holiday (2001).md`. Quarantine requires a plan for that exact name.
+
+| Finding | What to check |
+|---|---|
+| Possible return | A plan saw the local note missing and proposed removing the remote file. Inspect each live match in that same folder, including numbered survivors. |
+| Possible loss | A plan proposed removing the local note or a reviewer mapped a Drive trash item to a vacant vault path. Check for a later planned pull. |
+| Uncertain | A matching name, a trash file or a dry run alone cannot explain what happened. Check the actual contents. |
+| Conflicting evidence | Resolve opposite deletion directions, ambiguous names, duplicate mappings or conflicting checksums before acting. |
+
+### Optional exports
+
+In Remotely Save 0.5.25 use **Export Sync Plans** for the latest 1, 5 or all plans. Pass the [exported Markdown](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/src/debugMode.ts#L32-L69) from `_debug_remotely_save/sync_plans_hist_exported_on_<ts>.md` to `--sync-plans`. The plugin [saves plans before execution, including dry runs](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/pro/src/sync.ts#L2033-L2050). They prove neither execution nor human intent. An export contains `No sync plans history found` or one or more fenced blocks like this one.
+
+````markdown
+Sync plans found:
+
+```json
+{
+  "/$@meta": {"key":"/$@meta","sideNotes":{"version":"20240714 fs version","generateTime":1700000000000,"service":"googledrive","triggerSource":"manual"}},
+  "Notes/a.md": {"key":"Notes/a.md","decision":"local_is_deleted_thus_also_delete_remote","change":true}
+}
+```
+````
+
+For `--drive-trash`, supply a complete local Drive v3 `files.list` JSON export of trashed files. An unannotated row is informational only. Neither its name nor a parent ID identifies a vault path. **Only the reviewer adds `path`**, after independently verifying the exact vault-relative path and matching basename. The first row below is unverified. The second shows a reviewer annotation and the checksum of a synthetic file containing `abc` without a newline.
+
+```json
+{"files":[
+  {"id":"one","name":"a.md","trashed":true,"trashedTime":"2026-01-03T11:00:00Z"},
+  {"id":"two","name":"a.md","trashed":true,"path":"Notes/a.md","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
+]}
+```
+
+[Drive provides `trashedTime` only for shared-drive items](https://developers.google.com/workspace/drive/api/reference/rest/v3/files). Missing dates remain unknown. A next page token or incomplete search blocks review. Keep exports, output and backups private. They can expose note paths, hashes, identifiers, times and file contents. The command uses local files only. It never opens a plugin database, reads credentials, contacts Drive or inspects system trash.
+
+### One reviewed decision
+
+Use the exact displayed spelling with forward slashes and replace `HASH` with the full SHA-256 of the file you reviewed. Repeat the same evidence options when applying. These are separate examples.
+
+```sh
+# Preview moving just one survivor. A vault/ path is also valid.
+numbered-copies review-trash ~/Vault ~/Mirror --sync-plans plans.md \
+    --quarantine "mirror/Notes/a (1).md" --sha256 HASH
+
+# After review, move that original into the external backup
+numbered-copies review-trash ~/Vault ~/Mirror --sync-plans plans.md \
+    --quarantine "mirror/Notes/a (1).md" --sha256 HASH --apply --backup-dir ~/quarantine-a
+
+# Preview copying Vault/.trash/Notes/a.md to the vacant path Vault/Notes/a.md
+numbered-copies review-trash ~/Vault ~/Mirror --restore Notes/a.md --sha256 HASH
+
+# Or preview a separately downloaded file matched to one annotated Drive checksum
+numbered-copies review-trash ~/Vault ~/Mirror --drive-trash trash.json \
+    --restore Notes/a.md --download ~/Downloads/a.md --sha256 HASH
+```
+
+Quarantine requires a non-dry plan that saw the local note missing. A restore requires the actual bytes and preserves its source. A conflicting local-missing plan blocks restore. No operation replaces a file or selects siblings implicitly. Applying either decision requires `--apply`, an empty or missing `--backup-dir` outside both trees on the affected filesystem, and confirmation unless you pass `--yes`.
+
+**If a change stops**, keep sync paused. Inspect `manifest.json` in the backup. It describes the intended move. Check `source`, `from` and `to` against `sha256` and the snapshot at `backup` under `files/`. A quarantined original may be in `originals/`. A restore may have created folders listed in `create` and left its copy in `staged/`. Preserve any late edits separately. Recover verified bytes only to a vacant path and check the result before resuming sync. There is no automatic rollback.
+
+`review-trash` exits 0 for a complete report, preview or success, 1 for cancellation, 2 for incomplete input or refusal, 3 for a stopped change and 130 for Ctrl+C.
 
 ## Groups and copies
 
