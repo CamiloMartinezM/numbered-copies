@@ -327,9 +327,7 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
             is or lies below a file or link, holds files already or cannot be examined.
     """
     try:
-        root_abs, backup_abs = root.resolve(), backup_dir.resolve()
-        if backup_abs.is_relative_to(root_abs) or root_abs.is_relative_to(backup_abs):
-            raise CleanupRefusedError(f"The backup folder must lie outside {root}: {backup_dir}")
+        root_abs = root.resolve()
         for path in (backup_dir, *backup_dir.parents):
             if not _exists(path, follow_links=False):
                 continue
@@ -350,6 +348,12 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
                 )
             break
         fileops.check_folders(backup_dir, missing_ok=True)
+        try:
+            fileops.require_separate(root_abs, backup_dir)
+        except ValueError as error:
+            raise CleanupRefusedError(
+                f"The backup folder must lie outside {root}: {backup_dir}"
+            ) from error
         if _exists(backup_dir) and any(backup_dir.iterdir()):
             raise CleanupRefusedError(f"The backup folder must be empty: {backup_dir}")
     except (OSError, RuntimeError) as error:

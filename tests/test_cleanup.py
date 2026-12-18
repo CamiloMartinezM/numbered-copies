@@ -477,6 +477,37 @@ def test_backup_dir_inside_folder_is_refused(root: Path) -> None:
     assert all(p.exists() for p in paths)
 
 
+@pytest.mark.parametrize("kind", ["root", "empty", "missing"])
+def test_backup_under_another_spelling_of_the_root(root: Path, kind: str) -> None:
+    """Even an empty plan must keep its manifest outside the scan, including through aliases."""
+    alternate = root.with_name("Synced")
+    alternate.mkdir(exist_ok=True)
+    backup = alternate if kind == "root" else alternate / "backup"
+    if kind == "empty":
+        backup.mkdir()
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+
+    if alternate.samefile(root):
+        with pytest.raises(CleanupRefusedError, match="must lie outside"):
+            apply_cleanup(planned, root=root, backup_dir=backup)
+        if kind == "missing":
+            assert not backup.exists()
+        else:
+            assert not list(backup.iterdir())
+    else:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+        assert (backup / "manifest.json").is_file()
+        assert not list(root.iterdir())
+
+
+def test_backup_cannot_be_inside_the_target_of_a_linked_root(root: Path, tmp_path: Path) -> None:
+    """A direct caller can spell the scan root through a link and the backup without it."""
+    link = tmp_path / "link"
+    make_folder_link(link, root)
+    with pytest.raises(CleanupRefusedError, match="must lie outside"):
+        check_backup_dir(link, root / "backup")
+
+
 def test_backup_dir_not_empty_is_refused(root: Path, tmp_path: Path) -> None:
     """A backup folder that already holds files is refused, so backups never mix."""
     _ladder(root, "a.md", _growing(2))
