@@ -6,6 +6,8 @@
 
 - `clean --apply` rechecks the source and backup folders and their ancestors for directory links and Windows junctions. Detecting a link before the first move skips the group. Detecting one after a move stops the run. These checks do not lock out other writers (#94).
 
+- `clean --apply` creates `journal.jsonl` exclusively and stops with exit 3 if the name is taken or the journal disappears, is replaced or gains another hard link. Cleanup leaves unrelated files untouched and saves the group's progress in the manifest when possible (#105).
+
 - On Windows, `clean --apply` now exits 2 before confirmation or backup when the source volume matches the tested streamed Google Drive setup or its properties cannot be checked. This includes reviewed `keep-all` renames. Detection is limited to the observed signature. Use `scan`, `check` or a dry run for review (#89, #90).
 
 - Documented the risk of running `clean --apply` on streamed Google Drive folders. A Windows trial found that a note could revert after sync resumed, even after successful local verification. The README includes recovery checks for existing backups (#56, #89, #90).

@@ -2617,6 +2617,199 @@ def test_record_failure_after_several_groups_reports_what_survived(
         assert not (backup / "files" / "d.md").exists()
 
 
+@pytest.mark.parametrize(
+    "change", ["missing", "replacement", "recreated", "hard link", "extra link", "symlink"]
+)
+def test_changed_journal_between_groups_stops_before_another_move(
+    root: Path, tmp_path: Path, change: str
+) -> None:
+    """Only the journal created for the first group may receive the next group's records.
+
+    Args:
+        root: Three groups, only the first of which should change.
+        tmp_path: Parent of the backup and an unrelated file.
+        change: What happens to the journal after cleanup reports the first group.
+    """
+    _ladder(root, "a.md", _growing(2))
+    later = [p for name in ("b.md", "c.md") for p in _ladder(root, name, _growing(2))]
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    journal = backup / "journal.jsonl"
+    saved = backup / "saved.jsonl"
+    other = tmp_path / "other"
+    other.write_bytes(b"unrelated")
+    original = b""
+
+    def change_journal(outcome: cleanup.GroupOutcome) -> None:
+        """Preserve the first group's records and change the published entry.
+
+        Args:
+            outcome: Group whose progress cleanup just reported.
+        """
+        nonlocal original
+        if outcome.group != "a.md":
+            return
+        original = journal.read_bytes()
+        if change == "extra link":
+            saved.hardlink_to(journal)
+            return
+        if change == "recreated":
+            saved.write_bytes(original)
+            journal.unlink()
+        else:
+            journal.rename(saved)
+        if change in {"replacement", "recreated"}:
+            journal.write_bytes(original)
+        elif change == "hard link":
+            journal.hardlink_to(other)
+        elif change == "symlink":
+            try:
+                journal.symlink_to(saved)
+            except OSError as error:
+                pytest.skip(f"cannot create a file symlink here: {error}")
+
+    with pytest.raises(CleanupStoppedError, match="journal") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup, on_group=change_journal)
+
+    assert [o.status for o in stopped.value.outcomes] == ["done", "skipped"]
+    assert [g["status"] for g in _manifest(backup)["groups"]] == ["done", "skipped"]
+    assert "manifest.json holds the plan and what was done" in str(stopped.value)
+    assert all(p.exists() for p in later)
+    assert not (backup / "files" / "c.md").exists()
+    assert saved.read_bytes() == original
+    assert other.read_bytes() == b"unrelated"
+    if change == "missing":
+        assert not journal.exists()
+    elif change in {"replacement", "recreated"}:
+        assert journal.read_bytes() == original
+
+
+@pytest.mark.parametrize("change", ["link on creation", "different file opened", "lost at open"])
+def test_journal_changes_during_open_leave_both_files_untouched(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """Check the newly opened descriptor and published name before writing any bytes.
+
+    Args:
+        root: Source for one real move if creating the journal succeeds.
+        tmp_path: Parent of the backup and an unrelated file.
+        monkeypatch: Simulates the race at the operating system open.
+        change: A new link at creation, a transient substitution or a missing append target.
+    """
+    plain, kept = _ladder(root, "a.md", _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    journal = backup / "journal.jsonl"
+    other = tmp_path / "other"
+    other.write_bytes(b"untouched")
+    real_open = os.open
+
+    def race_open(path: Path, flags: int, mode: int = 0o777) -> int:
+        """Change the target at open time while leaving other opens alone.
+
+        Args:
+            path: Name being opened.
+            flags: Requested open flags.
+            mode: Permissions for a new file.
+
+        Returns:
+            A real descriptor, possibly for a file that briefly occupied the name.
+
+        Raises:
+            OSError: If the operating system refuses the open.
+        """
+        if path != journal:
+            return real_open(path, flags, mode)
+        if change == "link on creation":
+            descriptor = real_open(path, flags, mode)
+            (tmp_path / "alias").hardlink_to(journal)
+            return descriptor
+        if journal.exists():
+            if change == "different file opened":
+                return real_open(other, flags, mode)
+            journal.rename(backup / "saved.jsonl")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", race_open)
+    with pytest.raises(CleanupStoppedError, match="journal") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    (outcome,) = stopped.value.outcomes
+    assert other.read_bytes() == b"untouched"
+    assert kept.exists()
+    if change == "link on creation":
+        assert outcome.status == "skipped"
+        assert plain.exists()
+        assert journal.read_bytes() == b""
+    else:
+        assert outcome.status == "stopped"
+        assert (backup / "originals" / plain.name).exists()
+        assert journal.exists() == (change == "different file opened")
+
+
+@pytest.mark.parametrize("after", ["backup", "move"])
+def test_lost_journal_after_flush_prevents_the_next_change(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: str
+) -> None:
+    """A missing journal must stop even a move or rename whose preceding flush succeeded."""
+    plain, kept = _ladder(root, "a.md", _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    journal = backup / "journal.jsonl"
+    _after_journal(monkeypatch, after, journal.unlink)
+
+    with pytest.raises(CleanupStoppedError, match="journal") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    (outcome,) = stopped.value.outcomes
+    assert outcome.status == ("skipped" if after == "backup" else "stopped")
+    assert (backup / "originals" / plain.name).exists() == (after == "move")
+    assert plain.exists() == (after == "backup")
+    assert kept.exists()
+    assert not journal.exists()
+
+
+@pytest.mark.parametrize("event", ["interrupt after move", "link during final flush"])
+def test_failure_flushing_the_journal_preserves_the_manifest_action(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """Keep the last change even if the run stops while flushing its journal record."""
+    plain, kept = _ladder(root, "a.md", _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    moved = backup / "originals" / plain.name
+    journal = backup / "journal.jsonl"
+    flush = os.fsync
+
+    def disrupt_flush(descriptor: int) -> None:
+        """Interrupt after the move or add a link during the last journal flush.
+
+        Args:
+            descriptor: The file to flush for real.
+
+        Raises:
+            KeyboardInterrupt: When simulating Ctrl+C after the move.
+        """
+        flush(descriptor)
+        if moved.exists() and os.path.samestat(os.fstat(descriptor), journal.stat()):
+            if event == "interrupt after move":
+                raise KeyboardInterrupt
+            if not kept.exists():
+                (tmp_path / "linked").hardlink_to(journal)
+
+    monkeypatch.setattr(os, "fsync", disrupt_flush)
+    interrupted = event == "interrupt after move"
+    with pytest.raises(KeyboardInterrupt if interrupted else CleanupStoppedError):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    (group,) = _manifest(backup)["groups"]
+    assert group["status"] == "stopped"
+    assert ("interrupted" if interrupted else "journal") in group["detail"]
+    assert group["actions"][-1]["to"] == str(moved if interrupted else plain)
+    assert moved.exists()
+    assert kept.exists() == interrupted
+
+
 def test_journal_holds_the_verified_backups_before_the_first_move(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2650,8 +2843,9 @@ def test_journal_records_every_action_of_a_group_in_order(root: Path, tmp_path: 
     planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
 
-    apply_cleanup(planned, root=root, backup_dir=backup)
+    outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
 
+    assert [outcome.status for outcome in outcomes] == ["done", "done"]
     journal = _journal(backup)
     assert [record["action"] for record in journal if record["group"] == "a.md"] == [
         "backup",
@@ -3107,8 +3301,9 @@ def test_failed_manifest_after_a_skip_does_not_imply_a_move(
     assert all(path.exists() for path in [*paths, *b_paths])
 
 
-def test_a_journal_that_cannot_be_written_before_a_move_skips_the_group_and_ends_the_run(
-    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("entry", ["folder", "file", "hard link"])
+def test_occupied_journal_skips_the_first_group_and_ends_the_run(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
 ) -> None:
     """Nothing is moved when the backups cannot be put on record, and no other group is tried."""
     a_paths = _ladder(root, "a.md", _growing(3))
@@ -3116,8 +3311,15 @@ def test_a_journal_that_cannot_be_written_before_a_move_skips_the_group_and_ends
     planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     backup.mkdir()
-    # A folder in the place of the journal makes every write to it fail on every platform.
-    _after_backup_check(monkeypatch, (backup / "journal.jsonl").mkdir)
+    journal = backup / "journal.jsonl"
+    other = tmp_path / "other"
+    other.write_bytes(b"untouched")
+    if entry == "folder":
+        _after_backup_check(monkeypatch, journal.mkdir)
+    elif entry == "file":
+        _after_backup_check(monkeypatch, lambda: journal.write_bytes(b"untouched"))
+    else:
+        _after_backup_check(monkeypatch, lambda: journal.hardlink_to(other))
 
     with pytest.raises(CleanupStoppedError, match="journal") as stopped:
         apply_cleanup(planned, root=root, backup_dir=backup)
@@ -3131,13 +3333,16 @@ def test_a_journal_that_cannot_be_written_before_a_move_skips_the_group_and_ends
     (outcome,) = stopped.value.outcomes
     assert (outcome.group, outcome.status) == ("a.md", "skipped")
     assert [action["action"] for action in outcome.actions] == ["backup"] * 3
+    if entry != "folder":
+        assert journal.read_bytes() == other.read_bytes() == b"untouched"
     assert all(path.exists() for path in [*a_paths, *b_paths])
     assert not (backup / "files" / "b.md").exists()
     assert [g["status"] for g in _manifest(backup)["groups"]] == ["skipped"]
 
 
-def test_a_journal_that_cannot_be_written_after_a_move_stops_the_run_before_the_next_one(
-    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("entry", ["folder", "file", "missing"])
+def test_changed_journal_after_a_move_stops_the_run_before_the_next_one(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
 ) -> None:
     """A move that cannot be put on record is the last change of the run."""
     plain, first, kept = _ladder(root, "a.md", _growing(3))
@@ -3147,9 +3352,12 @@ def test_a_journal_that_cannot_be_written_after_a_move_stops_the_run_before_the_
     journal = backup / "journal.jsonl"
 
     def break_the_journal() -> None:
-        """Put a folder where the journal is, so the next write to it fails everywhere."""
-        journal.unlink()
-        journal.mkdir()
+        """Move aside the verified backup records before cleanup records the move."""
+        journal.rename(backup / "saved.jsonl")
+        if entry == "folder":
+            journal.mkdir()
+        elif entry == "file":
+            journal.write_bytes(b"untouched")
 
     _after_moving(monkeypatch, first, break_the_journal)
 
@@ -3160,6 +3368,11 @@ def test_a_journal_that_cannot_be_written_after_a_move_stops_the_run_before_the_
     assert "journal.jsonl may be missing" in str(stopped.value)
     (outcome,) = stopped.value.outcomes
     assert (outcome.group, outcome.status) == ("a.md", "stopped")
+    assert len((backup / "saved.jsonl").read_bytes().splitlines()) == 3
+    if entry == "file":
+        assert journal.read_bytes() == b"untouched"
+    elif entry == "missing":
+        assert not journal.exists()
     assert not first.exists()
     assert (backup / "originals" / first.name).read_bytes() == (
         backup / "files" / first.name
@@ -3773,9 +3986,11 @@ def _after_journal(
     """
     append = cleanup._append_journal
 
-    def append_then_act(folder: Path, group: str, actions: list[dict[str, object]]) -> None:
+    def append_then_act(
+        journal: cleanup._Journal, group: str, actions: list[dict[str, object]]
+    ) -> None:
         """Record all the actions before changing any paths."""
-        append(folder, group, actions)
+        append(journal, group, actions)
         if actions[0]["action"] == kind:
             monkeypatch.setattr(cleanup, "_append_journal", append)
             action()
