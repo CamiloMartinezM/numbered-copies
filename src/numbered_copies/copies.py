@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath
 from stat import S_ISDIR
 from typing import TYPE_CHECKING, Literal
+from unicodedata import normalize
 
 from numbered_copies import fileops
 from numbered_copies.files import walk_tree
@@ -40,6 +41,7 @@ __all__ = [
     "plain_folder_name",
     "read_content",
     "scan_folder",
+    "spelling_key",
 ]
 
 # Files larger than this are hashed but not decoded: their kind is "too large".
@@ -300,6 +302,11 @@ def group_key(plain_name: str) -> str:
         str: The key, such as ``"notes.md"``.
     """
     return plain_name.casefold()
+
+
+def spelling_key(name: str) -> str:
+    """Fold case, then normalize to NFC for spelling conflicts in names and relative paths."""
+    return normalize("NFC", group_key(name))
 
 
 def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:

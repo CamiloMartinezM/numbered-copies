@@ -5,10 +5,9 @@ from __future__ import annotations
 import os
 from stat import S_ISDIR
 from typing import TYPE_CHECKING
-from unicodedata import normalize
 
 from numbered_copies import fileops
-from numbered_copies.copies import check_nesting, group_key, parse_copy_name
+from numbered_copies.copies import check_nesting, parse_copy_name, spelling_key
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -34,17 +33,17 @@ def check_destinations(reports: list[GroupReport]) -> None:
     reserved: set[tuple[Path, str]] = set()
     for report in reports:
         group = report.group
-        reserved.add((group.folder, _key(group.plain_name)))
+        reserved.add((group.folder, spelling_key(group.plain_name)))
         # A future plain name can itself be numbered, even when it doesn't exist yet.
         parsed = parse_copy_name(group.plain_name)
         if parsed is not None:
-            reserved.add((group.folder, _key(parsed[0])))
+            reserved.add((group.folder, spelling_key(parsed[0])))
     for group in selected:
         for copy in group.copies.values():
             if copy.number == 0:
                 continue
             target = copy.separate_path
-            key = (group.folder, _key(target.name))
+            key = (group.folder, spelling_key(target.name))
             if key in reserved or parse_copy_name(target.name) is not None:
                 raise OSError(f"conflicting destination: {target}")
             reserved.add(key)
@@ -69,11 +68,11 @@ def check_names(group: Group, *, renamed: int = 0) -> None:
     fileops.check_folders(group.folder)
     names = set(os.listdir(group.folder))
     expected: set[str] = set()
-    keys = {_key(group.plain_name)}
+    keys = {spelling_key(group.plain_name)}
     for number, copy in group.copies.items():
         target = copy.separate_path
-        keys.add(_key(copy.path.name))
-        keys.add(_key(target.name))
+        keys.add(spelling_key(copy.path.name))
+        keys.add(spelling_key(target.name))
         if number <= renamed:
             expected.add(target.name)
             continue
@@ -88,17 +87,12 @@ def check_names(group: Group, *, renamed: int = 0) -> None:
     for name in names - expected:
         parsed = parse_copy_name(name)
         path = group.folder / name
-        if _key(name) in keys:
+        if spelling_key(name) in keys:
             raise FileExistsError(f"conflicting name: {path}")
-        if parsed is None or _key(parsed[0]) not in keys:
+        if parsed is None or spelling_key(parsed[0]) not in keys:
             continue
         # A numbered folder cannot form a group. A link still occupies the name.
         if not S_ISDIR(path.lstat().st_mode) or path.is_junction():
             raise FileExistsError(f"conflicting numbered file: {path}")
     if renamed:
         check_nesting(group, names)
-
-
-def _key(name: str) -> str:
-    """Also reserve canonically equivalent spellings on normalizing filesystems."""
-    return normalize("NFC", group_key(name))
