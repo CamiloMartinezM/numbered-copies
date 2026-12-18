@@ -518,7 +518,6 @@ def _apply_groups(
     for planned in plan.selected:
         name = planned.report.group.relative_to(root)
         actions: list[dict[str, object]] = []
-        problem: str | None = None
         journal_failed = False
         try:
             outcome = _clean_group(
@@ -528,16 +527,11 @@ def _apply_groups(
                 journal=journal,
                 actions=actions,
             )
-        except _RecordError as error:
-            # The group ends where it is, and so does the run: nothing may change without a record.
-            problem = str(error)
-            journal_failed = True
-            status: Literal["skipped", "stopped"] = "stopped" if _has_moved(actions) else "skipped"
-            outcome = GroupOutcome(name, status, problem, actions)
-        except OSError as error:
-            # An unexpected file-system error is handled like any other problem in the group.
-            status = "stopped" if _has_moved(actions) else "skipped"
-            outcome = GroupOutcome(name, status, f"{type(error).__name__}: {error}", actions)
+        except (_RecordError, OSError) as error:
+            # A journal failure ends the run even when the group was skipped.
+            journal_failed = isinstance(error, _RecordError)
+            detail = str(error) if journal_failed else f"{type(error).__name__}: {error}"
+            outcome = GroupOutcome(name, _failure_status(actions), detail, actions)
         except BaseException as interrupt:
             recorded.append(asdict(GroupOutcome(name, "stopped", "interrupted", actions)))
             _save_interrupted_run(backup_dir, manifest, interrupt)
@@ -546,11 +540,14 @@ def _apply_groups(
         recorded.append(asdict(outcome))
         # The journal already holds the actions. Rewriting the whole plan and all earlier
         # outcomes after every group would make the bytes written grow quadratically.
-        ending = (
-            journal_failed or outcome.status == "stopped" or len(outcomes) == len(plan.selected)
-        )
+        problem = outcome.detail if journal_failed else None
         manifest_written = False
-        if len(outcomes) == 1 or ending:
+        if (
+            len(outcomes) == 1
+            or journal_failed
+            or outcome.status == "stopped"
+            or len(outcomes) == len(plan.selected)
+        ):
             try:
                 _write_manifest(backup_dir, manifest)
                 manifest_written = True
@@ -568,12 +565,9 @@ def _apply_groups(
                 f"At {name}, {problem}. No later group was touched. "
                 + _recovery_guidance(
                     backup_dir,
+                    outcomes,
                     journal_failed=journal_failed,
                     manifest_written=manifest_written,
-                    skipped=outcome.status == "skipped",
-                    has_backups=any(
-                        action["action"] == "backup" for o in outcomes for action in o.actions
-                    ),
                 ),
                 outcomes,
             )
@@ -679,51 +673,43 @@ def _save_interrupted_run(
 
 def _recovery_guidance(
     backup_dir: Path,
+    outcomes: list[GroupOutcome],
     *,
     journal_failed: bool,
     manifest_written: bool,
-    skipped: bool,
-    has_backups: bool,
 ) -> str:
     """Say what the backup folder holds when a record could not be written, by cause.
 
-    Backup rows can precede a skipped group's final check or failed first move.
-    Only a recorded move confirms that the cleanup removed a file.
+    Every nonempty action list starts with a verified backup, even for a skipped group.
 
     Args:
         backup_dir: The backup folder.
+        outcomes: All groups handled, ending with the one whose record failed.
         journal_failed: True when the journal could not be written, False when the manifest
             could not.
         manifest_written: Whether the manifest could be written after the group.
-        skipped: Whether the group ended before any successful move.
-        has_backups: Whether this or an earlier group made a backup, so that the ``files``
-            folder holds something.
 
     Returns:
         str: Sentences for the end of the message of `CleanupStoppedError`.
     """
     text = f"The backup folder is {backup_dir}. "
-    if has_backups:
+    if any(outcome.actions for outcome in outcomes):
         text += (
             "Look in files/ for verified backups, originals/ for moved files and the "
             "source folder for renames. "
         )
-    if journal_failed and manifest_written:
-        text += (
-            "manifest.json holds the plan and what was done, this group included; journal.jsonl "
-            "may be missing or lack its last lines. "
-        )
-    elif journal_failed:
-        text += (
-            "manifest.json holds the plan and an earlier snapshot. "
-            "journal.jsonl may be missing or lack its last lines. "
-        )
+    if manifest_written:
+        text += "manifest.json holds the plan and what was done, this group included; "
+    else:
+        text += "manifest.json holds the plan and an earlier snapshot. "
+    if journal_failed:
+        text += "journal.jsonl may be missing or lack its last lines. "
     else:
         text += (
-            "manifest.json holds the plan and an earlier snapshot. journal.jsonl lists the "
-            "backups, moves and renames of every group that got as far as its first move"
+            "journal.jsonl lists the backups, moves and renames of every group that got as "
+            "far as its first move"
         )
-        if skipped:
+        if outcomes[-1].status == "skipped":
             text += ". Cleanup skipped this group before moving any file. "
         else:
             text += ", this one included. "
@@ -980,9 +966,10 @@ def _clean_group(
         original = originals / copy.path.name
         if not matches(copy, hashes[copy.number]):
             detail = f"{copy.path.name} changed before its move"
-            if _has_moved(actions):
-                return GroupOutcome(name, "stopped", detail, actions)
-            return GroupOutcome(name, "skipped", f"{detail}; nothing moved", actions)
+            status = _failure_status(actions)
+            if status == "skipped":
+                detail += "; nothing moved"
+            return GroupOutcome(name, status, detail, actions)
         _check_group_folders(folders)
         journal.check()
         try:
@@ -1270,16 +1257,18 @@ def _copy_backup(source: Path, backup: Path) -> None:
         os.fsync(destination.fileno())
 
 
-def _has_moved(actions: list[dict[str, object]]) -> bool:
-    """A problem after the first move or in-place rename stops the run.
+def _failure_status(actions: list[dict[str, object]]) -> Literal["skipped", "stopped"]:
+    """Classify a failure by whether a source file has moved or changed names.
 
     Args:
-        actions: The group's actions so far.
+        actions: The group's verified backups followed by any moves and renames.
 
     Returns:
-        bool: Whether a source file has moved or changed names.
+        "skipped" before the first move or rename and "stopped" after it.
     """
-    return any(action["action"] != "backup" for action in actions)
+    if actions and actions[-1]["action"] != "backup":
+        return "stopped"
+    return "skipped"
 
 
 def matches(copy: CopyFile, sha256: str | None, *, path: Path | None = None) -> bool:
