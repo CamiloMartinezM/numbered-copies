@@ -722,7 +722,7 @@ def test_check_json_lists_lone_files_with_the_paths_of_the_other_path_lists(
 
 
 def test_clean_leaves_lone_numbered_files_alone(root: Path, tmp_path: Path) -> None:
-    """`clean --apply` cleans groups and never renames or deletes a lone numbered file."""
+    """`clean --apply` cleans groups and never renames or moves a lone numbered file."""
     _ladder(root, "a.md", ["a\n", "a\nb\n"])
     lone = root / "notes (1).md"
     lone.write_text("x", encoding="utf-8")
@@ -1230,6 +1230,8 @@ def test_clean_apply_requires_confirmation_or_yes(
     declined = _run("clean", root, "--apply", "--backup-dir", tmp_path / "bk1")
     assert declined == 1
     assert len(questions) == 1
+    assert "files/" in str(questions[0])
+    assert "originals/" in str(questions[0])
     assert all(p.exists() for p in paths)
 
     accepted = _run("clean", root, "--apply", "--yes", "--backup-dir", tmp_path / "bk2")
@@ -1537,10 +1539,10 @@ def test_clean_exits_2_when_another_run_takes_the_backup_folder_first(
 @pytest.mark.parametrize(
     ("owner", "function", "broken", "named"),
     [
-        (os, "remove", "manifest.json.tmp", "manifest"),
+        (cleanup, "_rename_without_replacing", "manifest.json.tmp", "manifest"),
         (cleanup, "_copy_backup", "journal.jsonl", "journal"),
     ],
-    ids=["manifest after a deletion", "journal before a deletion"],
+    ids=["manifest after a move", "journal before a move"],
 )
 def test_clean_exits_3_when_its_records_cannot_be_written(
     root: Path,
@@ -1582,37 +1584,38 @@ def test_clean_prints_what_an_interrupt_left_and_exits_130(
     *,
     manifest_broken: bool,
 ) -> None:
-    """Ctrl+C after a deletion ends `clean` with exit 130, the backup folder, and the note.
+    """Ctrl+C after a move ends `clean` with exit 130, the backup folder, and the note.
 
     The command catches the interrupt itself, because cyclopts would turn it into a bare exit 130
     and the note about a manifest that could not be rewritten would never be seen.
 
     Args:
-        root: Source where one deletion succeeds.
+        root: Source where one move succeeds.
         tmp_path: Parent of the backup.
-        monkeypatch: Interrupts the cleanup after a real deletion.
+        monkeypatch: Interrupts the cleanup after a real move.
         capsys: Captures the diagnostic.
         manifest_broken: Also block the final manifest rewrite to exercise the attached note.
     """
     _ladder(root, "a.md", ["a\n", "a\nb\n"])
     backup = tmp_path / "bk"
-    real_remove = os.remove
+    rename = cleanup._rename_without_replacing
 
-    def remove_then_interrupt(path: str | os.PathLike[str]) -> None:
-        """Delete for real, break the manifest if the test says so, and interrupt like Ctrl+C.
+    def move_then_interrupt(source: Path, target: Path) -> None:
+        """Move for real, break the manifest if requested, and interrupt like Ctrl+C.
 
         Args:
-            path: File to delete.
+            source: File to move.
+            target: Its new name.
 
         Raises:
             KeyboardInterrupt: Always.
         """
-        real_remove(path)
+        rename(source, target)
         if manifest_broken:
             (backup / "manifest.json.tmp").mkdir()
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(os, "remove", remove_then_interrupt)
+    monkeypatch.setattr(cleanup, "_rename_without_replacing", move_then_interrupt)
 
     code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
 
@@ -1704,7 +1707,10 @@ def test_clean_help_names_the_default_backup_folder(
 ) -> None:
     """The help renderer must preserve both placeholders in the default path."""
     app(["clean", "--help"], result_action="return_value", exit_on_error=False)
-    assert "~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>" in capsys.readouterr().out
+    help_text = capsys.readouterr().out
+    assert "~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>" in help_text
+    assert "same filesystem" in help_text
+    assert "originals/" in help_text
 
 
 def test_demo_stops_on_unexpected_exit_codes_and_includes_stderr(tmp_path: Path) -> None:

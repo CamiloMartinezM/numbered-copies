@@ -49,7 +49,7 @@ CLI_BOOTSTRAP = (
 )
 
 INTRO = "\\section{Introduction}\nSync clients can leave several versions of one file.\n"
-METHODS = "\\section{Methods}\nEvery copy is compared before anything is deleted.\n"
+METHODS = "\\section{Methods}\nEvery copy is compared before any file is moved.\n"
 AGENDA = [f"- Agenda item {number}: who does what, and by when\n" for number in range(1, 41)]
 # The demo folder in the order the file list shows it: name, content, modification time.
 FILES = [
@@ -550,7 +550,7 @@ def timeline(
         2600,
         move_ms=600,
         marks=(Mark(verdict, "red"),),
-        caption="Red means: look before deleting. check only reads the files.",
+        caption="Review flagged groups before cleanup. check only reads the files.",
     )
 
     yield from _typing(CLEAN_COMMAND, "clean leaves the flagged group out with --skip-flagged")
@@ -566,7 +566,7 @@ def timeline(
         move_ms=720,
         marks=(Mark(plan, "green"),),
         caption="It keeps the highest copy of each clear group\n"
-        "under the plain name and deletes the rest",
+        "under the plain name and moves the rest to originals/",
     )
     done_row, _column = clean.find("groups cleaned")
     _row, backups_end = clean.find(SHOWN_BACKUPS, done_row)

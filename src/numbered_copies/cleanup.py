@@ -1,18 +1,10 @@
-"""Plan and apply a cleanup: keep each group's highest-numbered copy under the plain name.
+"""Keep each group's highest-numbered copy under the plain name.
 
-Every file the cleanup removes is first copied into the ``files`` folder of a backup folder
-outside the scanned folder, keeping its path relative to the scanned folder, and every action is
-recorded in the backup folder's ``manifest.json``. The first manifest, written before any group is
-touched, holds the plan: every copy of every planned group with its size, time and hash, which are
-deleted, which is kept, and the plain name. A ``journal.jsonl`` beside the manifest gets each
-group's verified backups before the group's first deletion, and each deletion and rename right
-after it happens, so a run that ends abruptly still leaves a record of where the backup of every
-deleted file is. The manifest, the journal and the manifest's temporary file stay at the top of
-the backup folder, where no scanned file's name can reach them. A run reserves its backup folder
-before it writes anything into it, so two runs never share one. Each file is checked against the
-size, time, and SHA-256 that `check` recorded right before it is touched, so a sync client that
-edits or renumbers files during the run makes the cleanup skip the group, or stop the run once a
-file of it was deleted, instead of deleting the wrong file.
+Before changing a group, save verified snapshots of all its copies under ``files``.
+Move each older original to ``originals`` with a no-replace rename. Even a write through
+an open handle after the move then has a name, separate from the verified snapshot.
+The initial manifest maps out the run. The journal records verified backups before
+the first move and each move and rename as it happens.
 """
 
 from __future__ import annotations
@@ -27,15 +19,19 @@ import sys
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Literal
 
 from numbered_copies import __version__
 from numbered_copies.copies import group_key, parse_copy_name
 from numbered_copies.rules import Status
 
+if sys.platform == "win32":
+    import msvcrt
+
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import BinaryIO
 
     from numbered_copies.copies import CopyFile
     from numbered_copies.rules import FolderReport, GroupReport
@@ -54,9 +50,9 @@ __all__ = [
 
 _HASH_CHUNK = 1024 * 1024
 
-# The backups live in this folder of the backup folder, apart from the manifest and its
-# temporary file, so no scanned file's name can collide with them.
+# Keep snapshots and originals apart from each other and the records at the top level.
 _BACKUP_FILES = "files"
+_ORIGINALS = "originals"
 
 # The manifest at the top of the backup folder. A run also reserves the folder by creating it.
 _MANIFEST = "manifest.json"
@@ -64,7 +60,8 @@ _MANIFEST = "manifest.json"
 # The journal beside the manifest: one JSON object per line, appended and flushed as the run goes.
 _JOURNAL = "journal.jsonl"
 
-# Win32 values for the probe in `_windows_delete_error`.
+# Win32 values for the delete access probe and opening files without following links.
+_GENERIC_READ = 0x8000_0000
 _DELETE = 0x0001_0000
 _FILE_SHARE_ALL = 0x7  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
 _OPEN_EXISTING = 3
@@ -83,13 +80,13 @@ class PlannedGroup:
 
     Attributes:
         report: The group's check report; its contents hold the hashes to verify against.
-        delete: Copies to back up and delete, from the highest number down to the plain file.
+        move: Older originals, from the highest number down to the plain file.
         keep: The kept copy, `(max)`.
         target: The plain file's path, which the kept copy takes.
     """
 
     report: GroupReport
-    delete: list[CopyFile]
+    move: list[CopyFile]
     keep: CopyFile
     target: Path
 
@@ -100,19 +97,12 @@ class GroupOutcome:
 
     Attributes:
         group: The group's relative path.
-        status: ``"done"``; ``"skipped"`` when anything goes wrong before the group's first
-            deletion (a file changed after the check or after its backup, or cannot be deleted
-            or renamed, or something other than the group's own plain file holds the plain
-            name, or a backup fails or differs, or a file of the group's name that the check did
-            not see appears), so no file of the group was deleted and the run continues; or
-            ``"stopped"`` when something goes wrong after the first deletion (a file of the
-            group's name besides the plain file, which holds the kept copy, is left once the
-            kept copy is renamed), which also ends the run. A journal that cannot be written
-            gives ``"skipped"`` or ``"stopped"`` the same way, and ends the run too, by
-            `CleanupStoppedError`.
+        status: ``"done"`` on success, ``"skipped"`` if a problem prevented the first move,
+            or ``"stopped"`` for a problem after a move. A journal failure ends the run
+            even when the group was skipped.
         detail: A short explanation.
-        actions: The backups, deletions, and renames performed, as recorded in the manifest and
-            the journal. A skipped group keeps the backups it had made.
+        actions: Backups, moves and renames performed, including any verified backups
+            of a skipped group.
     """
 
     group: str
@@ -151,7 +141,7 @@ class _RecordError(Exception):
 def plan_cleanup(
     report: FolderReport, *, skip_flagged: bool, include_warned: bool = False
 ) -> tuple[list[PlannedGroup], list[GroupReport]]:
-    """Decide which groups to clean and in which order to delete their copies.
+    """Decide which groups to clean and in which order to move their copies.
 
     Clear groups and accepted groups are always planned, except an accepted group inside a
     numbered folder; warned groups are planned only on request (`needs_include_warned`).
@@ -179,10 +169,10 @@ def plan_cleanup(
         if needs_include_warned(group_report) and not include_warned:
             continue
         group = group_report.group
-        delete = [
+        move = [
             copy for number, copy in reversed(group.copies.items()) if number != group.max_number
         ]
-        planned.append(PlannedGroup(group_report, delete, group.kept, group.plain_path))
+        planned.append(PlannedGroup(group_report, move, group.kept, group.plain_path))
     return planned, flagged
 
 
@@ -250,9 +240,8 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
             and when it is missing, the nearest folder above it that exists must be a folder.
 
     Raises:
-        CleanupRefusedError: If `backup_dir` overlaps `root`, is an existing file, lies below
-            an existing file, or holds files already, or if a file-system error stops the
-            check from looking at it, as a folder without permissions does.
+        CleanupRefusedError: If `backup_dir` overlaps `root`, is on another filesystem,
+            is or lies below a file, holds files already or cannot be examined.
     """
     try:
         root_abs, backup_abs = root.resolve(), backup_dir.resolve()
@@ -262,7 +251,8 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
             if not _exists(path, follow_links=False):
                 continue
             # A dangling link occupies the name even though its target is missing.
-            if not S_ISDIR(path.stat().st_mode):
+            location = path.stat()
+            if not S_ISDIR(location.st_mode):
                 if path == backup_dir:
                     raise CleanupRefusedError(
                         f"The backup folder must be a folder, not a file: {backup_dir}"
@@ -270,6 +260,10 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
                 raise CleanupRefusedError(
                     f"The backup folder cannot be created below a file: {backup_dir} "
                     f"(the file is {path})"
+                )
+            if location.st_dev != root_abs.stat().st_dev:
+                raise CleanupRefusedError(
+                    f"Choose a backup folder on the same filesystem as {root}: {backup_dir}"
                 )
             break
         if _exists(backup_dir) and any(backup_dir.iterdir()):
@@ -285,40 +279,30 @@ def apply_cleanup(
     backup_dir: Path,
     on_group: Callable[[GroupOutcome], None] | None = None,
 ) -> list[GroupOutcome]:
-    """Clean the planned groups one by one, backing up every copy before anything is deleted.
+    """Clean the planned groups one by one, backing up every copy before moving any.
 
-    For each group: verify every copy against the check, that the group's files can be
-    deleted and renamed (a writable folder on POSIX; on Windows, files that are not read-only
-    and not held open by another program), and that nothing but the group's own plain file
-    holds the plain name the kept copy will take (a folder or a link does), back up every copy
-    (the kept one too) and verify the backups, verify every copy again and that the folder holds
-    no other file of the group's name than the ones the check saw, delete the others from the
-    highest number down (verifying each right before deleting it), give the kept copy the plain
-    name (without replacing anything that took the name since), and verify the result: the plain
-    name holds the kept copy and is the only file of the group's name left. Any problem before
-    the first deletion, a file-system error included, skips the group and the run continues; any
-    problem after it stops the run.
-    The manifest starts with the whole plan. The first outcome is saved immediately to catch
-    write failures early. At the end of the run, including an early stop, the manifest lists
-    every outcome so far. Between snapshots, follow ``journal.jsonl`` in the backup folder.
-    Before a group's first deletion its backups are flushed to disk and recorded there, and
-    every deletion and rename is recorded there right after it happens, before anything else is
-    changed, so the records show where the backup of every deleted file is even when the run
-    ends abruptly. A manifest or journal that cannot be written ends the run. An interruption
+    Check the group again after flushing its verified backups and their journal entries.
+    Move older originals from the highest number down, verifying each before and after
+    the move. Find the kept copy by hash and give it the plain name. Every move and
+    rename refuses to replace an existing entry. A problem before the first move skips
+    the group. A problem after it stops the run.
+
+    The initial manifest lists the source and destination paths. The journal records each
+    successful move and rename before verification. Save outcomes after the first group
+    and when the run ends. A manifest or journal failure ends the run. An interruption
     such as Ctrl+C is recorded and then re-raised.
 
     The backup folder is reserved for this run before anything is written into it: a missing
     folder is created exclusively, and a folder that exists is claimed by creating its
     ``manifest.json`` exclusively. A run that loses either race to another run is refused. So
     is a run whose backup folder cannot be created or claimed, or whose first manifest cannot
-    be written: nothing has been copied or deleted at that point.
+    be written: nothing has been copied or moved at that point.
 
     Args:
         plan: Groups from `plan_cleanup`.
         root: The scanned folder; backups keep paths relative to it.
-        backup_dir: Empty or missing folder outside `root` for backups and the manifest. The
-            backups go to its ``files`` folder, and the manifest to its top. No other run may
-            use it.
+        backup_dir: Empty or missing folder outside `root` on the same filesystem, for
+            the snapshots, originals and records. No other run may use it.
         on_group: Called with each group's outcome, for progress output. The manifest may
             still show an earlier snapshot at this point.
 
@@ -351,16 +335,16 @@ def apply_cleanup(
         "root": str(root),
         "backup_dir": str(backup_dir),
         "started": datetime.now(tz=UTC).astimezone().isoformat(timespec="seconds"),
-        "plan": [_plan_entry(planned, root) for planned in plan],
+        "plan": [_plan_entry(planned, root, backup_dir) for planned in plan],
         "groups": recorded,
     }
     try:
         _write_manifest(backup_dir, manifest)
     except OSError as error:
-        # Nothing was copied or deleted yet, so the whole run is refused.
+        # Nothing was copied or moved yet, so the whole run is refused.
         raise CleanupRefusedError(
             f"The manifest cannot be written to the backup folder {backup_dir}: {error}. Nothing "
-            "was copied or deleted; remove what this run left in the backup folder before you "
+            "was copied or moved; remove what this run left in the backup folder before you "
             "try again."
         ) from error
     outcomes = []
@@ -375,13 +359,11 @@ def apply_cleanup(
             # The group ends where it is, and so does the run: nothing may change without a record.
             problem = str(error)
             journal_failed = True
-            status: Literal["skipped", "stopped"] = (
-                "stopped" if _has_deleted(actions) else "skipped"
-            )
+            status: Literal["skipped", "stopped"] = "stopped" if _has_moved(actions) else "skipped"
             outcome = GroupOutcome(name, status, problem, actions)
         except OSError as error:
             # An unexpected file-system error is handled like any other problem in the group.
-            status = "stopped" if _has_deleted(actions) else "skipped"
+            status = "stopped" if _has_moved(actions) else "skipped"
             outcome = GroupOutcome(name, status, f"{type(error).__name__}: {error}", actions)
         except BaseException as interrupt:
             recorded.append(asdict(GroupOutcome(name, "stopped", "interrupted", actions)))
@@ -455,23 +437,24 @@ def _recovery_guidance(
 ) -> str:
     """Say what the backup folder holds when a record could not be written, by cause.
 
-    Backup rows can precede a skipped group's final check or failed first deletion.
-    Only a recorded deletion confirms that the cleanup removed a file.
+    Backup rows can precede a skipped group's final check or failed first move.
+    Only a recorded move confirms that the cleanup removed a file.
 
     Args:
         backup_dir: The backup folder.
         journal_failed: True when the journal could not be written, False when the manifest
             could not.
         manifest_written: Whether the manifest could be written after the group.
-        skipped: Whether the group ended before any successful deletion.
+        skipped: Whether the group ended before any successful move.
         has_backups: Whether this or an earlier group made a backup, so that the ``files``
             folder holds something.
 
     Returns:
         str: Sentences for the end of the message of `CleanupStoppedError`.
     """
-    text = f"The backup folder is {backup_dir}"
-    text += "; its files folder holds the backups. " if has_backups else ". "
+    text = f"The backup folder is {backup_dir}. "
+    if has_backups:
+        text += "Look in files/ for verified backups and originals/ for moved files. "
     if journal_failed and manifest_written:
         text += (
             "manifest.json holds the plan and what was done, this group included; journal.jsonl "
@@ -485,10 +468,10 @@ def _recovery_guidance(
     else:
         text += (
             "manifest.json holds the plan and an earlier snapshot. journal.jsonl lists the "
-            "backups, deletions and renames of every group that got as far as its first deletion"
+            "backups, moves and renames of every group that got as far as its first move"
         )
         if skipped:
-            text += ". This group was skipped, so nothing of it was deleted. "
+            text += ". Cleanup skipped this group before moving any file. "
         else:
             text += ", this one included. "
     return (
@@ -575,33 +558,37 @@ def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
         ) from error
 
 
-def _plan_entry(planned: PlannedGroup, root: Path) -> dict[str, object]:
+def _plan_entry(planned: PlannedGroup, root: Path, backup_dir: Path) -> dict[str, object]:
     """Describe what the cleanup will do to one group, for the manifest.
 
     Args:
         planned: The group's plan.
-        root: The scanned folder, for the group's relative path.
+        root: The scanned folder.
+        backup_dir: Folder for this run's snapshots, originals and records.
 
     Returns:
-        dict[str, object]: The group's relative path; every copy with its number, path, size,
-            modification time in nanoseconds, and SHA-256 as the check recorded them; the paths
-            to delete, from the highest number down; the path of the kept copy; and the path
-            the kept copy will take, the plain name.
+        dict[str, object]: Each copy with its scanned metadata, hash and backup path,
+            the moves in order, and the kept copy and its new name.
     """
     group = planned.report.group
+    files, originals = _backup_folders(backup_dir, root, group.folder)
     return {
         "group": group.relative_to(root),
         "copies": [
             {
                 "number": number,
                 "path": str(copy.path),
+                "backup": str(files / copy.path.name),
                 "size": copy.size,
                 "mtime_ns": copy.mtime_ns,
                 "sha256": planned.report.contents[number].sha256,
             }
             for number, copy in group.copies.items()
         ],
-        "delete": [str(copy.path) for copy in planned.delete],
+        "move": [
+            {"from": str(copy.path), "to": str(originals / copy.path.name)}
+            for copy in planned.move
+        ],
         "keep": str(planned.keep.path),
         "target": str(planned.target),
     }
@@ -610,7 +597,7 @@ def _plan_entry(planned: PlannedGroup, root: Path) -> dict[str, object]:
 def _clean_group(
     planned: PlannedGroup, *, root: Path, backup_dir: Path, actions: list[dict[str, object]]
 ) -> GroupOutcome:
-    """Back up, delete, rename, and verify one group.
+    """Back up, move, rename, and verify one group.
 
     Args:
         planned: The group's plan.
@@ -620,15 +607,15 @@ def _clean_group(
 
     Returns:
         GroupOutcome: ``"done"``; ``"skipped"`` when a problem is found before the first
-            deletion, so no file of the group was deleted; or ``"stopped"`` when one is found
+            move, so no file of the group was moved; or ``"stopped"`` when one is found
             after it.
 
     Raises:
-        OSError: If copying, deleting, or renaming fails in a way not handled here; the
-            caller records it as ``"skipped"`` before the first deletion and as ``"stopped"``
+        OSError: If copying, moving, or renaming fails in a way not handled here; the
+            caller records it as ``"skipped"`` before the first move and as ``"stopped"``
             after it.
         _RecordError: If the journal cannot be written; the caller ends the run, with the group
-            ``"skipped"`` before the first deletion and ``"stopped"`` after it.
+            ``"skipped"`` before the first move and ``"stopped"`` after it.
     """
     group = planned.report.group
     name = group.relative_to(root)
@@ -641,26 +628,30 @@ def _clean_group(
         if not _matches(copy, hashes[number]):
             label = "plain file" if number == 0 else f"({number})"
             return GroupOutcome(name, "skipped", f"{label} changed after the check; untouched")
-    blocker = _deletion_blocker(planned) or _plain_name_holder(planned)
+    blocker = _move_blocker(planned) or _plain_name_holder(planned)
     if blocker is not None:
         return GroupOutcome(name, "skipped", f"{blocker}; untouched")
 
+    # A group can be on a mount below the scanned root.
+    if group.folder.stat().st_dev != backup_dir.stat().st_dev:
+        return GroupOutcome(name, "skipped", "backup is on a different filesystem", actions)
+
     # 2. Back up every copy, the kept one first, flush each backup to disk, and verify it after the
     # flush, so that nothing done to the file can change a backup unnoticed.
-    backups = []
-    for copy in [planned.keep, *planned.delete]:
-        backup = _backup_path(backup_dir, root, copy.path)
-        backup.parent.mkdir(parents=True, exist_ok=True)
+    files, originals = _backup_folders(backup_dir, root, group.folder)
+    files.mkdir(parents=True, exist_ok=True)
+    originals.mkdir(parents=True, exist_ok=True)
+    for copy in [planned.keep, *planned.move]:
+        backup = files / copy.path.name
         try:
             _copy_backup(copy.path, backup)
         except FileExistsError:
-            detail = f"backup name already taken: {backup}; nothing deleted"
+            detail = f"backup name already taken: {backup}; nothing moved"
             return GroupOutcome(name, "skipped", detail, actions)
         _fsync_file(backup)
         if _sha256(backup) != hashes[copy.number]:
-            detail = f"backup of {copy.path.name} differs; nothing deleted"
+            detail = f"backup of {copy.path.name} differs; nothing moved"
             return GroupOutcome(name, "skipped", detail, actions)
-        backups.append(backup)
         actions.append(
             {
                 "action": "backup",
@@ -674,7 +665,7 @@ def _clean_group(
 
     # Finish all preparatory I/O before the final group check. A sync client can edit a
     # copy or add a new one while the directories and the journal are being flushed.
-    _flush_backup_folders(backup_dir, backups)
+    _flush_backup_folders(backup_dir, files, originals)
     _append_journal(backup_dir, name, actions)
 
     # 3. Every copy, the kept one too, must still be what the check saw, now that it is backed up,
@@ -682,45 +673,84 @@ def _clean_group(
     # client added since the check.
     for number, copy in group.copies.items():
         if not _matches(copy, hashes[number]):
-            detail = f"{copy.path.name} changed after its backup; nothing deleted"
+            detail = f"{copy.path.name} changed after its backup; nothing moved"
             return GroupOutcome(name, "skipped", detail, actions)
     unseen = _other_group_files(planned, {copy.path.name for copy in group.copies.values()})
     if unseen:
-        detail = f"{', '.join(unseen)} appeared after the check; nothing deleted"
+        detail = f"{', '.join(unseen)} appeared after the check; nothing moved"
         return GroupOutcome(name, "skipped", detail, actions)
 
-    # 4. Delete from the highest number down, verifying each copy again just before removal.
-    for copy in planned.delete:
+    # 4. Move the actual originals, even when they match. An editor may still hold one open.
+    for copy in planned.move:
+        original = originals / copy.path.name
         if not _matches(copy, hashes[copy.number]):
-            detail = f"{copy.path.name} changed before its deletion"
-            if _has_deleted(actions):
+            detail = f"{copy.path.name} changed before its move"
+            if _has_moved(actions):
                 return GroupOutcome(name, "stopped", detail, actions)
-            return GroupOutcome(name, "skipped", f"{detail}; nothing deleted", actions)
-        os.remove(copy.path)
+            return GroupOutcome(name, "skipped", f"{detail}; nothing moved", actions)
+        try:
+            _rename_without_replacing(copy.path, original)
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            raise OSError(
+                errno.EXDEV, "Choose a backup folder on the same filesystem", str(copy.path)
+            ) from error
         _record(
             backup_dir,
             name,
             actions,
-            {"action": "delete", "path": str(copy.path), "sha256": hashes[copy.number]},
+            {"action": "move", "from": str(copy.path), "to": str(original)},
         )
+        _fsync_folder(originals)
+        _fsync_folder(group.folder)
+        if not _matches(copy, hashes[copy.number], path=original):
+            detail = (
+                f"{copy.path.name} changed during the move. Compare {original} with the verified "
+                f"backup at {files / copy.path.name} before restoring."
+            )
+            return GroupOutcome(name, "stopped", detail, actions)
+        # A client may have renumbered the kept copy into the vacated slot.
+        if (
+            _exists(copy.path, follow_links=False)
+            and _find_by_hash(planned, kept_sha) != copy.path
+        ):
+            return GroupOutcome(name, "stopped", f"{copy.path.name} reappeared", actions)
 
-    # 5. Give the kept copy the plain name, wherever a sync client may have moved it.
+    return _finish_group(planned, name, kept_sha, backup_dir, actions)
+
+
+def _finish_group(
+    planned: PlannedGroup,
+    name: str,
+    kept_sha: str | None,
+    backup_dir: Path,
+    actions: list[dict[str, object]],
+) -> GroupOutcome:
+    """Find the kept copy, give it the plain name and verify the final group.
+
+    Args:
+        planned: The group whose older originals have all moved.
+        name: Group path relative to the scanned folder.
+        kept_sha: Hash of the kept copy at check time.
+        backup_dir: Run folder containing the journal.
+        actions: Completed actions, including any rename recorded here.
+
+    Returns:
+        GroupOutcome: Done if only the verified plain file remains, stopped otherwise.
+
+    Raises:
+        OSError: If the folder or the resulting plain file cannot be verified or flushed.
+        _RecordError: If the rename cannot be recorded.
+    """
     found = _find_by_hash(planned, kept_sha)
     if found is None:
         return GroupOutcome(name, "stopped", "the kept copy is no longer found", actions)
     if found == planned.target:
-        _record(
-            backup_dir,
-            name,
-            actions,
-            {
-                "action": "renamed by sync client",
-                "from": str(planned.keep.path),
-                "to": str(found),
-                "sha256": kept_sha,
-            },
-        )
+        source = planned.keep.path
+        action = "renamed by sync client"
     else:
+        source = found
         # A link counts as taken, even one whose target is gone. The rename itself refuses a name
         # that is taken in the meantime, because `os.rename` would replace it on Linux and macOS.
         if _exists(planned.target, follow_links=False):
@@ -741,15 +771,14 @@ def _clean_group(
                     name, "stopped", f"renaming failed: {type(error).__name__}: {error}", actions
                 )
             action = "renamed by sync client"
-        _record(
-            backup_dir,
-            name,
-            actions,
-            {"action": action, "from": str(found), "to": str(planned.target), "sha256": kept_sha},
-        )
+    _record(
+        backup_dir,
+        name,
+        actions,
+        {"action": action, "from": str(source), "to": str(planned.target), "sha256": kept_sha},
+    )
+    _fsync_folder(planned.target.parent)
 
-    # 6. The plain name must now hold the kept copy and be the only file of the group's name, so a
-    # copy that arrived during the cleanup is not left beside it under a "done".
     if _sha256(planned.target) != kept_sha:
         return GroupOutcome(
             name, "stopped", "the plain file does not match the kept copy", actions
@@ -809,23 +838,29 @@ def _append_journal(backup_dir: Path, group: str, actions: list[dict[str, object
         raise _RecordError(f"the journal cannot be written: {error}") from error
 
 
-def _flush_backup_folders(backup_dir: Path, backups: list[Path]) -> None:
-    """Flush the folders that hold a group's backups to disk, so that the new names last.
+def _backup_folders(backup_dir: Path, root: Path, folder: Path) -> tuple[Path, Path]:
+    """Mirror the group's folder under both snapshot and original trees."""
+    relative = folder.relative_to(root)
+    return backup_dir / _BACKUP_FILES / relative, backup_dir / _ORIGINALS / relative
 
-    The backup files were flushed one by one as they were made, by `_fsync_file`.
+
+def _flush_backup_folders(backup_dir: Path, files: Path, originals: Path) -> None:
+    """Flush the group's two folder trees from the bottom up, including the backup folder.
 
     Args:
-        backup_dir: The backup folder; the flushed folders are the ones from each backup up to it.
-        backups: The backup files of one group.
+        backup_dir: The run's backup folder.
+        files: The group's verified snapshots live here.
+        originals: The older originals will move here.
+
+    Raises:
+        OSError: If a supported directory flush fails.
     """
-    folders = {
-        folder
-        for backup in backups
-        for folder in backup.parents
-        if folder.is_relative_to(backup_dir)
-    }
-    for folder in sorted(folders, key=lambda path: len(path.parts), reverse=True):
-        _fsync_folder(folder)
+    for tree in (files, originals):
+        folder = tree
+        while folder != backup_dir:
+            _fsync_folder(folder)
+            folder = folder.parent
+    _fsync_folder(backup_dir)
 
 
 def _fsync_file(path: Path) -> None:
@@ -885,69 +920,59 @@ def _copy_backup(source: Path, backup: Path) -> None:
         FileExistsError: If any entry already holds the backup name.
         OSError: If the file or its metadata cannot be copied.
     """
-    with source.open("rb") as original, backup.open("xb") as destination:
+    with _open_regular_file(source) as original, backup.open("xb") as destination:
         shutil.copyfileobj(original, destination)
     shutil.copystat(source, backup)
 
 
-def _backup_path(backup_dir: Path, root: Path, path: Path) -> Path:
-    """Return where the backup of a scanned file goes.
-
-    Backups sit under ``files`` in the backup folder and keep their paths relative to the scanned
-    folder, so a scanned name such as ``manifest.json`` never reaches the manifest, which stays at
-    the top of the backup folder.
-
-    Args:
-        backup_dir: The backup folder.
-        root: The scanned folder.
-        path: The scanned file to back up.
-
-    Returns:
-        Path: ``<backup_dir>/files/<path relative to root>``.
-    """
-    return backup_dir / _BACKUP_FILES / path.relative_to(root)
-
-
-def _has_deleted(actions: list[dict[str, object]]) -> bool:
-    """Return True once a group has deleted a file; a problem after that stops the run.
+def _has_moved(actions: list[dict[str, object]]) -> bool:
+    """Return True once a group has moved a file; a problem after that stops the run.
 
     Args:
         actions: The group's actions so far.
 
     Returns:
-        bool: Whether `actions` holds a deletion.
+        bool: Whether `actions` holds a move.
     """
-    return any(action["action"] == "delete" for action in actions)
+    return any(action["action"] == "move" for action in actions)
 
 
-def _matches(copy: CopyFile, sha256: str | None) -> bool:
+def _matches(copy: CopyFile, sha256: str | None, *, path: Path | None = None) -> bool:
     """Return True if the copy's file has the size, modification time, and hash the check recorded.
 
     Args:
         copy: The copy as scanned: its path, size, and modification time.
         sha256: The hash recorded by the check.
+        path: The retained original after a move. Defaults to the scanned path.
 
     Returns:
-        bool: False when the file is missing or differs in any of the three.
+        bool: False for a missing or non-regular file or a difference in any of the three.
+
+    Raises:
+        OSError: If checking the entry or reading the file fails for another reason.
     """
+    path = path or copy.path
     try:
-        stat = os.stat(copy.path)
+        info = path.lstat()
+        return (
+            S_ISREG(info.st_mode)
+            and info.st_size == copy.size
+            and info.st_mtime_ns == copy.mtime_ns
+            and _sha256(path) == sha256
+        )
     except FileNotFoundError:
         return False
-    if stat.st_size != copy.size or stat.st_mtime_ns != copy.mtime_ns:
-        return False
-    return _sha256(copy.path) == sha256
 
 
-def _deletion_blocker(planned: PlannedGroup) -> str | None:
-    """Say why the group's files cannot be deleted and renamed, before anything is touched.
+def _move_blocker(planned: PlannedGroup) -> str | None:
+    """Say why the group's files cannot be moved and renamed, before anything is touched.
 
-    On POSIX, deleting and renaming a file need write and search permission on its folder, not
+    On POSIX, moving and renaming a file need write and search permission on its folder, not
     on the file, so only the group's folder is checked. On Windows, the folder does not
-    matter, but every file the group will delete or rename, the kept copy included, must not
+    matter, but every file the group will move or rename, the kept copy included, must not
     be read-only and must be openable with delete access, which a file that another program
     holds open without sharing delete access is not. The check is made once, so a file that is
-    locked after it still fails at its deletion: the group is skipped if nothing was deleted
+    locked after it still fails at its move: the group is skipped if nothing was moved
     yet, and the run stops otherwise.
 
     Args:
@@ -961,15 +986,17 @@ def _deletion_blocker(planned: PlannedGroup) -> str | None:
         if os.access(folder, os.W_OK | os.X_OK):
             return None
         return "its folder is not writable"
-    for copy in [planned.keep, *planned.delete]:
+    for copy in [planned.keep, *planned.move]:
         name = copy.path.name
         if not os.access(copy.path, os.W_OK):
             return f"{name} is read-only"
-        error = _windows_delete_error(copy.path)
-        if error == _ERROR_SHARING_VIOLATION:
-            return f"{name} is in use by another program"
-        if error is not None:
-            return f"{name} cannot be deleted or renamed: {ctypes.FormatError(error).strip()}"
+        try:
+            handle = _windows_open(copy.path, _DELETE)
+        except OSError as error:
+            if error.winerror == _ERROR_SHARING_VIOLATION:
+                return f"{name} is in use by another program"
+            return f"{name} cannot be moved or renamed: {error}"
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
     return None
 
 
@@ -977,9 +1004,9 @@ def _plain_name_holder(planned: PlannedGroup) -> str | None:
     """Say what holds the plain name the kept copy will take, before anything is touched.
 
     A group with a plain file has nothing to check: the plain name is that file, which the
-    caller verified and which the cleanup deletes before the rename. A group without one needs
+    caller verified and which the cleanup moves before the rename. A group without one needs
     the name to be free. A folder, a link (a dangling one too) or any other entry there would
-    only stop the run at the rename, after the other copies are deleted. The name is looked at
+    only stop the run at the rename, after the other copies are moved. The name is looked at
     without following links, so a link counts as taken whatever it points to, and an error
     other than "missing" is not read as "free".
 
@@ -1008,25 +1035,22 @@ def _plain_name_holder(planned: PlannedGroup) -> str | None:
     return f"the plain name {target.name} is taken by {kind}"
 
 
-def _windows_delete_error(path: Path) -> int | None:
-    """Open a file with delete access, as deleting or renaming it does, and close it at once.
-
-    The handle asks for DELETE access only and allows every kind of sharing, so the probe never
-    disturbs another program. It fails when another program holds the file open without
-    sharing delete access, which Python's own `open` does. It cannot see the read-only
-    attribute: the open works, and only the deletion fails. The reparse-point flag makes a
-    link or a sync client's placeholder the thing that is probed, not its target, as in
-    `os.remove`, and keeps the probe from downloading the file.
+def _windows_open(path: Path, access: int) -> int:
+    """Open the entry itself, sharing all access, for a delete access probe or a read.
 
     Args:
-        path: The file to probe.
+        path: The file to open.
+        access: DELETE to check for a lock, or GENERIC_READ to verify the contents.
 
     Returns:
-        int | None: None when the file opened, or the Windows error code of the failure.
-            Always None off Windows.
+        int: A Windows handle that the caller must close.
+
+    Raises:
+        OSError: If the entry cannot be opened with the requested access.
+        NotImplementedError: If called outside Windows.
     """
     if sys.platform != "win32":
-        return None
+        raise NotImplementedError("Windows file handles require Windows")
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateFileW.argtypes = [
         ctypes.c_wchar_p,  # file name
@@ -1038,10 +1062,9 @@ def _windows_delete_error(path: Path) -> int | None:
         ctypes.c_void_p,  # template file
     ]
     kernel32.CreateFileW.restype = ctypes.c_void_p
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     handle = kernel32.CreateFileW(
         str(path),
-        _DELETE,
+        access,
         _FILE_SHARE_ALL,
         None,
         _OPEN_EXISTING,
@@ -1049,23 +1072,57 @@ def _windows_delete_error(path: Path) -> int | None:
         None,
     )
     if handle == ctypes.c_void_p(-1).value:  # INVALID_HANDLE_VALUE
-        return ctypes.get_last_error()
-    kernel32.CloseHandle(handle)
-    return None
+        raise ctypes.WinError(ctypes.get_last_error())
+    return int(handle)
+
+
+def _open_regular_file(path: Path) -> BinaryIO:
+    """Open only a regular file, even if another entry takes its place before the open.
+
+    Do not follow a link at the final name. On POSIX, a FIFO swapped in after lstat
+    must not block the open before we can check the descriptor.
+
+    Args:
+        path: File to copy or verify.
+
+    Returns:
+        BinaryIO: The open file.
+
+    Raises:
+        OSError: If the file cannot be opened or is no longer a regular file.
+    """
+    if not S_ISREG(path.lstat().st_mode):
+        raise OSError(errno.EINVAL, "expected a regular file", str(path))
+    if sys.platform == "win32":
+        handle = _windows_open(path, _GENERIC_READ)
+        try:
+            descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except OSError:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+            raise
+    else:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(errno.EINVAL, "expected a regular file", str(path))
+        return os.fdopen(descriptor, "rb")
+    except OSError:
+        os.close(descriptor)
+        raise
 
 
 def _rename_without_replacing(source: Path, target: Path) -> None:
-    """Move the kept copy only if the system can reserve the plain name atomically.
+    """Move a file only if the system can reserve the destination atomically.
 
     A plain POSIX rename can overwrite an arrival. Linking and then unlinking the source
     can delete a different file if the source is replaced between those two operations.
 
     Args:
-        source: Where the kept copy was found.
-        target: The plain name.
+        source: An older original or the kept copy.
+        target: Its new name.
 
     Raises:
-        FileExistsError: If another entry took the plain name.
+        FileExistsError: If another entry took the destination name.
         OSError: If the exclusive rename is unavailable or fails.
     """
     if sys.platform == "win32":
@@ -1090,7 +1147,7 @@ def _rename_without_replacing(source: Path, target: Path) -> None:
 
 
 def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
-    """Find the kept copy after the deletions, by hash, under any of the group's names.
+    """Find the kept copy after the moves, by hash, under any of the group's names.
 
     A sync client may renumber the remaining copy, even into a number the group never had, or
     give it the plain name, once its siblings are gone. The kept copy's own path is checked
@@ -1107,7 +1164,7 @@ def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
     """
     for path in _kept_copy_candidates(planned):
         try:
-            if path.is_file() and _sha256(path) == sha256:
+            if _sha256(path) == sha256:
                 return path
         except OSError:
             continue
@@ -1115,7 +1172,7 @@ def _find_by_hash(planned: PlannedGroup, sha256: str | None) -> Path | None:
 
 
 def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
-    """List where the kept copy may be after the deletions, most likely place first.
+    """List where the kept copy may be after the moves, most likely place first.
 
     Args:
         planned: The group's plan.
@@ -1162,7 +1219,7 @@ def _other_group_files(planned: PlannedGroup, known: set[str]) -> list[str]:
 
     Raises:
         OSError: If the folder cannot be listed, or a name in it cannot be looked at for a reason
-            other than "missing"; the caller skips the group before its first deletion and stops
+            other than "missing"; the caller skips the group before its first move and stops
             the run after it.
     """
     group = planned.report.group
@@ -1250,7 +1307,7 @@ def _cannot_check(backup_dir: Path, error: OSError | RuntimeError) -> CleanupRef
 def _sha256(path: Path) -> str:
     """Return the SHA-256 hex digest of a file, read in chunks."""
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with _open_regular_file(path) as handle:
         while chunk := handle.read(_HASH_CHUNK):
             digest.update(chunk)
     return digest.hexdigest()

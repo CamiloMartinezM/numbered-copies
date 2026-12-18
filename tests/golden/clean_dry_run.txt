@@ -37,13 +37,14 @@ Warned groups (1)
 │            │ (1) 18 B, YYYY-MM-DD HH:MM:SS, 18 chars  <- kept │                                                   │
 └────────────┴──────────────────────────────────────────────────┴───────────────────────────────────────────────────┘
 Verdict: ● RED: 1 flagged, 1 warned, 3 clear groups. Review the flagged ones (--diff), accept reviewed groups with --accept, or leave them out with --skip-flagged
-Plan: clean 3 groups: back up every copy, delete 6 files, then give each kept copy its plain name. Left alone: 1 flagged and 1 warned groups (add --include-warned to clean those).
-┏━━━━━━━━━━━━━━┳━━━━━━┳━━━━━━━━━━━━━━━━━┓
-┃ Group        ┃ Keep ┃ Delete          ┃
-┡━━━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━━━━┩
-│ budget.md    │ (2)  │ (1), plain      │
-│ docs/plan.md │ (1)  │ plain           │
-│ photo.png    │ (3)  │ (2), (1), plain │
-└──────────────┴──────┴─────────────────┘
+Plan: For 3 groups, back up every copy in files/, move 6 older files to originals/ and give each kept copy its plain name.
+Left alone: 1 flagged and 1 warned groups (add --include-warned to clean those).
+┏━━━━━━━━━━━━━━┳━━━━━━┳━━━━━━━━━━━━━━━━━━━━┓
+┃ Group        ┃ Keep ┃ Move to originals/ ┃
+┡━━━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━━━━━━━┩
+│ budget.md    │ (2)  │ (1), plain         │
+│ docs/plan.md │ (1)  │ plain              │
+│ photo.png    │ (3)  │ (2), (1), plain    │
+└──────────────┴──────┴────────────────────┘
 Dry run: nothing was changed. Add --apply to clean these groups.
 exit code: 0

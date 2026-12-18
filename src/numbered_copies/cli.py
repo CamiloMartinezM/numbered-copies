@@ -226,10 +226,10 @@ def clean(
     Clear and accepted groups are cleaned; warned groups, and accepted groups inside numbered
     folders, only with --include-warned. Any flagged (red) group stops the cleanup unless
     --skip-flagged leaves flagged groups out.
-    Every copy is first copied into the files folder of the backup folder; the manifest.json at
-    the top of that folder lists the plan and all actions with their SHA-256 hashes, and the
-    journal.jsonl beside it records each group's backups before its first deletion and each
-    deletion and rename right after it, even when the run ends abruptly.
+    In the backup folder, clean saves a verified snapshot of every copy under files/
+    and moves older files to originals/ on the same filesystem. Allow space for both.
+    The plan in manifest.json and the actions in journal.jsonl help you recover after
+    an interruption. If a moved file differs, clean stops and keeps both versions.
 
     Exits with 0 when done or after a complete dry run, 1 for a partial dry run, cancellation
     or a skipped group, 2 when refused before anything changed (an incomplete scan with
@@ -247,10 +247,10 @@ def clean(
         skip_flagged: Clean the groups that are not flagged and leave flagged ones untouched.
         include_warned: Also clean warned (yellow) groups that were not accepted, and accepted
             groups inside numbered folders.
-        apply: Actually back up, delete, and rename files.
+        apply: Back up all copies, move older originals and rename kept copies.
         yes: Do not ask for confirmation before applying.
-        backup_dir: Empty folder outside FOLDER for the backups (in its files folder) and the
-            manifest (at its top). The default is
+        backup_dir: Empty or missing folder outside FOLDER on the same filesystem.
+            The default is
             `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`.
             Adds -2, -3, ... when that name is taken.
 
@@ -303,11 +303,7 @@ def clean(
     except CleanupRefusedError as error:
         _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
         return 2
-    deletions = sum(len(p.delete) for p in planned)
-    question = (
-        f"Back up every copy, delete {deletions} files in {len(planned)} groups, and rename "
-        f"the kept copies? Backups go to {escape(str(backup))}"
-    )
+    question = f"Backup folder: {escape(str(backup))}\n{_plan_summary(planned)}. Proceed?"
     if not yes and not _confirm(question):
         _console.print("Cancelled; nothing was changed.")
         return 1
@@ -332,7 +328,7 @@ def clean(
         # the notes that `apply_cleanup` attached, such as a manifest that could not be rewritten.
         _console.print(
             "[bold red]Interrupted:[/] a group that was being cleaned may be half done. "
-            f"Backups and records: {escape(str(backup))}"
+            f"Backups, originals and records: {escape(str(backup))}"
         )
         for note in getattr(interrupt, "__notes__", []):
             _console.print(escape(note))
@@ -808,6 +804,17 @@ def _print_diffs(report: GroupReport, root: Path) -> None:
             _console.print(f"[dim]... {len(lines) - _DIFF_LINES} more diff lines[/]")
 
 
+def _plan_summary(planned: list[PlannedGroup]) -> str:
+    """Describe the same changes in the dry run and the confirmation question."""
+    groups = len(planned)
+    moves = sum(len(group.move) for group in planned)
+    return (
+        f"For {groups} group{'s' if groups != 1 else ''}, back up every copy in files/, "
+        f"move {moves} older file{'s' if moves != 1 else ''} to originals/ "
+        "and give each kept copy its plain name"
+    )
+
+
 def _print_plan(
     planned: list[PlannedGroup],
     flagged: list[GroupReport],
@@ -826,11 +833,9 @@ def _print_plan(
         incomplete: Whether a folder could not be listed, blocking cleanup.
     """
     title = "Partial plan" if incomplete else "Plan"
-    deletions = sum(len(p.delete) for p in planned)
     _console.print(
-        f"[bold]{title}:[/] clean {len(planned)} groups: back up every copy, delete {deletions} "
-        f"files, then give each kept copy its plain name. Left alone: {len(flagged)} flagged "
-        f"and {len(warned_left)} warned groups"
+        f"[bold]{title}:[/] {_plan_summary(planned)}.\n"
+        f"Left alone: {len(flagged)} flagged and {len(warned_left)} warned groups"
         + (" (add --include-warned to clean those)." if warned_left and not incomplete else ".")
     )
     if not planned:
@@ -838,12 +843,12 @@ def _print_plan(
     table = Table(title_justify="left")
     table.add_column("Group")
     table.add_column("Keep", justify="center")
-    table.add_column("Delete")
+    table.add_column("Move to originals/")
     for plan in planned:
         table.add_row(
             escape(plan.report.group.relative_to(root)),
             copy_label(plan.keep.number),
-            ", ".join(copy_label(c.number) for c in plan.delete),
+            ", ".join(copy_label(c.number) for c in plan.move),
         )
     _console.print(table)
 
@@ -857,7 +862,7 @@ def _print_outcomes(outcomes: list[GroupOutcome], backup: Path) -> None:
     """
     done = [o for o in outcomes if o.status == "done"]
     others = [o for o in outcomes if o.status != "done"]
-    _console.print(f"[bold green]{len(done)} groups cleaned.[/]")
+    _console.print(f"[bold green]{len(done)} group{'s' if len(done) != 1 else ''} cleaned.[/]")
     if others:
         table = Table(title="Not cleaned", title_justify="left")
         table.add_column("Group")
@@ -866,7 +871,7 @@ def _print_outcomes(outcomes: list[GroupOutcome], backup: Path) -> None:
         for outcome in others:
             table.add_row(escape(outcome.group), outcome.status, escape(outcome.detail))
         _console.print(table)
-    _console.print(f"Backups and manifest: {escape(str(backup))}")
+    _console.print(f"Backups, originals and records: {escape(str(backup))}")
 
 
 def _report_json(report: FolderReport) -> dict[str, object]:
