@@ -31,7 +31,7 @@ from numbered_copies.cleanup import (
     plan_cleanup,
 )
 from numbered_copies.copies import scan_folder
-from numbered_copies.rules import FolderReport, Review, check_folder, fingerprint
+from numbered_copies.rules import FolderReport, Review, accept_trusted, check_folder, fingerprint
 from tests.helpers import before_first_call, deny_path, make_dangling_link, make_folder_link
 
 if sys.platform == "win32":
@@ -120,24 +120,26 @@ def test_plan_skip_flagged_keeps_only_unflagged(root: Path) -> None:
     _ladder(root, "bad.md", ["longer text", "short"])
     _ladder(root, "good.md", _growing(2))
 
-    planned, skipped = plan_cleanup(_check(root), skip_flagged=True)
+    plan = plan_cleanup(_check(root), skip_flagged=True)
 
-    assert [p.report.group.plain_name for p in planned] == ["good.md"]
-    assert [s.group.plain_name for s in skipped] == ["bad.md"]
+    assert [p.report.group.plain_name for p in plan.selected] == ["good.md"]
+    assert [s.group.plain_name for s in plan.flagged] == ["bad.md"]
 
 
 def test_plan_leaves_warned_groups_out_unless_included(root: Path) -> None:
-    """Warned groups are cleaned only on request; accepted groups always are."""
+    """Only unaccepted warnings need consent outside numbered folders."""
     _ladder(root, "clear.md", _growing(2))
     _ladder(root, "warned.md", ["a\nb\n", "a\nc\nd\n"])  # loses line "b": rule 8 yellow
     _ladder(root, "reviewed.md", ["longer text", "short"])
     report = _check(root, accepted=_accept(root, "reviewed.md"))
 
-    default, _ = plan_cleanup(report, skip_flagged=False)
-    included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
+    default = plan_cleanup(report, skip_flagged=False)
+    included = plan_cleanup(report, skip_flagged=False, include_warned=True)
 
-    assert sorted(p.report.group.plain_name for p in default) == ["clear.md", "reviewed.md"]
-    assert sorted(p.report.group.plain_name for p in included) == [
+    assert [p.report.group.plain_name for p in default.selected] == ["clear.md", "reviewed.md"]
+    assert [g.group.plain_name for g in default.omitted_warned] == ["warned.md"]
+    assert included.omitted_warned == []
+    assert [p.report.group.plain_name for p in included.selected] == [
         "clear.md",
         "reviewed.md",
         "warned.md",
@@ -151,11 +153,11 @@ def test_plan_leaves_groups_inside_numbered_folders_out_unless_included(root: Pa
     _ladder(root / "Projects (1)" / "sub", "f.md", _growing(2))
     report = _check(root)
 
-    default, _ = plan_cleanup(report, skip_flagged=False)
-    included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
+    default = plan_cleanup(report, skip_flagged=False)
+    included = plan_cleanup(report, skip_flagged=False, include_warned=True)
 
-    assert [p.report.group.relative_to(root) for p in default] == ["clear.md"]
-    assert sorted(p.report.group.relative_to(root) for p in included) == [
+    assert [p.report.group.relative_to(root) for p in default.selected] == ["clear.md"]
+    assert sorted(p.report.group.relative_to(root) for p in included.selected) == [
         "Projects (1)/f.md",
         "Projects (1)/sub/f.md",
         "clear.md",
@@ -170,11 +172,11 @@ def test_plan_leaves_groups_inside_numbered_folders_with_a_dot_out_unless_includ
     _ladder(root / "D.v1 (1)" / "sub", "n.md", _growing(2))
     report = _check(root)
 
-    default, _ = plan_cleanup(report, skip_flagged=False)
-    included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
+    default = plan_cleanup(report, skip_flagged=False)
+    included = plan_cleanup(report, skip_flagged=False, include_warned=True)
 
-    assert default == []
-    assert sorted(p.report.group.relative_to(root) for p in included) == [
+    assert default.selected == []
+    assert sorted(p.report.group.relative_to(root) for p in included.selected) == [
         "1. Projects (1)/n.md",
         "D.v1 (1)/sub/n.md",
     ]
@@ -189,11 +191,12 @@ def test_plan_leaves_accepted_groups_inside_numbered_folders_out_unless_included
     accepted = {**_accept(root, "Projects (1)/f.md"), **_accept(root, "reviewed.md")}
     report = _check(root, accepted=accepted)
 
-    default, _ = plan_cleanup(report, skip_flagged=False)
-    included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
+    default = plan_cleanup(report, skip_flagged=False)
+    included = plan_cleanup(report, skip_flagged=False, include_warned=True)
 
-    assert [p.report.group.relative_to(root) for p in default] == ["reviewed.md"]
-    assert sorted(p.report.group.relative_to(root) for p in included) == [
+    assert [p.report.group.relative_to(root) for p in default.selected] == ["reviewed.md"]
+    assert [g.group.relative_to(root) for g in default.omitted_warned] == ["Projects (1)/f.md"]
+    assert sorted(p.report.group.relative_to(root) for p in included.selected) == [
         "Projects (1)/f.md",
         "reviewed.md",
     ]
@@ -204,16 +207,16 @@ def test_plan_cleans_the_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> 
     scanned = tmp_path / "Projects (1)"
     _ladder(scanned, "f.md", _growing(2))
 
-    planned, _ = plan_cleanup(_check(scanned), skip_flagged=False)
+    plan = plan_cleanup(_check(scanned), skip_flagged=False)
 
-    assert [p.report.group.plain_name for p in planned] == ["f.md"]
+    assert [p.report.group.plain_name for p in plan.selected] == ["f.md"]
 
 
 def test_plan_orders_moves_high_to_low(root: Path) -> None:
     """Moves run from the highest non-kept copy down to the plain file."""
     _ladder(root, "a.md", _growing(4))
 
-    (planned,), _ = plan_cleanup(_check(root), skip_flagged=False)
+    (planned,) = plan_cleanup(_check(root), skip_flagged=False).selected
 
     assert [c.number for c in planned.move] == [2, 1, 0]
     assert [(c.number, target) for c, target in planned.rename] == [(3, root / "a.md")]
@@ -265,7 +268,7 @@ def test_apply_keeps_max_under_plain_name_and_backs_up_every_copy(
     plain, first, kept = _ladder(root / "sub", "a.md", _growing(3))
     originals = {p: _sha(p) for p in (plain, first, kept)}
     backup = tmp_path / "backup"
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
 
@@ -307,7 +310,7 @@ def test_top_level_file_named_like_the_manifest_keeps_its_backup(
     """The manifest never overwrites a backup, whatever the scanned files are called."""
     plain, _copy = _ladder(root, name, _growing(2))
     original = plain.read_bytes()
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
@@ -330,7 +333,7 @@ def test_every_backup_in_the_manifest_exists_with_its_recorded_hash(
     _ladder(root, "manifest.json", _growing(3))
     _ladder(root, "manifest.json.tmp", _growing(2, prefix="tmp"))
     _ladder(root / "sub", "a.md", _growing(3, prefix="sub"))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
 
     outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
@@ -362,7 +365,7 @@ def test_a_second_group_cannot_overwrite_a_verified_backup(
     """
     later = _ladder(root, "ABCDEF~2.MD" if short_name else "z.md", ["x\n", "x\nx\n"])
     earlier = _ladder(root, "ABCDEF long name.md" if short_name else "a.md", ["z\n", "z\nz\n"])
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     first = backup / "files" / earlier[0].name
     alias = first.with_name(later[0].name)
@@ -418,7 +421,7 @@ def test_apply_cleanup_checks_all_three_streamed_drive_properties(
     """
     root = tmp_path / "Google Drive" / "My Drive"
     plain, kept = _ladder(root, "note.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     mount = Mock(spec=Path)
     mount.stat.return_value.st_nlink = links
@@ -442,7 +445,7 @@ def test_backup_on_a_different_filesystem_is_refused_before_it_is_created(
 ) -> None:
     """A missing destination inherits the device of the nearest existing parent."""
     paths = _ladder(root, "a.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     mount = tmp_path / "mount"
     mount.mkdir()
     stat_path = Path.stat
@@ -465,7 +468,7 @@ def test_backup_on_a_different_filesystem_is_refused_before_it_is_created(
 def test_backup_dir_inside_folder_is_refused(root: Path) -> None:
     """A backup folder inside the scanned folder is refused before anything changes."""
     paths = _ladder(root, "a.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
 
     with pytest.raises(CleanupRefusedError, match="outside"):
         apply_cleanup(planned, root=root, backup_dir=root / "backup")
@@ -479,10 +482,84 @@ def test_backup_dir_not_empty_is_refused(root: Path, tmp_path: Path) -> None:
     backup = tmp_path / "backup"
     backup.mkdir()
     (backup / "old.txt").write_text("x", encoding="utf-8")
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
 
     with pytest.raises(CleanupRefusedError, match="empty"):
         apply_cleanup(planned, root=root, backup_dir=backup)
+
+
+@pytest.mark.parametrize("with_group", [False, True], ids=["empty", "selected"])
+def test_apply_refuses_an_incomplete_scan_before_backup(
+    root: Path, tmp_path: Path, *, with_group: bool
+) -> None:
+    """Even a partial plan with nothing selected cannot reserve a backup."""
+    paths = _ladder(root, "a.md", _growing(2)) if with_group else []
+    scan = scan_folder(root)
+    scan.unreadable_dirs.append(root / "locked")
+    planned = plan_cleanup(check_folder(scan), skip_flagged=True, include_warned=True)
+    backup = tmp_path / "backup"
+
+    assert bool(planned.selected) is with_group
+    with pytest.raises(CleanupRefusedError, match="incomplete scan"):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert not backup.exists()
+    assert all(path.exists() for path in paths)
+
+
+@pytest.mark.parametrize("with_group", [False, True], ids=["empty", "selected"])
+def test_apply_refuses_a_different_root_before_backup(
+    root: Path, tmp_path: Path, *, with_group: bool
+) -> None:
+    """An ancestor can contain every selected path and still be the wrong root."""
+    scanned = root / "sub"
+    scanned.mkdir()
+    paths = _ladder(scanned, "a.md", _growing(2)) if with_group else []
+    planned = plan_cleanup(_check(scanned), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    with pytest.raises(CleanupRefusedError, match="scanned folder"):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert not backup.exists()
+    assert all(path.exists() for path in paths)
+
+
+def test_apply_cannot_redirect_a_relative_scan_by_changing_folders(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same relative path in a different working folder names a different root."""
+    plain, kept = _ladder(root, "a.md", _growing(2))
+    monkeypatch.chdir(root)
+    scan = scan_folder(Path())
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    planned = plan_cleanup(check_folder(scan), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    with pytest.raises(CleanupRefusedError, match="scanned folder"):
+        apply_cleanup(planned, root=Path(), backup_dir=backup)
+
+    assert not backup.exists()
+    monkeypatch.chdir(root)
+    (outcome,) = apply_cleanup(planned, root=Path(), backup_dir=backup)
+    assert outcome.status == "done"
+    assert plain.read_text(encoding="utf-8") == _growing(2)[1]
+    assert not kept.exists()
+
+
+def test_empty_plan_keeps_the_backup_outside_the_trusted_tree(root: Path, tmp_path: Path) -> None:
+    """Even with no groups, a manifest must not be written into the trusted tree."""
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    planned = plan_cleanup(accept_trusted(_check(root), trusted), skip_flagged=False)
+    backup = trusted / "backup"
+
+    with pytest.raises(CleanupRefusedError, match="trust-from"):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert not backup.exists()
 
 
 def test_empty_plan_leaves_a_backup_folder_with_an_empty_manifest(
@@ -490,12 +567,14 @@ def test_empty_plan_leaves_a_backup_folder_with_an_empty_manifest(
 ) -> None:
     """The manifest is written before the first group, so a backup folder never lacks one."""
     backup = tmp_path / "backup"
+    planned = plan_cleanup(_check(root), skip_flagged=False)
 
-    outcomes = apply_cleanup([], root=root, backup_dir=backup)
+    outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
 
     assert outcomes == []
     assert [p.name for p in backup.iterdir()] == ["manifest.json"]
     manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["plan"] == []
     assert manifest["groups"] == []
     assert manifest["root"] == str(root)
     assert manifest["backup_dir"] == str(backup)
@@ -506,7 +585,7 @@ def test_manifest_exists_while_the_first_group_is_being_handled(
 ) -> None:
     """A run that dies in its first group still leaves a manifest next to the backups."""
     _ladder(root, "a.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     seen: list[bool] = []
     _after_moving(
@@ -523,7 +602,7 @@ def test_backup_dir_that_is_a_file_is_refused(root: Path, tmp_path: Path) -> Non
     paths = _ladder(root, "a.md", _growing(2))
     not_a_folder = tmp_path / "some-file.txt"
     not_a_folder.write_text("x", encoding="utf-8")
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
 
     with pytest.raises(CleanupRefusedError, match=r"some-file\.txt"):
         apply_cleanup(planned, root=root, backup_dir=not_a_folder)
@@ -539,7 +618,7 @@ def test_backup_dir_below_a_file_is_refused(root: Path, tmp_path: Path, below: s
     not_a_folder = tmp_path / "some-file.txt"
     not_a_folder.write_text("x", encoding="utf-8")
     backup = not_a_folder / below
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
 
     with pytest.raises(CleanupRefusedError) as refused:
         apply_cleanup(planned, root=root, backup_dir=backup)
@@ -555,7 +634,7 @@ def test_backup_dir_in_missing_parent_folders_is_created(root: Path, tmp_path: P
     """Parent folders that do not exist yet are no reason to refuse a backup folder."""
     _ladder(root, "a.md", _growing(2))
     backup = tmp_path / "new" / "parents" / "backup"
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
 
     outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
 
@@ -574,7 +653,7 @@ def test_backup_folder_that_vanishes_after_the_check_is_refused(
     paths = _ladder(root, "a.md", _growing(2))
     backup = tmp_path / "backup"
     backup.mkdir()
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     _after_backup_check(monkeypatch, backup.rmdir)
 
     with pytest.raises(CleanupRefusedError, match="cannot be used") as refused:
@@ -597,7 +676,7 @@ def test_parent_folder_that_cannot_be_created_is_not_blamed_on_another_run(
     paths = _ladder(root, "a.md", _growing(2))
     blocker = tmp_path / "blocker"
     backup = blocker / below
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     _after_backup_check(monkeypatch, lambda: blocker.write_text("x", encoding="utf-8"))
 
     with pytest.raises(CleanupRefusedError, match="cannot be used") as refused:
@@ -620,7 +699,7 @@ def test_first_manifest_that_cannot_be_written_is_refused(
     paths = _ladder(root, "a.md", _growing(2))
     backup = tmp_path / "backup"
     backup.mkdir()
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     # A folder in the place of the temporary file makes the write fail on every platform.
     _after_backup_check(monkeypatch, (backup / "manifest.json.tmp").mkdir)
 
@@ -660,7 +739,7 @@ def test_apply_cleanup_refuses_a_backup_folder_it_cannot_look_at(
     """The first look at the backup folder, which comes before the check, is guarded too."""
     paths = _ladder(root, "a.md", _growing(2))
     backup = tmp_path / "backup"
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     deny_path(monkeypatch, "stat", backup)
 
     with pytest.raises(CleanupRefusedError, match="cannot be checked") as refused:
@@ -684,7 +763,7 @@ def test_backup_folder_without_permissions_is_refused(
     backup = tmp_path / "parent" / "backup"
     backup.mkdir(parents=True)
     protected = backup if locked == "the folder" else backup.parent
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     protected.chmod(0)
     try:
         with pytest.raises(CleanupRefusedError, match="cannot be checked") as refused:
@@ -741,7 +820,7 @@ def test_run_that_loses_the_race_for_the_backup_folder_is_refused(
     backup = tmp_path / "backup"
     if existing:
         backup.mkdir()
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
 
     def other_run_reserves() -> None:
         """Take the backup folder, as a second run that passed the check first would."""
@@ -770,7 +849,7 @@ def test_run_that_creates_the_backup_folder_but_loses_the_claim_is_refused(
     """
     paths = _ladder(root, "a.md", _growing(3))
     backup = tmp_path / "backup"
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
 
     class ClaimedAfterMkdir(Path):
         """A path whose `mkdir` is followed at once by another run claiming the folder."""
@@ -812,7 +891,7 @@ def test_of_two_runs_given_one_backup_folder_exactly_one_goes_ahead(
     plans = []
     for folder in roots:
         _ladder(folder, "a.md", _growing(2, prefix=folder.name))
-        plans.append(plan_cleanup(_check(folder), skip_flagged=False)[0])
+        plans.append(plan_cleanup(_check(folder), skip_flagged=False))
     backup = tmp_path / "backup"
     if existing:
         backup.mkdir()
@@ -872,7 +951,7 @@ def test_apply_skips_group_changed_since_check(root: Path, tmp_path: Path) -> No
     """A group edited after the check is skipped untouched; other groups still run."""
     changed = _ladder(root, "a.md", _growing(2))
     _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     changed[0].write_text("edited after the check", encoding="utf-8")
 
     outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -888,7 +967,7 @@ def test_backup_that_cannot_be_copied_skips_its_group_and_the_run_continues(
     """An error while copying a backup, with nothing moved yet, skips the group, not the run."""
     paths = _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     real_copy = cleanup._copy_backup
 
     def copy_unless_it_is_copy_1(src: Path, dst: Path) -> None:
@@ -925,7 +1004,7 @@ def test_backup_that_differs_skips_its_group_before_any_move(
     """A backup whose hash differs skips the group, and the run goes on with the next one."""
     paths = _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     real_copy = cleanup._copy_backup
 
     def copy_garbling_copy_1(src: Path, dst: Path) -> None:
@@ -960,7 +1039,7 @@ def test_copy_edited_after_its_backup_skips_its_group_before_any_move(
     """A copy that changes right after its backup, the kept copy included, moves nothing."""
     paths = _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     real_copy = cleanup._copy_backup
 
     def copy_then_edit_the_copy(src: Path, dst: Path) -> None:
@@ -994,7 +1073,7 @@ def test_copy_added_after_the_check_skips_its_group_before_any_move(
     """A newer copy that a sync client adds after the check is not left behind by a "done"."""
     paths = _ladder(root, "x.md", ["1\n", "1\n2\n"])
     _ladder(root, "y.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    planned = plan_cleanup(_check(root), skip_flagged=True)
     newer = root / new_name
     newer.write_text("1\n2\n3\n", encoding="utf-8", newline="")
 
@@ -1012,7 +1091,7 @@ def test_copy_added_during_the_backups_skips_its_group_before_any_move(
     """The folder is listed after the backups, so a copy that arrives meanwhile counts."""
     paths = _ladder(root, "x.md", _growing(3))
     _ladder(root, "y.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    planned = plan_cleanup(_check(root), skip_flagged=True)
     newer = root / "x (3).md"
     real_copy = cleanup._copy_backup
 
@@ -1050,7 +1129,7 @@ def test_a_change_during_the_backup_journal_flush_skips_the_group(
     """
     plain, kept = _ladder(root, "x.md", _growing(2))
     original = plain.read_bytes()
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     append = cleanup._append_journal
 
@@ -1077,7 +1156,7 @@ def test_directory_link_arriving_during_cleanup_counts_as_an_extra_name(
 ) -> None:
     """A directory junction or symlink holds the name even when its target exists."""
     first, kept = _copies_without_plain_file(root, "x.md")
-    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    planned = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
     target = tmp_path / "other"
     target.mkdir()
     (target / "note").write_bytes(b"untouched")
@@ -1107,7 +1186,7 @@ def test_two_names_of_one_file_are_not_a_case_change(
 ) -> None:
     """Case folding and file identity cannot hide two hard links in one listing."""
     plain, kept = _ladder(root, "ss.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     alias = root / "ß.md"
     if alias.exists():
         pytest.skip("this volume treats the two spellings as one name")
@@ -1127,7 +1206,7 @@ def test_two_names_of_one_file_are_not_a_case_change(
 def test_folder_named_like_a_copy_does_not_count_as_a_new_file(root: Path, tmp_path: Path) -> None:
     """Only files count, as in the scan: a folder `x (2).md` neither skips nor stops the group."""
     _ladder(root, "x.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    planned = plan_cleanup(_check(root), skip_flagged=True)
     (root / "x (2).md").mkdir()
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -1160,7 +1239,7 @@ def test_kept_copy_given_the_plain_name_in_other_capitals_is_not_a_new_file(
         os.rename(paths[-1], root / kept_name)
     kept_sha = _sha(root / kept_name)
     # The spellings of the first group differ, which the acceptance covers; the second is clear.
-    planned, _ = plan_cleanup(_check(root, _accept(root, plain)), skip_flagged=False)
+    planned = plan_cleanup(_check(root, _accept(root, plain)), skip_flagged=False)
     _after_moving(
         monkeypatch, root / plain, lambda: os.rename(root / kept_name, root / given_name)
     )
@@ -1179,7 +1258,7 @@ def test_copy_whose_capitals_changed_after_the_check_is_not_a_new_file(
     """A client that changes only the capitals of a recorded copy's name leaves no new file."""
     _skip_unless_names_ignore_case(tmp_path)
     _plain, first = _ladder(root, "x.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    planned = plan_cleanup(_check(root), skip_flagged=True)
     os.rename(first, root / "X (1).md")
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -1195,7 +1274,7 @@ def test_file_that_differs_only_in_capitals_is_a_new_file_where_names_are_case_s
     if not _names_are_case_sensitive(tmp_path):
         pytest.skip("needs a file system that tells `X.md` from `x.md`, as Linux does")
     paths = _ladder(root, "x.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    planned = plan_cleanup(_check(root), skip_flagged=True)
     (root / "X.md").write_text("another file", encoding="utf-8")
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -1219,7 +1298,7 @@ def test_name_that_cannot_be_looked_at_after_the_listing(
 ) -> None:
     """Only "missing" means that a listed name is gone; another error is not read as "no file"."""
     paths = _ladder(root, "x.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    planned = plan_cleanup(_check(root), skip_flagged=True)
     _list_a_name_that_is_not_there(monkeypatch, root, "x (2).md", error)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -1243,7 +1322,7 @@ def test_link_whose_target_is_gone_is_a_new_file_when_it_appears_during_the_back
     and stopped at the rename, or left with the link beside the kept copy and reported as done.
     """
     copies = _copies_without_plain_file(root, "x.md")
-    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    planned = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
     real_copy2 = cleanup._copy_backup
     linked: list[bool] = []
 
@@ -1287,7 +1366,7 @@ def test_folder_that_cannot_be_listed_skips_or_stops_its_group(
 ) -> None:
     """A file-system error while the folder is listed is handled like any other problem."""
     plain, _first = _ladder(root, "x.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    planned = plan_cleanup(_check(root), skip_flagged=True)
     start_failing = _fail_listing_of(monkeypatch, root)
     if failing == "before":
         start_failing()
@@ -1323,7 +1402,7 @@ def test_a_failing_move_stops_the_run_only_once_something_is_moved(
     """Before its first move a group is only skipped; after it, the run stops."""
     _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     rename = cleanup.rename_without_replacing
 
     def fail_one_move(source: Path, target: Path) -> None:
@@ -1352,7 +1431,7 @@ def test_read_only_copy_skips_group_untouched(root: Path, tmp_path: Path) -> Non
     """On Windows, a read-only copy to move skips its group before anything changes."""
     locked = _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     os.chmod(locked[0], stat.S_IREAD)
     try:
         outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -1369,7 +1448,7 @@ def test_read_only_kept_copy_skips_group_untouched(root: Path, tmp_path: Path) -
     """On Windows, the kept copy is checked too: a read-only one skips its group."""
     locked = _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     os.chmod(locked[-1], stat.S_IREAD)
     try:
@@ -1391,7 +1470,7 @@ def test_file_held_open_by_another_program_skips_group_untouched(
     """On Windows, a file held open without delete sharing skips its group before any backup."""
     locked = _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
 
     with locked[held].open("rb"):  # Python's `open` does not share delete access
@@ -1402,7 +1481,8 @@ def test_file_held_open_by_another_program_skips_group_untouched(
     assert all(p.exists() for p in locked)
     assert not (backup / "files" / "a.md").exists()
     # Once the file is released, the same group is cleaned.
-    (again,) = apply_cleanup(planned[:1], root=root, backup_dir=tmp_path / "backup2")
+    retry = plan_cleanup(_check(root), skip_flagged=False)
+    (again,) = apply_cleanup(retry, root=root, backup_dir=tmp_path / "backup2")
     assert again.status == "done"
     assert [p.name for p in root.glob("a*.md")] == ["a.md"]
 
@@ -1412,7 +1492,7 @@ def test_read_only_files_in_a_writable_folder_are_cleaned(root: Path, tmp_path: 
     """Moving and renaming need write permission on the folder, not on the files."""
     paths = _ladder(root, "a.md", _growing(3))
     kept_sha = _sha(paths[-1])
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     for path in paths:
         os.chmod(path, stat.S_IREAD)
 
@@ -1428,7 +1508,7 @@ def test_read_only_folder_skips_its_group_before_any_backup(root: Path, tmp_path
     """A folder without write permission skips its group, writable files or not."""
     locked = _ladder(root / "locked", "a.md", _growing(2))
     _ladder(root / "open", "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     os.chmod(root / "locked", stat.S_IRUSR | stat.S_IXUSR)
     try:
@@ -1448,7 +1528,7 @@ def test_apply_accepts_kept_copy_renamed_by_sync_client(
     """If the sync client gives the kept copy the plain name itself, the hash confirms it."""
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
     kept_sha = _sha(kept)
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     _after_moving(monkeypatch, plain, lambda: kept.rename(plain))
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -1465,7 +1545,7 @@ def test_rename_race_with_sync_client_counts_as_done(
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
     kept_sha = _sha(kept)
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     rename = cleanup.rename_without_replacing
 
     def client_wins_the_race(src: Path, dst: Path) -> None:
@@ -1489,7 +1569,7 @@ def test_apply_finds_renumbered_kept_copy_by_hash(
     """If the sync client renumbers the kept copy into a freed slot, it is found by hash."""
     plain, first, kept = _ladder(root, "a.md", _growing(3))
     kept_sha = _sha(kept)
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     _after_moving(monkeypatch, first, lambda: kept.rename(first))
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -1506,7 +1586,7 @@ def test_search_skips_a_candidate_that_fails_while_it_is_read(
     """An `OSError` on one candidate means "not here"; the next candidate still holds the copy."""
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
     kept_sha = _sha(kept)
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     real_open = fileops.open_regular_file
 
     def open_after_the_client_moved_the_file(path: Path) -> BinaryIO:
@@ -1547,7 +1627,7 @@ def test_group_stops_when_no_candidate_holds_the_kept_copy(
 ) -> None:
     """The group stops with "no longer found" only when no candidate holds the kept copy."""
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     _after_moving(monkeypatch, plain, lambda: os.remove(kept))
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -1564,7 +1644,7 @@ def test_kept_copy_renumbered_into_a_missing_slot_is_found(
     _plain, _first, kept = _ladder(root, "x.md", _growing(3))
     (root / "x (1).md").unlink()
     kept_sha = _sha(kept)
-    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    planned = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
     _after_moving(monkeypatch, root / "x.md", lambda: os.rename(kept, root / new_name))
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -1582,7 +1662,7 @@ def test_search_never_renames_another_file(
     """Other copy numbers with other content, and other groups' files, are never renamed."""
     _ladder(root, "x.md", _growing(3, "x"))
     (root / "x (1).md").unlink()
-    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    planned = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
     kept_content = (root / "x (2).md").read_text(encoding="utf-8")
 
     def lose_the_kept_copy_and_add_strangers() -> None:
@@ -1610,7 +1690,7 @@ def test_search_checks_the_kept_copys_own_name_before_other_numbers(
     """
     _plain, _first, kept = _ladder(root, "x.md", _growing(3))
     (root / "x (1).md").unlink()
-    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    planned = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
     kept_content = kept.read_text(encoding="utf-8")
 
     def add_another_file_with_the_same_content() -> None:
@@ -1634,7 +1714,7 @@ def test_apply_stops_when_a_path_now_holds_another_file(
     plain, first, kept = _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
     kept_sha = _sha(kept)
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     _after_moving(
         monkeypatch, first, lambda: plain.write_text("some other file now", encoding="utf-8")
     )
@@ -1655,7 +1735,7 @@ def test_change_after_group_check_before_first_move_skips_group(
     """A change during the last folder listing is still caught before the first move."""
     plain, kept = _ladder(root, "a.md", _growing(2))
     _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     before_first_call(
         monkeypatch, cleanup, "_other_group_files", lambda: plain.write_bytes(b"edited")
     )
@@ -1684,7 +1764,7 @@ def test_changed_original_survives_beside_snapshot_and_stops_before_another_move
     plain, first, kept = _ladder(root, "a.md", _growing(3))
     later = _ladder(root, "b.md", _growing(2))
     untouched = {p: p.read_bytes() for p in [plain, kept, *later]}
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     snapshot = backup / "files" / first.name
     original = backup / "originals" / first.name
@@ -1725,7 +1805,7 @@ def test_writes_through_an_open_handle_survive_even_after_success(
     """A writer that can share a rename still has a named file after verification."""
     plain, kept = _ladder(root, "a.md", _growing(2))
     old, newest = plain.read_bytes(), kept.read_bytes()
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     if sys.platform == "win32":
         # Python's normal open on Windows prevents renames. Share read, write and delete.
@@ -1753,7 +1833,7 @@ def test_special_entry_swapped_in_at_move_is_retained_and_stops_the_run(
 ) -> None:
     """A moved link to matching bytes, a directory or a pipe cannot pass verification."""
     plain, first, kept = _ladder(root, "a.md", _growing(3))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     saved = tmp_path / "saved"
     original = backup / "originals" / first.name
@@ -1790,7 +1870,7 @@ def test_occupied_original_name_never_overwrites_or_discards_either_file(
 ) -> None:
     """Let another writer claim a destination immediately before the native move."""
     plain, first, kept = _ladder(root, "a.md", _growing(3))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     source = first if collision == "first" else plain
     old = source.read_bytes()
@@ -1816,7 +1896,7 @@ def test_reappearing_source_stops_before_the_next_move(
     """A new file under the vacated name survives alongside the original."""
     plain, first, kept = _ladder(root, "a.md", _growing(3))
     old = first.read_bytes()
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     _after_moving(monkeypatch, first, lambda: first.write_bytes(b"incoming"))
 
@@ -1835,7 +1915,7 @@ def test_swap_before_move_never_loses_the_kept_copy(
     """Even if a client swaps names between the check and the move, a backup keeps (max)."""
     plain, _first, kept = _ladder(root, "a.md", _growing(3))
     kept_sha = _sha(kept)
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     rename = cleanup.rename_without_replacing
 
     def swap_then_move(source: Path, target: Path) -> None:
@@ -1861,7 +1941,7 @@ def test_interrupt_records_partial_group_in_manifest(
 ) -> None:
     """Ctrl+C in the middle of a group still leaves that group's actions in the manifest."""
     plain, _, _ = _ladder(root, "a.md", _growing(3))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     rename = cleanup.rename_without_replacing
 
     def interrupt_before_plain(source: Path, target: Path) -> None:
@@ -1888,7 +1968,7 @@ def test_first_manifest_holds_the_plan_with_hashes(
     """Before a group is touched, the manifest lists every copy, what goes and what stays."""
     plain, first, kept = _ladder(root / "sub", "a.md", _growing(3))
     b_plain, b_kept = _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     expected_copies = [
         (number, str(path), path.stat().st_size, path.stat().st_mtime_ns, _sha(path))
@@ -1925,7 +2005,7 @@ def test_first_manifest_holds_the_plan_with_hashes(
 def test_final_manifest_keeps_its_keys_and_adds_the_plan(root: Path, tmp_path: Path) -> None:
     """Code that reads `groups` and its actions keeps working: the plan is one more key."""
     _ladder(root, "a.md", _growing(3))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
 
     apply_cleanup(planned, root=root, backup_dir=backup)
@@ -1950,7 +2030,7 @@ def test_manifest_writes_are_bounded_by_the_final_size(
     names = [f"note-{i:02}.md" for i in range(12)]
     for name in names:
         _ladder(root, name, _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     (root / names[5]).write_text("edited after check", encoding="utf-8")
     backup = tmp_path / "backup"
     written = 0
@@ -1984,7 +2064,7 @@ def test_interrupted_progress_saves_completed_groups(root: Path, tmp_path: Path)
     """Ctrl+C between groups saves the last completed group without starting the next one."""
     for name in ("a.md", "b.md", "c.md"):
         _ladder(root, name, _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
 
     def interrupt(outcome: cleanup.GroupOutcome) -> None:
@@ -2012,7 +2092,7 @@ def test_stopping_early_saves_every_group_so_far(
     """A stop between the first and last groups publishes all outcomes, including the stop."""
     for name in ("a.md", "b.md", "c.md", "d.md"):
         _ladder(root, name, _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     plain = root / "c.md"
     _after_moving(monkeypatch, plain, lambda: plain.write_text("arrived", encoding="utf-8"))
@@ -2039,7 +2119,7 @@ def test_record_failure_after_several_groups_reports_what_survived(
     """
     for name in ("a.md", "b.md", "c.md", "d.md"):
         _ladder(root, name, _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     journal = backup / "journal.jsonl"
 
@@ -2083,7 +2163,7 @@ def test_journal_holds_the_verified_backups_before_the_first_move(
     """Each backup is on record, with its hash and path, before the group's first move."""
     plain, first, kept = _ladder(root, "a.md", _growing(3))
     originals = {path: _sha(path) for path in (plain, first, kept)}
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     seen: list[list[dict[str, Any]]] = []
     before_first_call(
@@ -2107,7 +2187,7 @@ def test_journal_records_every_action_of_a_group_in_order(root: Path, tmp_path: 
     """Backups, each move and the rename all reach the journal, as they reach the manifest."""
     _ladder(root, "a.md", _growing(3))
     _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
 
     apply_cleanup(planned, root=root, backup_dir=backup)
@@ -2146,7 +2226,7 @@ def test_cleanup_records_round_trip_filesystem_names(
     if name not in os.listdir(root):
         pytest.skip("this volume translates the test name")
     originals = {str(path): _sha(path) for path in paths}
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
@@ -2192,7 +2272,7 @@ def test_run_that_dies_right_after_a_move_leaves_its_backup_on_record(
         from numbered_copies.rules import check_folder
 
         root, backup, trigger = map(Path, sys.argv[1:])
-        planned, _ = plan_cleanup(check_folder(scan_folder(root), accepted={}), skip_flagged=False)
+        planned = plan_cleanup(check_folder(scan_folder(root), accepted={}), skip_flagged=False)
         real_rename = cleanup.rename_without_replacing
 
         def move_then_die(source, target):
@@ -2239,7 +2319,7 @@ def test_backups_and_the_journal_are_flushed_to_disk_before_the_first_move(
 ) -> None:
     """`os.fsync` reached every backup file and the journal before the group's first move."""
     _ladder(root, "a.md", _growing(3))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     flushed: set[tuple[int, int]] = set()
     real_fsync = os.fsync
@@ -2279,7 +2359,7 @@ def test_backup_parents_are_flushed_before_the_first_move(
 ) -> None:
     """All folders containing new entries must be flushed, up to the first existing parent."""
     _ladder(root / "sub", "a.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "one" / "two" / "backup"
     flushed: list[Path] = []
     before: list[Path] = []
@@ -2337,7 +2417,7 @@ def test_directory_io_error_preserves_the_originals(
     """
     paths = _ladder(root, "a.md", _growing(2))
     originals = [path.read_bytes() for path in paths]
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
 
     def fail_flush(path: Path) -> None:
@@ -2367,7 +2447,7 @@ def test_failed_folder_flush_after_a_move_stops_before_the_next_one(
 ) -> None:
     """The journal must include the real move even when its directory flush fails."""
     plain, first, kept = _ladder(root, "a.md", _growing(3))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     original = backup / "originals" / first.name
     folder = root if tree == "source" else original.parent
@@ -2401,7 +2481,7 @@ def test_flushing_never_changes_a_backup_that_ends_in_a_ctrl_z_byte(
     """
     paths = _ladder(root, "a.md", [text + "\x1a" for text in _growing(3)])
     originals = {path: _sha(path) for path in paths}
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
@@ -2419,7 +2499,7 @@ def test_a_backup_that_the_flush_damages_skips_its_group_before_any_move(
 ) -> None:
     """The backups are verified after they are flushed, so a flush cannot change one unnoticed."""
     paths = _ladder(root, "a.md", _growing(3))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     snapshot = backup / "files" / "a.md"
     real_flush = os.fsync
@@ -2449,7 +2529,7 @@ def test_a_manifest_that_cannot_be_written_after_a_move_ends_the_run(
     """The run ends with the group's outcome and a message that names the backup folder."""
     _ladder(root, "a.md", _growing(3))
     b_paths = _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     # A folder in the place of the temporary file makes the next write fail on every platform.
     _after_moving(monkeypatch, root / "a (1).md", (backup / "manifest.json.tmp").mkdir)
@@ -2481,7 +2561,7 @@ def test_failed_manifest_after_a_skip_does_not_imply_a_move(
     """
     paths = _ladder(root, "a.md", _growing(3))
     b_paths = _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     real_copy = cleanup._copy_backup
 
@@ -2530,7 +2610,7 @@ def test_a_journal_that_cannot_be_written_before_a_move_skips_the_group_and_ends
     """Nothing is moved when the backups cannot be put on record, and no other group is tried."""
     a_paths = _ladder(root, "a.md", _growing(3))
     b_paths = _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     backup.mkdir()
     # A folder in the place of the journal makes every write to it fail on every platform.
@@ -2559,7 +2639,7 @@ def test_a_journal_that_cannot_be_written_after_a_move_stops_the_run_before_the_
     """A move that cannot be put on record is the last change of the run."""
     plain, first, kept = _ladder(root, "a.md", _growing(3))
     b_paths = _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     journal = backup / "journal.jsonl"
 
@@ -2595,7 +2675,7 @@ def test_an_interrupt_is_not_hidden_by_a_manifest_that_cannot_be_written(
 ) -> None:
     """Ctrl+C still ends the run as Ctrl+C when the manifest cannot be rewritten, with a note."""
     _, first, _ = _ladder(root, "a.md", _growing(3))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
 
     def break_the_manifest_then_interrupt() -> None:
@@ -2623,7 +2703,7 @@ def test_missing_plain_file_group_renames_kept_copy(root: Path, tmp_path: Path) 
     _ladder(root, "x.md", ["unused", "x1", "x22"])
     (root / "x.md").unlink()
     report = _check(root, accepted=_accept(root, "x.md"))
-    planned, _ = plan_cleanup(report, skip_flagged=False)
+    planned = plan_cleanup(report, skip_flagged=False)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
@@ -2646,7 +2726,7 @@ def test_plain_name_held_by_a_folder_or_link_skips_its_group_before_any_backup(
     else:
         (tmp_path / "elsewhere").mkdir()
         make_folder_link(root / "x.md", tmp_path / "elsewhere")
-    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    planned = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
     backup = tmp_path / "backup"
 
     outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
@@ -2666,7 +2746,7 @@ def test_plain_name_taken_after_the_check_skips_its_group_before_any_backup(
 ) -> None:
     """A file or link that appears after the check holds the name, a dangling link included."""
     copies = _copies_without_plain_file(root, "x.md")
-    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    planned = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
     if holder == "file":
         (root / "x.md").write_text("a file that came after the check", encoding="utf-8")
     else:
@@ -2686,7 +2766,7 @@ def test_plain_name_that_cannot_be_looked_at_skips_its_group_before_any_backup(
     """An error other than "missing" while the plain name is looked at is not read as "free"."""
     copies = _copies_without_plain_file(root, "x.md")
     _ladder(root, "y.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    planned = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
     deny_path(monkeypatch, "stat", root / "x.md")
 
     outcomes = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -2707,7 +2787,7 @@ def test_plain_name_taken_during_the_run_still_stops_the_group_at_the_rename(
     A link whose target is missing takes the name as much as a folder does.
     """
     first, kept = _copies_without_plain_file(root, "x.md")
-    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    planned = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
     if holder == "folder":
         _after_moving(monkeypatch, first, (root / "x.md").mkdir)
     else:
@@ -2726,7 +2806,7 @@ def test_plain_name_that_cannot_be_looked_at_before_the_rename_stops_the_group(
 ) -> None:
     """After the first move an error other than "missing" at the last look is not "free"."""
     first, kept = _copies_without_plain_file(root, "x.md")
-    planned, _ = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
+    planned = plan_cleanup(_check(root, _accept(root, "x.md")), skip_flagged=False)
     _after_moving(monkeypatch, first, lambda: deny_path(monkeypatch, "stat", root / "x.md"))
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
@@ -2747,7 +2827,7 @@ def test_file_that_takes_the_plain_name_right_before_the_rename_is_not_replaced(
     and the rename used to have its file replaced on Linux and macOS, without a backup.
     """
     _plain, _first, kept = _ladder(root, "x.md", _growing(3))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    planned = plan_cleanup(_check(root), skip_flagged=True)
     real_rename = cleanup.rename_without_replacing
 
     def file_arrives_then_rename(source: Path, target: Path) -> None:
@@ -2910,7 +2990,7 @@ def test_failed_exclusive_rename_leaves_the_kept_copy_numbered_and_stops(
     """
     plain, kept = _ladder(root, "a.md", _growing(2))
     later = _ladder(root, "b.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
     rename = cleanup.rename_without_replacing
 
@@ -2950,7 +3030,7 @@ def test_copy_added_during_the_moves_stops_the_run(
     """A copy that arrives once a move is done ends its group as stopped, and the run too."""
     _plain, first, kept = _ladder(root, "x.md", _growing(3))
     _ladder(root, "y.md", _growing(2))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=True)
+    planned = plan_cleanup(_check(root), skip_flagged=True)
     newer = root / "x (3).md"
     _after_moving(monkeypatch, first, lambda: newer.write_text("a newer copy", encoding="utf-8"))
 
@@ -2982,7 +3062,7 @@ def test_accepted_group_with_differing_spellings_is_cleaned(
         path.write_text(content, encoding="utf-8", newline="")
         os.utime(path, ns=(T0 + seconds * 10**9, T0 + seconds * 10**9))
     report = _check(root, accepted=_accept(root, plain))
-    planned, _ = plan_cleanup(report, skip_flagged=False)
+    planned = plan_cleanup(report, skip_flagged=False)
     backup = tmp_path / "backup"
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
@@ -3002,7 +3082,7 @@ def test_compound_extension_group_keeps_the_highest_copy_under_the_plain_name(
         path = root / name
         path.write_bytes(b"line\n" * (number + 1))
         os.utime(path, ns=(T0 + number * 10**10, T0 + number * 10**10))
-    planned, _ = plan_cleanup(_check(root), skip_flagged=False)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
 
     (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
 
@@ -3016,10 +3096,10 @@ def test_files_sharing_a_copy_number_are_never_cleaned(root: Path) -> None:
     for name in ["archive.tar.gz", "archive (1).tar.gz", "archive.tar (1).gz"]:
         (root / name).write_bytes(b"same")
 
-    planned, flagged = plan_cleanup(_check(root), skip_flagged=True)
+    plan = plan_cleanup(_check(root), skip_flagged=True)
 
-    assert planned == []
-    assert [g.group.plain_name for g in flagged] == ["archive.tar.gz"]
+    assert plan.selected == []
+    assert [g.group.plain_name for g in plan.flagged] == ["archive.tar.gz"]
 
 
 def _after_moving(

@@ -31,6 +31,7 @@ from rich.text import Text
 from numbered_copies import __version__, fileops, keep_all
 from numbered_copies import review_trash as trash
 from numbered_copies.cleanup import (
+    CleanupPlan,
     CleanupRefusedError,
     CleanupStoppedError,
     GroupOutcome,
@@ -318,28 +319,19 @@ def clean(
     if report is None:
         return 2
     _print_report(report, diff=False, include_warned=include_warned)
-    incomplete = bool(report.scan.unreadable_dirs)
-    if apply and incomplete:
+    if apply and report.scan.unreadable_dirs:
         _console.print("[bold red]Not cleaning:[/] incomplete scan. Check folder access first.")
         return 2
     try:
-        planned, flagged = plan_cleanup(
-            report, skip_flagged=skip_flagged, include_warned=include_warned
-        )
+        plan = plan_cleanup(report, skip_flagged=skip_flagged, include_warned=include_warned)
     except CleanupRefusedError as error:
         _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
         return 2
-    planned_names = {p.report.group.relative_to(root) for p in planned}
-    warned_left = [
-        g
-        for g in report.groups
-        if g.verdict is Status.YELLOW and g.group.relative_to(root) not in planned_names
-    ]
-    _print_plan(planned, flagged, warned_left, root, incomplete=incomplete)
-    if incomplete:
+    _print_plan(plan)
+    if plan.incomplete:
         _console.print("[bold]Dry run:[/] nothing was changed. Check folder access and retry.")
         return 1
-    if not planned:
+    if not plan.selected:
         _console.print("Nothing to clean.")
         return 0
     if not apply:
@@ -358,16 +350,16 @@ def clean(
     except CleanupRefusedError as error:
         _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
         return 2
-    question = f"Backup folder: {escape(str(backup))}\n{_plan_summary(planned)}. Proceed?"
+    question = f"Backup folder: {escape(str(backup))}\n{_plan_summary(plan.selected)}. Proceed?"
     if not yes and not _confirm(question):
         _console.print("Cancelled; nothing was changed.")
         return 1
-    has_keep_all = any(p.report.keep_all for p in planned)
+    has_keep_all = any(p.report.keep_all for p in plan.selected)
     try:
         with Progress(console=_console, transient=True) as progress:
-            task = progress.add_task("Cleaning", total=len(planned))
+            task = progress.add_task("Cleaning", total=len(plan.selected))
             outcomes = apply_cleanup(
-                planned,
+                plan,
                 root=root,
                 backup_dir=backup,
                 on_group=lambda _outcome: progress.advance(task),
@@ -1220,40 +1212,31 @@ def _plan_summary(planned: list[PlannedGroup]) -> str:
     )
 
 
-def _print_plan(
-    planned: list[PlannedGroup],
-    flagged: list[GroupReport],
-    warned_left: list[GroupReport],
-    root: Path,
-    *,
-    incomplete: bool,
-) -> None:
+def _print_plan(plan: CleanupPlan) -> None:
     """Print which groups a cleanup would change, and which groups it leaves alone.
 
     Args:
-        planned: Groups to clean.
-        flagged: Flagged groups left out.
-        warned_left: Warned groups left out because --include-warned was not given.
-        root: The scanned folder, for relative paths.
-        incomplete: Whether a folder could not be listed, blocking cleanup.
+        plan: Selection and omissions for the scanned folder.
     """
-    title = "Partial plan" if incomplete else "Plan"
+    title = "Partial plan" if plan.incomplete else "Plan"
+    warned = len(plan.omitted_warned)
     _console.print(
-        f"[bold]{title}:[/] {_plan_summary(planned)}.\n"
-        f"Left alone: {len(flagged)} flagged and {len(warned_left)} warned groups"
-        + (" (add --include-warned to clean those)." if warned_left and not incomplete else ".")
+        f"[bold]{title}:[/] {_plan_summary(plan.selected)}.\n"
+        f"Left alone: {len(plan.flagged)} flagged and {warned} warned groups"
+        + (" (add --include-warned to clean those)." if warned and not plan.incomplete else ".")
     )
-    if not planned:
+    if not plan.selected:
         return
     table = Table(title_justify="left")
     table.add_column("Group")
     table.add_column("Keep", justify="center")
     table.add_column("Move to originals/")
-    for plan in planned:
+    for planned in plan.selected:
+        group = planned.report.group
         table.add_row(
-            escape(plan.report.group.relative_to(root)),
-            "keep-all" if plan.report.keep_all else copy_label(plan.report.group.max_number),
-            ", ".join(copy_label(c.number) for c in plan.move),
+            escape(group.relative_to(plan.root)),
+            "keep-all" if planned.report.keep_all else copy_label(group.max_number),
+            ", ".join(copy_label(c.number) for c in planned.move),
         )
     _console.print(table)
 

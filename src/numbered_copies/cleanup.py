@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from numbered_copies.rules import FolderReport, GroupReport
 
 __all__ = [
+    "CleanupPlan",
     "CleanupRefusedError",
     "CleanupStoppedError",
     "GroupOutcome",
@@ -79,12 +80,31 @@ class PlannedGroup:
         report: The group's check report; its contents hold the hashes to verify against.
         move: Older originals, from the highest number down to the plain file.
         rename: Each copy that takes a new name, paired with its destination.
-        trust_from: Independent tree to keep separate from the backup.
     """
 
     report: GroupReport
     move: list[CopyFile]
     rename: list[tuple[CopyFile, Path]]
+
+
+@dataclass(frozen=True)
+class CleanupPlan:
+    """The cleanup selection and the scan it depends on.
+
+    Attributes:
+        root: Absolute path of the scanned folder.
+        incomplete: Whether any folder could not be listed, allowing only a preview.
+        selected: Groups to clean, in scan order.
+        flagged: Flagged groups left out by request.
+        omitted_warned: Warned groups left out without ``--include-warned``.
+        trust_from: Independent tree to keep separate from the backup.
+    """
+
+    root: Path
+    incomplete: bool
+    selected: list[PlannedGroup]
+    flagged: list[GroupReport]
+    omitted_warned: list[GroupReport]
     trust_from: Path | None
 
 
@@ -137,7 +157,7 @@ class _RecordError(Exception):
 
 def plan_cleanup(
     report: FolderReport, *, skip_flagged: bool, include_warned: bool = False
-) -> tuple[list[PlannedGroup], list[GroupReport]]:
+) -> CleanupPlan:
     """Decide which groups to clean and in which order to move their copies.
 
     Clear groups and accepted groups are always planned, except an accepted group inside a
@@ -150,21 +170,21 @@ def plan_cleanup(
             accepted, and accepted groups inside numbered folders.
 
     Returns:
-        tuple[list[PlannedGroup], list[GroupReport]]: The groups to clean and the flagged
-            groups left out.
+        CleanupPlan: The selection and omissions, for preview only if the scan was incomplete.
 
     Raises:
         CleanupRefusedError: For an unsafe keep-all request or an unskipped flagged group.
     """
     _check_destinations(report.groups)
-    flagged = [g for g in report.groups if g.verdict is Status.RED]
-    if flagged and not skip_flagged:
-        raise CleanupRefusedError(_flagged_refusal(flagged, report.scan.root))
-    planned = []
+    selected = []
+    flagged = []
+    omitted_warned = []
     for group_report in report.groups:
         if group_report.verdict is Status.RED:
+            flagged.append(group_report)
             continue
-        if needs_include_warned(group_report) and not include_warned:
+        if not include_warned and needs_include_warned(group_report):
+            omitted_warned.append(group_report)
             continue
         group = group_report.group
         if group_report.keep_all:
@@ -173,8 +193,17 @@ def plan_cleanup(
         else:
             move = [c for c in reversed(group.copies.values()) if c.number != group.max_number]
             rename = [(group.kept, group.plain_path)]
-        planned.append(PlannedGroup(group_report, move, rename, report.trust_from))
-    return planned, flagged
+        selected.append(PlannedGroup(group_report, move, rename))
+    if flagged and not skip_flagged:
+        raise CleanupRefusedError(_flagged_refusal(flagged, report.scan.root))
+    return CleanupPlan(
+        root=report.scan.root,
+        incomplete=bool(report.scan.unreadable_dirs),
+        selected=selected,
+        flagged=flagged,
+        omitted_warned=omitted_warned,
+        trust_from=report.trust_from,
+    )
 
 
 def needs_include_warned(group_report: GroupReport) -> bool:
@@ -327,7 +356,7 @@ def check_backup_dir(root: Path, backup_dir: Path) -> None:
 
 
 def apply_cleanup(
-    plan: list[PlannedGroup],
+    plan: CleanupPlan,
     *,
     root: Path,
     backup_dir: Path,
@@ -354,8 +383,8 @@ def apply_cleanup(
     be written: nothing has been copied or moved at that point.
 
     Args:
-        plan: Groups from `plan_cleanup`.
-        root: The scanned folder; backups keep paths relative to it.
+        plan: Selection from `plan_cleanup` for a complete scan.
+        root: Must name the same path as the scanned folder. Backups keep paths relative to it.
         backup_dir: Empty or missing folder outside `root` on the same filesystem, for
             the snapshots, originals and records. No other run may use it.
         on_group: Called with each group's outcome, for progress output. The manifest may
@@ -377,10 +406,16 @@ def apply_cleanup(
             still raised, with a note about it. Any other exception that is not an ``OSError``
             is recorded and re-raised the same way.
     """
+    if plan.incomplete:
+        raise CleanupRefusedError("incomplete scan. Check folder access first.")
+    root = root.absolute()
+    # Windows Path equality ignores case even in a case-sensitive folder.
+    if str(root) != str(plan.root):
+        raise CleanupRefusedError("The cleanup root must match the scanned folder.")
     check_cleanup_volume(root)
-    _check_destinations([p.report for p in plan])
-    for trust_from in {p.trust_from for p in plan if p.trust_from is not None}:
-        check_trust_from(root, trust_from, backup_dir)
+    _check_destinations([p.report for p in plan.selected])
+    if plan.trust_from is not None:
+        check_trust_from(root, plan.trust_from, backup_dir)
     try:
         existed = _exists(backup_dir)
     except OSError as error:
@@ -394,7 +429,7 @@ def apply_cleanup(
         "root": str(root),
         "backup_dir": str(backup_dir),
         "started": datetime.now(tz=UTC).astimezone().isoformat(timespec="seconds"),
-        "plan": [_plan_entry(planned, root, backup_dir) for planned in plan],
+        "plan": [_plan_entry(planned, root, backup_dir) for planned in plan.selected],
         "groups": recorded,
     }
     try:
@@ -407,13 +442,19 @@ def apply_cleanup(
             "try again."
         ) from error
     outcomes = []
-    for planned in plan:
+    for planned in plan.selected:
         name = planned.report.group.relative_to(root)
         actions: list[dict[str, object]] = []
         problem: str | None = None
         journal_failed = False
         try:
-            outcome = _clean_group(planned, root=root, backup_dir=backup_dir, actions=actions)
+            outcome = _clean_group(
+                planned,
+                root=root,
+                trust_from=plan.trust_from,
+                backup_dir=backup_dir,
+                actions=actions,
+            )
         except _RecordError as error:
             # The group ends where it is, and so does the run: nothing may change without a record.
             problem = str(error)
@@ -432,7 +473,9 @@ def apply_cleanup(
         recorded.append(asdict(outcome))
         # The journal already holds the actions. Rewriting the whole plan and all earlier
         # outcomes after every group would make the bytes written grow quadratically.
-        ending = journal_failed or outcome.status == "stopped" or len(outcomes) == len(plan)
+        ending = (
+            journal_failed or outcome.status == "stopped" or len(outcomes) == len(plan.selected)
+        )
         manifest_written = False
         if len(outcomes) == 1 or ending:
             try:
@@ -739,13 +782,19 @@ def _plan_entry(planned: PlannedGroup, root: Path, backup_dir: Path) -> dict[str
 
 
 def _clean_group(
-    planned: PlannedGroup, *, root: Path, backup_dir: Path, actions: list[dict[str, object]]
+    planned: PlannedGroup,
+    *,
+    root: Path,
+    trust_from: Path | None,
+    backup_dir: Path,
+    actions: list[dict[str, object]],
 ) -> GroupOutcome:
     """Back up, move, rename, and verify one group.
 
     Args:
         planned: The group's plan.
         root: The scanned folder.
+        trust_from: Independent tree for rechecking automatic acceptances.
         backup_dir: The backup folder.
         actions: List the performed actions are appended to, so they survive an exception.
 
@@ -768,7 +817,7 @@ def _clean_group(
 
     # 1. Every copy must still be exactly what the check saw, the group must be changeable, and
     # the plain name must be free for the kept copy.
-    if planned.trust_from is not None or planned.report.keep_all:
+    if trust_from is not None or planned.report.keep_all:
         fileops.check_folders(group.folder)
     for number, copy in group.copies.items():
         if not matches(copy, hashes[number]):
@@ -819,7 +868,7 @@ def _clean_group(
     # 3. Every copy, the kept one too, must still be what the check saw, now that it is backed up,
     # and the folder must hold no other file of the group's name, such as a newer copy that a sync
     # client added since the check.
-    if planned.trust_from is not None or planned.report.keep_all:
+    if trust_from is not None or planned.report.keep_all:
         fileops.check_folders(group.folder)
     for number, copy in group.copies.items():
         if not matches(copy, hashes[number]):
@@ -833,8 +882,8 @@ def _clean_group(
         return GroupOutcome(name, "skipped", detail, actions)
     trusted = planned.report.trusted_path
     if trusted is not None and (
-        planned.trust_from is None
-        or not trusted_match(planned.trust_from, trusted, planned.report)
+        trust_from is None
+        or not trusted_match(trust_from, trusted, planned.report)
         or not group_unchanged(group)
     ):
         return GroupOutcome(

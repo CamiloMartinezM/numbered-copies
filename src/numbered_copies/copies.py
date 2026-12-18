@@ -163,7 +163,7 @@ class ScanResult:
     """Everything one scan of a folder found.
 
     Attributes:
-        root: The scanned folder as given.
+        root: Absolute path of the scanned folder, without resolving links.
         files_scanned: Number of files seen.
         groups: Groups sorted by their relative path.
         numbered_dirs: Folders recognized by `is_numbered_folder_name` (reported, not grouped).
@@ -306,7 +306,8 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
 
     A group needs at least two files: the plain file and a copy, or two copies. A numbered
     file that is in no group, with a number below 1000, is reported as a lone file. Symlinked
-    folders and Windows junctions are not followed, and paths stay as walked from `root`.
+    folders and Windows junctions are not followed. Anchor relative paths at scan time
+    so a later change of working folder cannot redirect the check or cleanup.
 
     Args:
         root: Folder to scan.
@@ -319,6 +320,7 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
     Raises:
         NotADirectoryError: If `root` is not an existing folder.
     """
+    root = root.absolute()
     if not root.is_dir():
         raise NotADirectoryError(f"Not a folder: {root}")
 

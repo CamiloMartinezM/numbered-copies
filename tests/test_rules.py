@@ -598,7 +598,7 @@ def test_rule10_warns_groups_inside_numbered_folders_with_a_dot(
     report = check_folder(scan_folder(tmp_path))
 
     assert [d.name for d in report.scan.numbered_dirs] == [folder]
-    assert plan_cleanup(report, skip_flagged=False)[0] == []
+    assert plan_cleanup(report, skip_flagged=False).selected == []
     assert _status(report, 10) is Status.YELLOW
     assert len(report.groups) == 2
     for group in report.groups:
@@ -756,11 +756,9 @@ def test_a_line_end_in_a_file_name_cannot_smuggle_an_entry_into_the_flagged_file
     accepted = read_accept_file(flagged_file)
 
     assert accepted == {}
-    planned, left_out = plan_cleanup(
-        check_folder(scan_folder(tmp_path), accepted=accepted), skip_flagged=True
-    )
-    assert planned == []
-    assert len(left_out) == 2
+    plan = plan_cleanup(check_folder(scan_folder(tmp_path), accepted=accepted), skip_flagged=True)
+    assert plan.selected == []
+    assert len(plan.flagged) == 2
 
 
 def test_a_line_end_in_a_name_a_reason_quotes_cannot_smuggle_an_entry(tmp_path: Path) -> None:

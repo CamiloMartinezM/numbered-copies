@@ -18,6 +18,8 @@
 
 - The scan collects files and folders in one walk. If any folder could not be listed, `clean --apply` refuses with exit 2 before confirmation or backup, even with nothing planned. A dry run shows a partial plan and exits 1 unless another refusal takes precedence. The exit codes of `scan` and `check` are unchanged (#59).
 
+- For Python callers, `plan_cleanup` now returns a `CleanupPlan` to pass to `apply_cleanup`. The plan records the absolute scan path, whether any folders were unreadable and which groups were selected or left out. Applying an incomplete plan or using a different root raises `CleanupRefusedError` before backup, even with no selected groups (#95).
+
 - `clean --apply` saves verified snapshots under `files/` and atomically moves older originals to `originals/` without replacing existing entries. Late writes survive separately from the snapshots. A mismatch after a move stops cleanup. The backup folder must be on the same filesystem and needs space for both trees. The plan and journal now describe moves for recovery after interruption (#48).
 - `clean --apply` writes the full manifest before cleanup, after the first group and at the end of the run. The journal records verified backups before the first move and each move and rename immediately afterward. After an abrupt exit, check the journal for groups beyond the last manifest snapshot (#47).
 - The help and header for `--write-flagged` now explain why a line separator in a path prevents an entry. The summary counts these omissions separately from rule 9 failures (#73).
