@@ -620,21 +620,80 @@ def test_check_names_every_unusable_output_path(
     assert f"--write-flagged: {tmp_path} " in out
 
 
-def test_check_refreshes_empty_files_and_its_own_reports(root: Path, tmp_path: Path) -> None:
-    """An empty destination and a report from a previous run can both be used."""
+@pytest.mark.parametrize("older_format", [False, True])
+def test_check_refreshes_empty_files_and_its_own_reports(
+    root: Path, tmp_path: Path, *, older_format: bool
+) -> None:
+    """Empty files and earlier reports, including those before lone_files, can be reused."""
     report = tmp_path / "report.json"
     flagged = tmp_path / "flagged.txt"
     report.touch()
     flagged.touch()
     arguments = ("check", root, "--json", report, "--write-flagged", flagged)
     assert _run(*arguments) == 0
-    assert json.loads(report.read_bytes())["verdict"] == "green"
+    first = json.loads(report.read_bytes())
+    assert first["verdict"] == "green"
     assert "a.md" not in flagged.read_text(encoding="utf-8")
+
+    if older_format:
+        first["tool"] = "numbered-copies 0.0.9"
+        del first["lone_files"]
+        report.write_text(json.dumps(first), encoding="utf-8")
 
     _ladder(root, "a.md", ["longer text", "short"])
     assert _run(*arguments) == 2
     assert json.loads(report.read_bytes())["verdict"] == "red"
     assert "a.md" in flagged.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        b'{"tool":"numbered-copies-helper","preferences":{"backups":true}}',
+        b'{"tool":"numbered-copies 0.1.0","preferences":{"backups":true}}',
+    ],
+)
+def test_check_preserves_json_preferences_before_scanning(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original: bytes
+) -> None:
+    """Even an exact tool marker does not make a configuration file a report."""
+    path = tmp_path / "settings.json"
+    flagged = tmp_path / "flagged.txt"
+    path.write_bytes(original)
+    scan = Mock(wraps=scan_folder)
+    monkeypatch.setattr(cli, "scan_folder", scan)
+
+    assert _run("check", root, "--json", path, "--write-flagged", flagged) == 2
+    assert path.read_bytes() == original
+    assert not flagged.exists()
+    scan.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("tool", "numbered-copies-helper 0.1.0"),
+        ("tool", "numbered-copies"),
+        ("tool", "numbered-copies 0.1.0 extra"),
+        ("files_scanned", True),
+        ("rules", []),
+        ("rules", [{}]),
+        ("groups", {}),
+    ],
+)
+def test_check_refuses_json_with_invalid_report_fields(
+    root: Path, tmp_path: Path, field: str, value: object
+) -> None:
+    """A reusable report needs both a precise marker and recognizable report fields."""
+    path = tmp_path / "report.json"
+    assert _run("check", root, "--json", path) == 0
+    report = json.loads(path.read_bytes())
+    report[field] = value
+    original = json.dumps(report).encode()
+    path.write_bytes(original)
+
+    assert _run("check", root, "--json", path) == 2
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize("option", ["--json", "--write-flagged"])
@@ -689,7 +748,9 @@ def test_check_cannot_overwrite_a_cleanup_manifest(root: Path, tmp_path: Path) -
     assert manifest.read_bytes() == original
 
 
-def test_a_reviewed_flagged_file_protects_both_outputs(root: Path, tmp_path: Path) -> None:
+def test_a_reviewed_flagged_file_protects_both_outputs(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An uncommented acceptance prevents either report from being written."""
     _ladder(root, "note.md", ["longer", "x"])
     flagged = tmp_path / "review.txt"
@@ -697,6 +758,9 @@ def test_a_reviewed_flagged_file_protects_both_outputs(root: Path, tmp_path: Pat
     _run("check", root, "--write-flagged", flagged)
     _uncomment_all(flagged)
     reviewed = flagged.read_bytes()
+    monkeypatch.setattr(
+        cli, "scan_folder", lambda *_args, **_kwargs: pytest.fail("unexpected scan")
+    )
     assert _run("check", root, "--json", report, "--write-flagged", flagged) == 2
     assert not report.exists()
     assert flagged.read_bytes() == reviewed
