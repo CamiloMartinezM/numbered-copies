@@ -523,6 +523,69 @@ def test_changes_during_preparation_stop_before_the_first_move(
     assert not (backup / "originals" / "Note.md").exists()
 
 
+@pytest.mark.parametrize(
+    ("folder", "damage", "seconds"), [("staged", b"old and bad", 1), ("files", b"bad", 0)]
+)
+def test_damaged_second_restore_file_stops_before_any_move(
+    trees: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    folder: str,
+    damage: bytes,
+    seconds: int,
+) -> None:
+    """Damage the last selection after copying, preserving its size and timestamp."""
+    vault, mirror, backup = trees
+    _write(vault / "next.md", b"old", 0)
+    _group(mirror, "next.md")
+    before = _contents(vault), _contents(mirror)
+    target = backup / folder / "next.md"
+    real_copy = cleanup.copy_verified
+
+    def damage_after_staging(source: Path, dest: Path, sha256: str | None) -> bool:
+        """Corrupt one saved file after the last replacement passed verification."""
+        verified = real_copy(source, dest, sha256)
+        if dest == backup / "staged" / "next.md":
+            _write(target, damage, seconds)
+        return verified
+
+    monkeypatch.setattr(cleanup, "copy_verified", damage_after_staging)
+    assert _apply(vault, mirror, backup, "--restore", "next.md") == 3
+    assert target.read_bytes() == damage
+    assert (_contents(vault), _contents(mirror)) == before
+    assert not _contents(backup / "originals")
+
+
+@pytest.mark.parametrize("folder", ["staged", "files"])
+def test_damage_after_first_install_stops_before_moving_second_note(
+    trees: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: str,
+) -> None:
+    """A later change leaves the first restore in place and the second note untouched."""
+    vault, mirror, backup = trees
+    _write(vault / "next.md", b"old", 0)
+    _group(mirror, "next.md")
+    sources = _contents(mirror)
+    rename = cleanup.rename_without_replacing
+
+    def damage_after_install(source: Path, target: Path) -> None:
+        """Damage the next note's saved file once the first replacement is live."""
+        rename(source, target)
+        if target == vault / "Note.md":
+            (backup / folder / "next.md").write_bytes(b"edit")
+
+    monkeypatch.setattr(cleanup, "rename_without_replacing", damage_after_install)
+    assert _apply(vault, mirror, backup, "--restore", "next.md") == 3
+    assert _contents(vault) == {"Note.md": b"old and new", "next.md": b"old"}
+    assert _contents(mirror) == sources
+    assert _contents(backup / "originals") == {"Note.md": b"old"}
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Keep sync paused" in out
+    assert "manifest.json" in out
+    assert "originals/" in out
+
+
 @pytest.mark.parametrize("arrival", ["edit", "occupy"])
 def test_late_edit_or_taken_original_is_never_overwritten(
     trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, arrival: str
