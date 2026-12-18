@@ -654,6 +654,8 @@ def merge_folders(
         reason = "Interrupted" if interrupted else f"Stopped: {error}"
         _print_line(f"{reason}. Keep sync paused. The merge may be partial.")
         _print_line(f"Check {backup} for manifest.json and files/.")
+        if isinstance(error, FileExistsError):
+            _print_line("Check the folder listing. A short name may refer to another entry.")
         _console.print("Compare both paths and hashes before recovery.")
         return 130 if interrupted else 3
     _print_line(f"Merged. Recovery files: {backup}")

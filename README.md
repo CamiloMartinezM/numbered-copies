@@ -131,6 +131,8 @@ An incomplete listing, unreadable file, link, junction, special file, file/folde
 
 Before any move, the command writes `manifest.json`, saves verified snapshots under `files/D.v1/` and `files/D.v1 (1)/`, and checks the plan again. Each move is atomic and refuses to replace an occupied name. The whole merge can stop partway through. Only empty source folders are removed.
 
+On NTFS, a numbered copy can get a short name such as `ABCDEF~2.MD`. To protect incoming names, the command creates folders first and, within each folder, moves files that keep their names before making numbered copies. Even a file that keeps its long name can get a new short name when moved. Preview cannot see that alias. If it takes a later destination, the merge stops with exit 3. Check the exact names in the folder listing before recovery. The planned path may now open a different file.
+
 **If a merge stops**, keep sync paused. The manifest lists planned changes. Inspect both `path` and `to` for every file and compare their SHA-256 hashes with `sha256` and the snapshot at `backup`. Preserve late edits separately. To undo a move, recreate missing source folders from `remove` in reverse order and restore verified files only to vacant paths. Check the folders in `create` before removing any empty ones. There is no automatic rollback.
 
 `merge-folders` exits 0 for preview or success, 1 for cancellation, 2 for refusal, 3 for a stopped merge and 130 for Ctrl+C.

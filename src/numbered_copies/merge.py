@@ -238,7 +238,7 @@ def _merge_names(target: Path, incoming: _Folder, existing: _Folder | None) -> d
         existing: Destination entries, if the folder exists.
 
     Returns:
-        dict[str, str]: Original and final spelling of every incoming file.
+        dict[str, str]: Original and final spellings in move order.
 
     Raises:
         ValueError: If a name is ambiguous or would make an unsafe group.
@@ -261,8 +261,10 @@ def _merge_names(target: Path, incoming: _Folder, existing: _Folder | None) -> d
     keys = {_key(n) for n in reserved}
     if len(keys) != len(reserved):
         raise ValueError(f"Ambiguous spellings in {target}")
+    # Folders are created first. Move unchanged names before generated copies so
+    # NTFS cannot assign a copy a short name promised to another incoming entry.
     result = {}
-    for name in incoming.files:
+    for name in sorted(incoming.files, key=lambda name: name in kept):
         new = name
         if name in kept:
             suffix = copy_suffix(name)
