@@ -87,7 +87,7 @@ def compare_folders(vault: Path, mirror: Path) -> list[Finding]:
             relative = (folder / name).relative_to(vault).as_posix()
             notes[group_key(relative)].append(relative)
     for folder, names in _note_folders(mirror, mirror_errors):
-        found, _ = groups_in_folder(folder, names, follow_symlinks=False)
+        found, _ = groups_in_folder(folder, names)
         for group in found:
             groups[group_key(group.relative_to(mirror))].append(group)
         # A lone note under a different spelling of the folder can shadow a group.
@@ -304,7 +304,6 @@ def _compare_note(vault: Path, path: str, group: Group) -> Finding:
             file.path,
             scanned_size=file.size,
             scanned_mtime_ns=file.mtime_ns,
-            opener=fileops.open_regular_file,
         )
         for n, file in group.copies.items()
     }
@@ -312,7 +311,6 @@ def _compare_note(vault: Path, path: str, group: Group) -> Finding:
         target,
         scanned_size=note.size,
         scanned_mtime_ns=note.mtime_ns,
-        opener=fileops.open_regular_file,
     )
     hashes = {n: c.sha256 for n, c in contents.items() if c.sha256 is not None}
     if (

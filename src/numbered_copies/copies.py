@@ -21,8 +21,7 @@ from numbered_copies import fileops
 from numbered_copies.files import walk_tree
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
-    from typing import BinaryIO
+    from collections.abc import Iterable, Sequence
 
 __all__ = [
     "TEXT_SIZE_LIMIT",
@@ -195,9 +194,9 @@ class FileContent:
         kind: ``"text"``, ``"binary"`` (a NUL byte, or bytes that are not UTF-8), ``"empty"``,
             or ``"too large"`` (above `TEXT_SIZE_LIMIT`: hashed, not decoded); None when the
             file could not be read.
-        changed_during_check: True when the size or modification time seen while reading was
-            not the scanned one, or changed during the read. No state of such a file is judged,
-            so its hash, text and kind are None too.
+        changed_during_check: True when the size or modification time differs from the scan,
+            the bytes read disagree with the size, or the file changes during the read.
+            No state of such a file is judged, so its hash, text and kind are None too.
     """
 
     sha256: str | None
@@ -374,20 +373,17 @@ def read_content(
     *,
     scanned_size: int | None = None,
     scanned_mtime_ns: int | None = None,
-    opener: Callable[[Path], BinaryIO] | None = None,
 ) -> FileContent:
-    """Hash a file and decode it as UTF-8 text when possible.
+    """Hash a regular file without following links and decode it as UTF-8 when possible.
 
-    The size and modification time are taken from the open file before and after reading. If
-    either differs from the scanned value, or changed during the read, the file changed during
-    the check and nothing it held is reported, so one result never mixes two states.
+    Check the open file against the scan and verify that the same name still points to it
+    after the read. Read at most one byte beyond the original size to detect a growing file.
 
     Args:
         path: File to read.
         scanned_size: Size the scan saw, in bytes; None skips that comparison.
         scanned_mtime_ns: Modification time the scan saw, in nanoseconds; None skips that
             comparison.
-        opener: Open the input for a binary read, for example without following links.
 
     Returns:
         FileContent: The SHA-256 digest, the kind of content and the text (None for binary or
@@ -397,20 +393,30 @@ def read_content(
     digest = hashlib.sha256()
     data: bytes | None = None  # stays None for files above the text-size limit
     try:
-        with opener(path) if opener else path.open("rb") as handle:
+        with fileops.open_regular_file(path) as handle:
             before = os.fstat(handle.fileno())
-            if before.st_size <= TEXT_SIZE_LIMIT:
-                data = handle.read()
+            remaining = before.st_size
+            if remaining <= TEXT_SIZE_LIMIT:
+                data = handle.read(remaining)
                 digest.update(data)
+                remaining -= len(data)
             else:
-                while chunk := handle.read(_HASH_CHUNK):
+                while remaining and (chunk := handle.read(min(remaining, _HASH_CHUNK))):
                     digest.update(chunk)
+                    remaining -= len(chunk)
+            wrong_size = remaining != 0 or bool(handle.read(1))
             after = os.fstat(handle.fileno())
+            current = path.lstat()
     except OSError as error:
         return FileContent(sha256=None, text=None, error=f"{type(error).__name__}: {error}")
 
     seen = (before.st_size, before.st_mtime_ns)
-    changed_while_reading = seen != (after.st_size, after.st_mtime_ns)
+    changed_while_reading = (
+        wrong_size
+        or not os.path.samestat(before, current)
+        or seen != (after.st_size, after.st_mtime_ns)
+        or seen != (current.st_size, current.st_mtime_ns)
+    )
     differs_from_scan = (scanned_size is not None and scanned_size != before.st_size) or (
         scanned_mtime_ns is not None and scanned_mtime_ns != before.st_mtime_ns
     )
@@ -437,15 +443,12 @@ def read_content(
     return FileContent(sha256=digest.hexdigest(), text=text, error=None, kind=kind)
 
 
-def groups_in_folder(
-    folder: Path, names: set[str], *, follow_symlinks: bool = True
-) -> tuple[list[Group], list[Path]]:
+def groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[Path]]:
     """Group the files of one folder by plain name, ignoring case, and find its lone files.
 
     Args:
         folder: The folder.
         names: The names of the files in it.
-        follow_symlinks: Whether to read metadata from the target of a file link.
 
     Returns:
         tuple[list[Group], list[Path]]: The groups and the lone numbered files, each in no
@@ -494,7 +497,7 @@ def groups_in_folder(
     groups = []
     for key, members in numbered.items():
         all_copies = [
-            _stat_copy(folder / name, number, follow_symlinks=follow_symlinks)
+            _stat_copy(folder / name, number)
             for number, slot_names in sorted(members.items())
             for name in slot_names
         ]
@@ -550,7 +553,7 @@ def group_unchanged(group: Group) -> bool:
         for p in group.folder.iterdir()
         if p.suffix.casefold() == suffix and (not S_ISDIR(p.lstat().st_mode) or p.is_junction())
     }
-    current, _ = groups_in_folder(group.folder, names, follow_symlinks=False)
+    current, _ = groups_in_folder(group.folder, names)
     return group in current
 
 
@@ -587,24 +590,23 @@ def check_nesting(group: Group, names: Iterable[str]) -> None:
             continue
     if not files:
         return
-    current, _ = groups_in_folder(group.folder, original | files, follow_symlinks=False)
+    current, _ = groups_in_folder(group.folder, original | files)
     if any(g.nested and group_key(g.plain_name) == key for g in current):
         raise OSError(f"nested copies involving {group.plain_name} (rule 9)")
 
 
-def _stat_copy(path: Path, number: int, *, follow_symlinks: bool) -> CopyFile:
-    """Stat one file of a group.
+def _stat_copy(path: Path, number: int) -> CopyFile:
+    """Record metadata for the group entry itself without following a file link.
 
     Args:
         path: The file.
         number: Its copy number (0 for the plain file).
-        follow_symlinks: Whether to stat the target of a file link.
 
     Returns:
         CopyFile: Size and modification time, both None if the file cannot be stat'ed.
     """
     try:
-        stat = os.stat(path, follow_symlinks=follow_symlinks)
+        stat = path.lstat()
     except OSError:
         return CopyFile(path, number, None, None)
     return CopyFile(path, number, stat.st_size, stat.st_mtime_ns)
