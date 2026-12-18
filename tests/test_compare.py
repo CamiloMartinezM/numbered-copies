@@ -65,6 +65,58 @@ def test_read_only_comparison_prioritizes_hashes_then_strict_time(
     assert not backup.exists()
 
 
+@pytest.mark.parametrize("apply", [False, True])
+def test_restore_shows_line_loss_only_for_the_selected_warned_note(
+    trees: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    apply: bool,
+) -> None:
+    """Preview and confirmation distinguish a replaced line from an added one."""
+    vault, mirror, backup = trees
+    _write(vault / "Ideas/Edit.md", b"old", 0)
+    _group(mirror, "ideas/edit.md", kept=b"replacement")
+    _write(vault / "clear.md", b"old", 0)
+    _group(mirror, "clear.md", kept=b"old\nnew")
+    _write(vault / "short.md", b"old", 0)
+    _group(mirror, "short.md", kept=b"x")
+    before = _contents(vault), _contents(mirror)
+    selection = ("--restore", "Ideas/Edit.md", "--restore", "clear.md", "--backup-dir", backup)
+
+    if apply:
+        monkeypatch.setattr(sys, "stdin", io.StringIO("n\n"))
+        assert _compare(vault, mirror, *selection, "--apply") == 1
+    else:
+        assert _compare(vault, mirror, *selection) == 0
+
+    out = capsys.readouterr().out
+    plan, end, _ = out.partition("Proceed?" if apply else "Dry run")
+    assert end
+    assert "restore blocked by rule 3" in " ".join(plan.split())
+    assert "Restore clear.md from" in plan
+    warning = "Warning for Ideas/Edit.md (rule 8)"
+    assert f"{warning}: 1 line of other copies not in (1) (plain: 1)" in plan
+    assert out.count("Warning") == 1  # Neither clear.md nor the unselected Note.md.
+    assert before == (_contents(vault), _contents(mirror))
+    assert not backup.exists()
+
+
+def test_restore_shows_all_warnings_for_a_tied_copy(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An eligible note can have both time and content warnings."""
+    vault, mirror, _ = trees
+    _write(mirror / "note.md", b"old", 1)
+    assert _compare(vault, mirror, "--restore", "Note.md") == 0
+    out = capsys.readouterr().out
+    assert "rule 6" in out
+    assert "shares its time with plain" in out
+    assert "rule 7" in out
+    assert "share the newest time with different content" in out
+    assert "rule 8" in out
+
+
 def test_restore_only_reviewed_notes_and_recover_originals(
     trees: tuple[Path, Path, Path],
 ) -> None:

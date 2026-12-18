@@ -471,6 +471,8 @@ def compare(
         name = item.note.path.relative_to(vault).as_posix()
         source = item.group.kept.path.relative_to(mirror).as_posix()
         _console.print(Text(f"Restore {name} from {source}"))
+        for warning in item.warnings:
+            _print_line(f"  Warning for {name} (rule {warning.rule}): {warning.detail}")
     if not apply:
         _console.print("Dry run. Nothing changed. Add --apply and --backup-dir to restore.")
         return 0
