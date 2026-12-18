@@ -1582,7 +1582,9 @@ def test_keep_all_rechecks_after_snapshots(
     assert last.exists()
 
 
-@pytest.mark.parametrize("event", ["arrival", "edit", "extra", "interrupt", "journal"])
+@pytest.mark.parametrize(
+    "event", ["arrival", "edit", "extra", "interrupt", "journal", "journal and manifest"]
+)
 def test_partial_keep_all_stops_with_recovery_paths(
     root: Path,
     tmp_path: Path,
@@ -1614,8 +1616,10 @@ def test_partial_keep_all_stops_with_recovery_paths(
         rename(source, target)
         if event == "interrupt":
             raise KeyboardInterrupt
-        if event == "journal":
+        if event in {"journal", "journal and manifest"}:
             (tmp_path / "linked").hardlink_to(backup / "journal.jsonl")
+        if event == "journal and manifest":
+            (backup / "manifest.json.tmp").mkdir()
         if source.name == "x (2).md":
             if event == "edit":
                 (root / "x - 1.md").write_bytes(b"late")
@@ -1625,18 +1629,26 @@ def test_partial_keep_all_stops_with_recovery_paths(
     monkeypatch.setattr(cleanup, "rename_without_replacing", rename_then_change)
     code = _run("clean", root, "--accept", review, "--apply", "--yes", "--backup-dir", backup)
     assert code == (130 if event == "interrupt" else 3)
-    assert "manifest.json" in capsys.readouterr().out
+    output = " ".join(capsys.readouterr().out.split())
+    assert "manifest.json" in output
     assert (root / "z (1).md").exists()
     assert (backup / "files/x (1).md").read_bytes() == b"one"
     assert (backup / "files/x (2).md").read_bytes() == b"two"
     manifest = json.loads((backup / "manifest.json").read_bytes())
-    assert manifest["groups"][0]["status"] == "stopped"
     assert Path(manifest["plan"][0]["rename"][0]["to"]).exists()
+    if event == "journal and manifest":
+        assert manifest["groups"] == []
+        assert "stopped" in output
+        assert "earlier snapshot" in output
+        assert "journal.jsonl may be missing" in output
+    else:
+        assert manifest["groups"][0]["status"] == "stopped"
     if event == "arrival":
         assert (root / "x - 2.md").read_bytes() == b"another"
         assert (root / "x (2).md").read_bytes() == b"two"
     if event == "journal":
         assert manifest["groups"][0]["actions"][-1]["action"] == "rename"
+    if event in {"journal", "journal and manifest"}:
         assert (root / "x (2).md").read_bytes() == b"two"
         rows = (tmp_path / "linked").read_bytes().splitlines()
         assert [json.loads(row)["action"] for row in rows] == ["backup"] * 3

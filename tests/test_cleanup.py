@@ -2616,6 +2616,32 @@ def test_record_failure_after_several_groups_reports_what_survived(
         assert not (backup / "files" / "d.md").exists()
 
 
+def test_failed_manifest_after_a_skip_points_to_earlier_backups(
+    root: Path, tmp_path: Path
+) -> None:
+    """The last group made no backups, but recovery still needs the first group's files."""
+    for name in ("a.md", "b.md"):
+        _ladder(root, name, _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    (root / "b.md").write_bytes(b"edited after check")
+
+    def block_final_save(outcome: cleanup.GroupOutcome) -> None:
+        """Block the final manifest after the first group has been saved."""
+        if outcome.group == "a.md":
+            (backup / "manifest.json.tmp").mkdir()
+
+    with pytest.raises(CleanupStoppedError, match="manifest") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup, on_group=block_final_save)
+
+    first, last = stopped.value.outcomes
+    assert (first.status, last.status) == ("done", "skipped")
+    assert (backup / "files" / "a.md").is_file()
+    assert not last.actions
+    assert "files/ for verified backups" in str(stopped.value)
+    assert "Cleanup skipped this group before moving any file" in str(stopped.value)
+
+
 @pytest.mark.parametrize(
     "change", ["missing", "replacement", "recreated", "hard link", "extra link", "symlink"]
 )
