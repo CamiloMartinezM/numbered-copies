@@ -1,4 +1,4 @@
-"""Keep each group's highest-numbered copy under the plain name.
+"""Keep the highest-numbered copy or give reviewed documents separate names.
 
 Before changing a group, save verified snapshots of all its copies under ``files``.
 Move each older original to ``originals`` with a no-replace rename. Even a write through
@@ -21,7 +21,7 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Literal
 
-from numbered_copies import __version__, fileops
+from numbered_copies import __version__, fileops, keep_all
 from numbered_copies.copies import group_key, group_unchanged, parse_copy_name
 from numbered_copies.rules import Status, trusted_match
 
@@ -73,15 +73,13 @@ class PlannedGroup:
     Attributes:
         report: The group's check report; its contents hold the hashes to verify against.
         move: Older originals, from the highest number down to the plain file.
-        keep: The kept copy, `(max)`.
-        target: The plain file's path, which the kept copy takes.
+        rename: Each copy that takes a new name, paired with its destination.
         trust_from: Independent tree to keep separate from the backup.
     """
 
     report: GroupReport
     move: list[CopyFile]
-    keep: CopyFile
-    target: Path
+    rename: list[tuple[CopyFile, Path]]
     trust_from: Path | None
 
 
@@ -151,8 +149,9 @@ def plan_cleanup(
             groups left out.
 
     Raises:
-        CleanupRefusedError: If a group is flagged and `skip_flagged` is False.
+        CleanupRefusedError: For an unsafe keep-all request or an unskipped flagged group.
     """
+    _check_destinations(report.groups)
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     if flagged and not skip_flagged:
         raise CleanupRefusedError(_flagged_refusal(flagged, report.scan.root))
@@ -163,12 +162,13 @@ def plan_cleanup(
         if needs_include_warned(group_report) and not include_warned:
             continue
         group = group_report.group
-        move = [
-            copy for number, copy in reversed(group.copies.items()) if number != group.max_number
-        ]
-        planned.append(
-            PlannedGroup(group_report, move, group.kept, group.plain_path, report.trust_from)
-        )
+        if group_report.keep_all:
+            move = []
+            rename = [(c, c.separate_path) for c in group.copies.values() if c.number]
+        else:
+            move = [c for c in reversed(group.copies.values()) if c.number != group.max_number]
+            rename = [(group.kept, group.plain_path)]
+        planned.append(PlannedGroup(group_report, move, rename, report.trust_from))
     return planned, flagged
 
 
@@ -300,8 +300,9 @@ def apply_cleanup(
     """Clean the planned groups one by one, backing up every copy before moving any.
 
     Check the group again after flushing its verified backups and their journal entries.
-    Move older originals from the highest number down, verifying each before and after
-    the move. Find the kept copy by hash and give it the plain name. Every move and
+    For keep-all, rename each numbered file in place. Otherwise move older originals
+    from the highest number down, verifying each before and after the move. Find the
+    kept copy by hash and give it the plain name. Every move and
     rename refuses to replace an existing entry. A problem before the first move skips
     the group. A problem after it stops the run.
 
@@ -340,6 +341,7 @@ def apply_cleanup(
             still raised, with a note about it. Any other exception that is not an ``OSError``
             is recorded and re-raised the same way.
     """
+    _check_destinations([p.report for p in plan])
     for trust_from in {p.trust_from for p in plan if p.trust_from is not None}:
         check_trust_from(root, trust_from, backup_dir)
     try:
@@ -446,6 +448,21 @@ def copy_verified(source: Path, backup: Path, sha256: str | None) -> bool:
     return _sha256(backup) == sha256
 
 
+def _check_destinations(reports: list[GroupReport]) -> None:
+    """Check all keep-all destinations before any group can change.
+
+    Args:
+        reports: Groups being planned or about to be cleaned.
+
+    Raises:
+        CleanupRefusedError: If a destination conflicts or cannot be checked.
+    """
+    try:
+        keep_all.check_destinations(reports)
+    except OSError as error:
+        raise CleanupRefusedError(f"Cannot use keep-all: {error}") from error
+
+
 def _save_interrupted_run(
     backup_dir: Path, manifest: dict[str, object], interrupt: BaseException
 ) -> None:
@@ -493,7 +510,10 @@ def _recovery_guidance(
     """
     text = f"The backup folder is {backup_dir}. "
     if has_backups:
-        text += "Look in files/ for verified backups and originals/ for moved files. "
+        text += (
+            "Look in files/ for verified backups, originals/ for moved files and the "
+            "source folder for renames. "
+        )
     if journal_failed and manifest_written:
         text += (
             "manifest.json holds the plan and what was done, this group included; journal.jsonl "
@@ -607,11 +627,11 @@ def _plan_entry(planned: PlannedGroup, root: Path, backup_dir: Path) -> dict[str
 
     Returns:
         dict[str, object]: Each copy with its scanned metadata, hash and backup path,
-            the moves in order, and the kept copy and its new name.
+            the moves in order, and either the kept copy and its new name or each rename.
     """
     group = planned.report.group
     files, originals = _backup_folders(backup_dir, root, group.folder)
-    return {
+    entry: dict[str, object] = {
         "group": group.relative_to(root),
         "acceptance": planned.report.acceptance,
         "copies": [
@@ -629,9 +649,15 @@ def _plan_entry(planned: PlannedGroup, root: Path, backup_dir: Path) -> dict[str
             {"from": str(copy.path), "to": str(originals / copy.path.name)}
             for copy in planned.move
         ],
-        "keep": str(planned.keep.path),
-        "target": str(planned.target),
     }
+    if planned.report.keep_all:
+        entry["rename"] = [
+            {"from": str(copy.path), "to": str(target)} for copy, target in planned.rename
+        ]
+    else:
+        ((kept, target),) = planned.rename
+        entry.update(keep=str(kept.path), target=str(target))
+    return entry
 
 
 def _clean_group(
@@ -660,17 +686,19 @@ def _clean_group(
     group = planned.report.group
     name = group.relative_to(root)
     hashes = {number: planned.report.contents[number].sha256 for number in group.copies}
-    kept_sha = hashes[planned.keep.number]
+    kept_sha = hashes[group.max_number]
 
     # 1. Every copy must still be exactly what the check saw, the group must be changeable, and
     # the plain name must be free for the kept copy.
-    if planned.trust_from is not None:
+    if planned.trust_from is not None or planned.report.keep_all:
         fileops.check_folders(group.folder)
     for number, copy in group.copies.items():
         if not matches(copy, hashes[number]):
             label = "plain file" if number == 0 else f"({number})"
             return GroupOutcome(name, "skipped", f"{label} changed after the check; untouched")
-    blocker = _move_blocker(planned) or _plain_name_holder(planned)
+    blocker = _move_blocker(planned)
+    if not blocker and not planned.report.keep_all:
+        blocker = _plain_name_holder(planned)
     if blocker is not None:
         return GroupOutcome(name, "skipped", f"{blocker}; untouched")
 
@@ -683,7 +711,7 @@ def _clean_group(
     files, originals = _backup_folders(backup_dir, root, group.folder)
     files.mkdir(parents=True, exist_ok=True)
     originals.mkdir(parents=True, exist_ok=True)
-    for copy in [planned.keep, *planned.move]:
+    for copy in reversed(group.copies.values()):
         backup = files / copy.path.name
         try:
             verified = copy_verified(copy.path, backup, hashes[copy.number])
@@ -712,12 +740,14 @@ def _clean_group(
     # 3. Every copy, the kept one too, must still be what the check saw, now that it is backed up,
     # and the folder must hold no other file of the group's name, such as a newer copy that a sync
     # client added since the check.
-    if planned.trust_from is not None:
+    if planned.trust_from is not None or planned.report.keep_all:
         fileops.check_folders(group.folder)
     for number, copy in group.copies.items():
         if not matches(copy, hashes[number]):
             detail = f"{copy.path.name} changed after its backup; nothing moved"
             return GroupOutcome(name, "skipped", detail, actions)
+    if planned.report.keep_all:
+        return _keep_all(planned, name, backup_dir, actions)
     unseen = _other_group_files(planned, {copy.path.name for copy in group.copies.values()})
     if unseen:
         detail = f"{', '.join(unseen)} appeared after the check; nothing moved"
@@ -772,6 +802,50 @@ def _clean_group(
     return _finish_group(planned, name, kept_sha, backup_dir, actions)
 
 
+def _keep_all(
+    planned: PlannedGroup, name: str, backup_dir: Path, actions: list[dict[str, object]]
+) -> GroupOutcome:
+    """Rename reviewed copies in place and verify the whole group under its new names.
+
+    Args:
+        planned: A keep-all group with verified backups.
+        name: Relative group path for the journal.
+        backup_dir: Run folder containing the journal.
+        actions: Backups and each completed rename, even if a later step fails.
+
+    Returns:
+        GroupOutcome: Done after all files have been verified.
+
+    Raises:
+        OSError: If a name or file changed, or a rename or flush failed.
+        _RecordError: If a rename could not be journaled.
+    """
+    group = planned.report.group
+    if not group_unchanged(group):
+        raise OSError("group changed after backup")
+    keep_all.check_names(group)
+    for copy, target in planned.rename:
+        digest = planned.report.contents[copy.number].sha256
+        if not matches(copy, digest):
+            raise OSError(f"{copy.path.name} changed before its rename")
+        rename_without_replacing(copy.path, target)
+        _record(
+            backup_dir,
+            name,
+            actions,
+            {"action": "rename", "from": str(copy.path), "to": str(target), "sha256": digest},
+        )
+        fileops.fsync_folder(group.folder)
+        keep_all.check_names(group, renamed=copy.number)
+        if not matches(copy, digest, path=target):
+            raise OSError(f"{target.name} changed during its rename")
+    # A writer may have edited the plain file or an earlier rename during a later one.
+    for number, copy in group.copies.items():
+        if not matches(copy, planned.report.contents[number].sha256, path=copy.separate_path):
+            raise OSError(f"{copy.separate_path.name} changed during cleanup")
+    return GroupOutcome(name, "done", "keep-all", actions)
+
+
 def _finish_group(
     planned: PlannedGroup,
     name: str,
@@ -795,27 +869,28 @@ def _finish_group(
         OSError: If the folder or the resulting plain file cannot be verified or flushed.
         _RecordError: If the rename cannot be recorded.
     """
+    ((kept, target),) = planned.rename
     found = _find_by_hash(planned, kept_sha)
     if found is None:
         return GroupOutcome(name, "stopped", "the kept copy is no longer found", actions)
-    if found == planned.target:
-        source = planned.keep.path
+    if found == target:
+        source = kept.path
         action = "renamed by sync client"
     else:
         source = found
         # A link counts as taken, even one whose target is gone. The rename itself refuses a name
         # that is taken in the meantime, because `os.rename` would replace it on Linux and macOS.
-        if _exists(planned.target, follow_links=False):
+        if _exists(target, follow_links=False):
             return GroupOutcome(name, "stopped", "another file took the plain name", actions)
         try:
-            rename_without_replacing(found, planned.target)
+            rename_without_replacing(found, target)
             action = "rename"
         except FileExistsError:
             return GroupOutcome(name, "stopped", "another file took the plain name", actions)
         except OSError as error:
             # The sync client may have moved the kept copy itself in the meantime.
-            if _find_by_hash(planned, kept_sha) != planned.target:
-                if _exists(planned.target, follow_links=False):
+            if _find_by_hash(planned, kept_sha) != target:
+                if _exists(target, follow_links=False):
                     return GroupOutcome(
                         name, "stopped", "another file took the plain name", actions
                     )
@@ -827,19 +902,19 @@ def _finish_group(
         backup_dir,
         name,
         actions,
-        {"action": action, "from": str(source), "to": str(planned.target), "sha256": kept_sha},
+        {"action": action, "from": str(source), "to": str(target), "sha256": kept_sha},
     )
-    fileops.fsync_folder(planned.target.parent)
+    fileops.fsync_folder(target.parent)
 
-    if _sha256(planned.target) != kept_sha:
+    if _sha256(target) != kept_sha:
         return GroupOutcome(
             name, "stopped", "the plain file does not match the kept copy", actions
         )
-    arrived = _other_group_files(planned, {planned.target.name})
+    arrived = _other_group_files(planned, {target.name})
     if arrived:
         detail = f"{', '.join(arrived)} appeared during the cleanup"
         return GroupOutcome(name, "stopped", detail, actions)
-    return GroupOutcome(name, "done", f"kept ({planned.keep.number})", actions)
+    return GroupOutcome(name, "done", f"kept ({kept.number})", actions)
 
 
 def _record(
@@ -935,15 +1010,15 @@ def _copy_backup(source: Path, backup: Path) -> None:
 
 
 def _has_moved(actions: list[dict[str, object]]) -> bool:
-    """Return True once a group has moved a file; a problem after that stops the run.
+    """A problem after the first move or in-place rename stops the run.
 
     Args:
         actions: The group's actions so far.
 
     Returns:
-        bool: Whether `actions` holds a move.
+        bool: Whether a source file has moved or changed names.
     """
-    return any(action["action"] == "move" for action in actions)
+    return any(action["action"] != "backup" for action in actions)
 
 
 def matches(copy: CopyFile, sha256: str | None, *, path: Path | None = None) -> bool:
@@ -995,7 +1070,8 @@ def _move_blocker(planned: PlannedGroup) -> str | None:
         if os.access(folder, os.W_OK | os.X_OK):
             return None
         return "its folder is not writable"
-    for copy in [planned.keep, *planned.move]:
+    renaming = [copy for copy, _ in planned.rename]
+    for copy in [*renaming, *planned.move]:
         name = copy.path.name
         if not os.access(copy.path, os.W_OK):
             return f"{name} is read-only"
@@ -1032,7 +1108,7 @@ def _plain_name_holder(planned: PlannedGroup) -> str | None:
     """
     if 0 in planned.report.group.copies:
         return None
-    target = planned.target
+    target = planned.report.group.plain_path
     if not _exists(target, follow_links=False):
         return None
     if target.is_symlink() or target.is_junction():
@@ -1123,7 +1199,7 @@ def _kept_copy_candidates(planned: PlannedGroup) -> list[Path]:
     copies = _copy_names(names, group_key(group.plain_name))
     others = [group.folder / name for _number, name in copies]
     candidates: list[Path] = []
-    for path in [planned.keep.path, planned.target, *others]:
+    for path in [group.kept.path, group.plain_path, *others]:
         if path not in candidates:  # the kept copy's own name is also among the copy names
             candidates.append(path)
     return candidates

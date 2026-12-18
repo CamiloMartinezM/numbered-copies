@@ -35,7 +35,7 @@ Sync clients sometimes leave several versions of one file side by side: `notes.m
 - **Every group in a folder tree.** A plain file and its copies form a group, compared ignoring case, so `Notes.md` and `notes (1).md` belong together, and `archive (1).tar.gz` is a copy of `archive.tar.gz`.
 - **Ten cleanup rules.** `check` compares the copies' sizes, characters, modification times and lines, and shows each rule as green, yellow or red.
 - **Dry run by default.** With `--apply`, cleanup saves a verified snapshot of every copy, then moves older originals into a separate folder so late edits survive too.
-- **Review before cleanup.** Inspect flagged groups with `check --diff` and approve reviewed copies with `--accept`. If you have an independent local copy of the intended version, `--trust-from` can accept matching content automatically.
+- **Review before cleanup.** Inspect flagged groups with `check --diff`. Use `--accept` to keep the highest copy or mark distinct documents `keep-all`. With an independent local copy of the intended version, `--trust-from` can accept matching content automatically.
 - **Handles renumbering.** It moves older copies from the highest number down and finds the kept copy by its hash when the sync client renumbers the files.
 - **Read-only by default.** `scan` reads metadata. `check` reads the copies and only writes reports you request with `--json` or `--write-flagged`.
 - **Find possible reverts.** Before cleanup, `compare` checks vault notes against the mirror's numbered copies. You can restore individual notes after review.
@@ -198,10 +198,23 @@ For `notes/a.md`, `notes/a (1).md` and `notes/a (2).md`, the tool compares `~/Kn
 A red result calls for review before cleanup. To clean a flagged group after you have checked it:
 
 1. Run `check --write-flagged flagged.txt`. The file lists each flagged group and its red results. For groups you can accept, it includes a commented entry `# <fingerprint>  <relative path>`. The fingerprint identifies the exact copies you are reviewing. Groups that fail rule 9 or have a line separator in their relative path get a note with no entry to uncomment. Editors can split such paths across lines, so the file shows the separator as an escape such as `\u2028`. A handwritten entry cannot authorize cleanup of these groups either. The command counts each omitted entry once, under rule 9 if both reasons apply.
-2. Look at the groups (`check --diff` shows the line differences) and remove the `# ` in front of the entries you accept, leaving the rest of the line as it is (the path is read exactly as written, spaces included). Be careful with groups without a plain file: numbered names without a plain file are often distinct documents.
-3. `clean --accept flagged.txt` treats the accepted groups' red results for rules 2 to 7 as yellow and cleans them (an accepted group inside a numbered folder also needs `--include-warned`). Rule 9 stays red: an entry added by hand for a group that fails it does not accept it, and `check` names the path. If a group's files changed after you reviewed it, its fingerprint no longer matches, the acceptance lapses, and the tool says so.
+2. Inspect the files. Use `check --diff` to compare text. Leave unreviewed entries commented out. For each reviewed group, choose one of the two edits below. Keep the fingerprint, two spaces and exact relative path, including any spaces in the name.
+3. Preview with `clean --accept flagged.txt`. A review turns red results for rules 2 to 7 yellow. Groups inside numbered folders still require `--include-warned`. Check the proposed names before adding `--apply`.
 
-The kept copy is always `(max)`; to keep a different copy, handle that group by hand.
+| What to keep | Edit to the generated line | Example |
+|---|---|---|
+| Only the highest copy, under the plain name | Remove the leading `# ` | `c844c9858db1c51b  notes.md` |
+| Every document in the group | Replace the leading `# ` with `keep-all ` | `keep-all c844c9858db1c51b  notes.md` |
+
+Use your own generated fingerprint. An ordinary acceptance lapses if the copy numbers or contents change. **An invalid keep-all request blocks the whole cleanup.** This includes a missing group, changed fingerprint, rule 9 failure or line separator in the path. Duplicate decisions are rejected. Neither `--skip-flagged`, `--include-warned` nor `--trust-from` can turn an invalid keep-all request into an ordinary cleanup. Generate a fresh review after a change or after applying the renames.
+
+### Keeping distinct documents
+
+Two numbered notes without a plain file may be unrelated. With `keep-all`, `notes (1).md` and `notes (2).md` become `notes - 1.md` and `notes - 2.md` in the same folder. An existing `notes.md` stays in place. If there was no plain file, none is created. The tool preserves each copy's spelling and extension, including `.env (1)` → `.env - 1` and `data.tar (2).gz` → `data - 2.tar.gz`.
+
+The names are fixed. A file, folder, link, alias or conflicting spelling at a destination blocks cleanup. So does another planned name or a numbered file such as `notes - 2 (1).md` that would form a new group. Resolve the conflict and review again. The tool does not guess whether documents are related, choose alternate names or update links inside notes.
+
+Pause sync and close editors before review and cleanup. These are local renames. Check the results before resuming sync. The tool cannot predict what a sync client will do.
 
 ## Cleanup
 
@@ -229,13 +242,15 @@ The scanned folder now has copy 2 under `notes/a.md`. A program with an older fi
 
 Before asking for confirmation, `clean --apply` checks the backup folder. It reserves the folder for this run by creating it or claiming an empty one with an exclusive `manifest.json`. An unusable folder, a competing run or a failed initial manifest write ends the command with exit 2 before any copies change. A failed initial write can leave an empty manifest there.
 
-For each group, cleanup takes these steps.
+Every group goes through steps 1 to 3. Ordinary cleanup then follows steps 4 and 5.
 
 1. Check size, modification time and SHA-256 for each copy. Check for obstacles such as locks or an occupied plain name. Windows checks for read-only files and for programs that deny delete access. Linux and macOS require write and search permission on the group's folder.
 2. Save every copy, including the kept copy, under `files/`. Create each snapshot exclusively, flush it, verify its hash and record the verified backups in the journal.
 3. After the journal flush, check all copies again and list the folder. For an automatic acceptance, recheck the trusted file and rebuild the ladder before the first move. A change, lost match or extra file skips the group. Links count even if they point to directories or missing targets. A numbered folder alone does not count.
 4. Move the other files into `originals/` from the highest number down to the plain file. Check each file immediately before the move, record the move, then verify the moved file. A mismatch stops the run before the next change. Keep both versions for comparison.
 5. Find the kept copy by hash, even if a sync client has renumbered it, and give it the plain name. Record the rename and verify that the plain file holds the kept copy's contents and no other file in the group remains.
+
+For `keep-all`, cleanup rechecks the group and destinations after the snapshots and journal are flushed. It renames each numbered file in place, records each rename and verifies all final names and contents, including the unchanged plain file. No original from this group moves to `originals/`.
 
 Each move and rename requires an atomic operation that refuses an occupied destination. If the operation is unavailable or the move would cross filesystems, the source stays in place. A problem before the group's first move skips the group and the run continues. A problem after a move stops the run, leaving later groups untouched. A record failure always ends the run.
 
@@ -249,17 +264,17 @@ Each move and rename requires an atomic operation that refuses an occupied desti
 
 ### What is recorded when
 
-Each group in `check --json` and each `plan` entry in `manifest.json` has an `acceptance` field. An automatic acceptance records `"method": "trust-from"`, the absolute evidence `path` and the full `sha256`. A manual review records `"method": "accept"`. Other groups have `null`. The plan records the decision made before backup. Check the outcomes and journal to see what actually moved.
+Each group in `check --json` and each `plan` entry in `manifest.json` has an `acceptance` field. An automatic acceptance records `"method": "trust-from"`, the absolute evidence `path` and the full `sha256`. Manual decisions record `"method": "accept"` or `"method": "keep-all"`. Other groups have `null`. For `keep-all`, the JSON report sets `kept` to `null` and shows each file's proposed name in `copies[].target`. Check the outcomes and journal to see what actually moved.
 
-- `manifest.json` starts with the entire `plan` before cleanup touches any group. Each copy has a source `path`, a snapshot `backup`, size, modification time (`mtime_ns`) and SHA-256. The ordered `move` list pairs each older file's `from` path with its `to` path under `originals/`. The group also lists the kept copy and its new plain name (`target`). Cleanup saves the first outcome immediately and all outcomes in `groups` when the run finishes or stops.
-- `journal.jsonl` records one group action per line. The `backup` lines identify verified snapshots with their paths, sizes, times and hashes. Cleanup flushes them together before moving any file in the group. Each successful `move` gets its own `from` and `to` record immediately, even if verification then fails. A `rename` or `renamed by sync client` line gives the kept copy's old and new names and expected hash.
+- `manifest.json` starts with the entire `plan` before cleanup touches any group. Each copy has a source `path`, a snapshot `backup`, size, modification time (`mtime_ns`) and SHA-256. The ordered `move` list pairs each older file's `from` path with its `to` path under `originals/`. Ordinary groups list the kept copy and its new plain name (`target`). For `keep-all`, `move` is empty and `rename` lists the `from` and `to` paths of every numbered file. Cleanup saves the first outcome immediately and all outcomes in `groups` when the run finishes or stops.
+- `journal.jsonl` records one group action per line. The `backup` lines identify verified snapshots with their paths, sizes, times and hashes. Cleanup flushes them together before moving any file in the group. Each successful `move` gets its own `from` and `to` record immediately, even if verification then fails. Each `rename` or `renamed by sync client` line gives the old and new names and expected hash.
 
 Cleanup also flushes the affected directories where supported. Windows and some network volumes cannot flush directories. No flush guarantees recovery after power loss.
 
 ### Recovering after an interruption
 
 1. Pause syncing and close editors. Read the plan and the last saved outcomes in `manifest.json`. Check `journal.jsonl` for later actions, even for groups missing from `groups`. Ignore an incomplete final line. A skipped group can have verified backups. A hard exit can occur between a move and its journal entry.
-2. For each planned move, inspect both `from` and `to`, even when the journal has no move entry. Check what currently holds each name. A sync client can reuse a name or rename identical files. Avoid following links or opening special files.
+2. For each planned move or rename, inspect both `from` and `to`, even if the journal has no corresponding entry. A `keep-all` group may have some files under their old names and others under their new names, all in the source folder. A sync client can reuse a name or rename identical files. Avoid following links or opening special files.
 3. Match `from` to the copy's `path`. Verify its `backup` under `files/` against the plan's SHA-256 with `Get-FileHash` in PowerShell, `sha256sum` on Linux or `shasum -a 256` on macOS. Compare it with the original under `originals/` and any current file. A different original may contain your newest work, even after a successful cleanup.
 4. Preserve differing versions under fresh names for review. Restore the version you want without overwriting an existing entry. Keep the backup folder until you have checked the result.
 

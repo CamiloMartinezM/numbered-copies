@@ -136,6 +136,24 @@ def test_clean_dry_run_output_matches_golden_file(
     _check_golden("clean_dry_run.txt", _transcript(capsys, code, folder))
 
 
+def test_keep_all_review_and_dry_run_match_golden_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The review file and mixed plan distinguish separate documents from ordinary copies."""
+    folder = tmp_path / "synced"
+    _ladder(folder, "budget.md", [b"a\n", b"a\nb\n"])
+    _ladder(folder, "notes.md", [b"original\n", b"first\n", b"other\n"])
+    review = tmp_path / "review.txt"
+    assert _run("check", folder, "--write-flagged", review) == 2
+    capsys.readouterr()
+    text = review.read_text(encoding="utf-8")
+    _check_golden("review.txt", text.replace(str(folder), FOLDER_PLACEHOLDER))
+    reviewed = re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", "keep-all ", text)
+    review.write_text(reviewed, encoding="utf-8")
+    code = _run("clean", folder, "--accept", review)
+    _check_golden("clean_keep_all.txt", _transcript(capsys, code, folder))
+
+
 def _run(*tokens: str | Path) -> int:
     """Run the CLI with `tokens` and return the command's exit code.
 
