@@ -1239,9 +1239,9 @@ def test_check_exits_2_for_an_accept_file_nobody_can_read(
 def test_check_json_report_names_the_kind_of_each_copy(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`--json` gives each copy's kind: text, empty, too large or binary."""
+    """`--json` keeps each kind and counts decoded characters, including zero for empty."""
     monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", 10)
-    _ladder(root, "a.md", ["hello\n", "", "x" * 30])
+    _ladder(root, "a.md", ["\ufeffhé\r\n", "", "x" * 30])
     (root / "a (3).md").write_bytes(b"\xff\xfe binary")
     report_path = tmp_path / "report.json"
 
@@ -1249,6 +1249,7 @@ def test_check_json_report_names_the_kind_of_each_copy(
 
     (group,) = json.loads(report_path.read_text(encoding="utf-8"))["groups"]
     assert [c["kind"] for c in group["copies"]] == ["text", "empty", "too large", "binary"]
+    assert [c["characters"] for c in group["copies"]] == [4, 0, None, None]
 
 
 def test_scan_and_check_list_lone_numbered_files_after_the_summary(
@@ -2307,7 +2308,7 @@ def test_diff_previews_use_checked_text_and_limit_each_older_copy(
     (root / "note (2).md").write_bytes(b"kept\n")
     (root / "note (3).md").write_bytes(b"other\n" * 1000)
     (root / "note (4).md").write_bytes(b"kept")
-    (report,) = check_folder(scan_folder(root)).groups
+    (report,) = check_folder(scan_folder(root), diff=True).groups
     root.rename(root.with_name("moved"))
 
     cli._print_diffs(report, root)

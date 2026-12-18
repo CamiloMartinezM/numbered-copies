@@ -218,7 +218,7 @@ def check(
     )
     if outputs is None:
         return 2
-    report = _check(root, exclude_dir, accepted, trust_from)
+    report = _check(root, exclude_dir, accepted, trust_from, diff=diff)
     if report is None:
         return 2
     try:
@@ -953,7 +953,12 @@ def _write_report(
 
 
 def _check(
-    root: Path, exclude_dir: list[str] | None, accepted: dict[str, Review], trust_from: Path | None
+    root: Path,
+    exclude_dir: list[str] | None,
+    accepted: dict[str, Review],
+    trust_from: Path | None,
+    *,
+    diff: bool = False,
 ) -> FolderReport | None:
     """Scan `root`, read every copy with a progress bar, and evaluate the rules.
 
@@ -964,6 +969,7 @@ def _check(
         exclude_dir: Folder-name patterns to skip.
         accepted: Manual reviews by relative group path.
         trust_from: Optional independent local tree, separate from the scan.
+        diff: Keep checked text for the diff previews.
 
     Returns:
         FolderReport | None: The report, or None for an invalid keep-all request.
@@ -976,6 +982,7 @@ def _check(
                 result,
                 accepted=accepted,
                 trust_from=trust_from,
+                diff=diff,
                 on_group=lambda _report: progress.advance(task),
             )
         except ValueError as error:
@@ -1218,8 +1225,8 @@ def _group_table(title: str, reports: list[GroupReport], root: Path) -> Table:
         copies = []
         for copy in group.all_copies:
             content = report.content_for(copy)
-            text = content.text if content is not None else None
-            chars = f", {len(text):,} chars" if text is not None else ""
+            count = content.characters if content is not None else None
+            chars = f", {count:,} chars" if count is not None else ""
             copies.append(_copy_line(copy, group, extra=chars, keep_all=report.keep_all))
         results = [
             f"{_MARK[r.status]} {r.rule}: {escape(r.detail)}"
@@ -1407,7 +1414,7 @@ def _copy_json(report: GroupReport, copy: CopyFile) -> dict[str, object]:
         "mtime_ns": copy.mtime_ns,
         "sha256": content.sha256 if content else None,
         "kind": content.kind if content else None,
-        "characters": len(content.text) if content and content.text is not None else None,
+        "characters": content.characters if content else None,
         "error": content.error if content else None,
         "changed_during_check": content.changed_during_check if content else None,
     }

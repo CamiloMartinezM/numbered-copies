@@ -596,6 +596,40 @@ def test_unreadable_and_changed_copies_are_both_named_by_rule_9(tmp_path: Path) 
     assert all(_status(report, rule) is Status.NA for rule in (3, 4, 5, 6, 7, 8))
 
 
+def test_check_folder_releases_text_but_preserves_the_checked_results(tmp_path: Path) -> None:
+    """Releasing the text leaves each group's rule results and fingerprint intact."""
+    _ladder(tmp_path, "clear.md", GROWING)
+    _ladder(tmp_path, "warned.md", {0: ("old", 0), 1: ("new", 10)})
+    _ladder(tmp_path, "flagged.md", FLAGGED)
+
+    report = check_folder(scan_folder(tmp_path))
+
+    for checked in report.groups:
+        original = _evaluate(checked.group)
+        assert checked.results == original.results
+        assert fingerprint(checked.contents) == fingerprint(original.contents)
+        assert all(content.text is None for content in checked.contents.values())
+
+
+def test_diff_keeps_checked_text_for_warned_and_flagged_groups(tmp_path: Path) -> None:
+    """Rule 10 alone can warrant a diff, and an empty kept copy can show deletions."""
+    _ladder(tmp_path, "clear.md", GROWING)
+    _ladder(tmp_path / "Folder (1)", "warned.md", GROWING)
+    _ladder(tmp_path, "flagged.md", {0: ("old\n", 0), 1: ("", 10)})
+    _ladder(tmp_path, "binary.md", {0: ("old\n", 0), 1: (b"\x00", 10)})
+
+    report = check_folder(scan_folder(tmp_path), diff=True)
+    (tmp_path / "flagged.md").write_bytes(b"later edit")
+
+    texts = {g.group.plain_name: [c.text for c in g.contents.values()] for g in report.groups}
+    assert texts == {
+        "clear.md": [None, None],
+        "warned.md": ["a\n", "a\nb\n"],
+        "flagged.md": ["old\n", ""],
+        "binary.md": [None, None],
+    }
+
+
 def test_rule1_mixed_max_numbers_yellow(tmp_path: Path) -> None:
     """Different highest copy numbers across groups are a folder-level warning."""
     _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 10)})
