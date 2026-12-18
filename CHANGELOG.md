@@ -21,6 +21,8 @@
 
 - `merge-folders` previews moving one numbered folder into its existing plain sibling. Applying requires an external `--backup-dir` for snapshots of both trees and a recovery manifest. Same-name files stay separate as numbered copies for review with `check`. The numbered-folder warning points to the preview. Windows can now flush snapshots of read-only files that stay in place (#57).
 
+- `merge-folders` now blocks duplicate copy numbers and nested groups only in new folders and folders that gain a file or subfolder directly. Existing conflicts elsewhere can remain for review with `check`. Applying still backs up and rechecks both trees (#111).
+
 - Review files now support `keep-all <fingerprint>  <relative path>` for distinct documents. Cleanup leaves the plain file in place, previews each new name, backs up every version and renames numbered files locally without replacement. Stale or unsafe requests and conflicting decisions block cleanup. The JSON report, manifest and journal describe the decisions and renames (#55).
 
 - On Linux and macOS, `check` and `clean` reject active ordinary and `keep-all` review paths containing a backslash to prevent approval of a different group. Generate a fresh review with `check --write-flagged` and use `/` between folders. Literal backslashes in names get a comment only. Windows still accepts both slash styles (#101).

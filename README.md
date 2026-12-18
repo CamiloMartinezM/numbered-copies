@@ -127,7 +127,11 @@ numbered-copies check "D.v1" --diff
 
 Select one numbered folder by its exact name. Its plain sibling must already exist. The command combines matching subfolders recursively, preserves empty folders and leaves every existing destination file in place. Unique files keep their names. If both folders contain `notes.md`, the incoming file gets the first free copy number, even for identical bytes. If either tree already has `notes (1).md`, the new name starts at `notes (2).md`. **The number says nothing about which version to keep.** Review the files before running any cleanup.
 
-An incomplete listing, unreadable file, link, junction, special file, file/folder conflict or ambiguous name blocks the merge. Resolve conflicting spellings, collisions between already numbered files, duplicate copy numbers and nested groups manually. The backup folder must be empty or missing, outside both trees and on the same filesystem. Allow space for both trees. Applying asks for confirmation unless you pass `--yes`.
+Preview and apply check for duplicate copy numbers and nested groups in every new folder and every folder that gains a file or subfolder directly. A conflict anywhere in that folder's combined listing blocks the merge, even if the addition is unrelated.
+
+Existing conflicts can remain where the immediate names stay the same. For example, a conflict in `D.v1/Archive` can remain if `D.v1 (1)/Archive` is missing, is empty or adds files only inside an existing child folder. Review those conflicts with `check` after merging.
+
+Both trees must be fully readable. Links, junctions, special files, file/folder conflicts, ambiguous spellings and collisions between already numbered files block the merge. The backup folder must be empty or missing, outside both trees and on the same filesystem. Allow space for both trees. Applying asks for confirmation unless you pass `--yes`.
 
 Before any move, the command writes `manifest.json`, saves verified snapshots under `files/D.v1/` and `files/D.v1 (1)/`, and checks the plan again. Each move is atomic and refuses to replace an occupied name. The whole merge can stop partway through. Only empty source folders are removed.
 

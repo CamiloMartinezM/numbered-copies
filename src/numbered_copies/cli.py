@@ -639,6 +639,10 @@ def merge_folders(
         _print_line(f"Move: {old} -> {new}")
     for folder in plan.remove:
         _print_line(f"Remove empty folder: {folder}")
+    _console.print(
+        "Existing duplicate copy numbers and nested groups can remain in folders "
+        "where no file or subfolder is added directly. Run check after merging."
+    )
     if not apply:
         _console.print("Dry run. Nothing changed. Add --apply and --backup-dir to merge.")
         return 0
