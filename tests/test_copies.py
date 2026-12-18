@@ -7,12 +7,14 @@ from pathlib import Path
 import pytest
 
 from numbered_copies import copies
+from numbered_copies.cleanup import plan_cleanup
 from numbered_copies.copies import (
     is_numbered_folder_name,
     parse_copy_name,
     read_content,
     scan_folder,
 )
+from numbered_copies.rules import check_folder
 from tests.helpers import make_folder_link
 
 EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
@@ -37,6 +39,8 @@ EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
         ("archive (1) (2).tar.gz", ("archive (1).tar.gz", 2)),
         ("v1.2 (1).txt", ("v1.2.txt", 1)),
         ("Report (12).pdf", ("Report.pdf", 12)),
+        ("x (1).md\n", ("x.md\n", 1)),
+        ("x.tar (1).gz\n", ("x.tar.gz\n", 1)),
         ("AGENTS.md", None),
         ("Report (final).md", None),
         ("x (01).md", None),
@@ -45,6 +49,9 @@ EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
         ("(1).md", None),
         (" (1).md", None),
         ("x (1) .md", None),
+        ("x (1)\n.md", None),
+        ("x (1)\n", None),
+        ("x (1).tar.gz\n", None),
         ("archive.tar.gz", None),
         ("report (1).final.pdf", None),
         ("archive (1).tar.7z", None),
@@ -57,6 +64,11 @@ EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
 def test_parse_copy_name_cases(name: str, expected: tuple[str, int] | None) -> None:
     """Only `stem (N).ext` with N >= 1, no leading zero, and one space counts as a copy."""
     assert parse_copy_name(name) == expected
+
+
+def test_copy_suffix_keeps_a_line_feed_after_an_archive_extension() -> None:
+    """A line feed after .tar.gz makes the last extension the only suffix."""
+    assert copies.copy_suffix("x.tar.gz\n") == ".gz\n"
 
 
 @pytest.mark.parametrize(
@@ -127,6 +139,20 @@ def test_scan_ignores_lone_plain_files(tmp_path: Path) -> None:
     _write(tmp_path / "Report (final).md")
 
     assert scan_folder(tmp_path).groups == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows file names cannot contain line feeds")
+def test_scan_does_not_drop_line_feeds_to_form_groups(tmp_path: Path) -> None:
+    """Unrelated files must stay out of cleanup even when the plain names exist."""
+    for name in ("x.md", "x (1)\n.md", "x", "x (1)\n", "x.tar.gz", "x (1).tar.gz\n"):
+        _write(tmp_path / name)
+
+    scan = scan_folder(tmp_path)
+
+    assert scan.files_scanned == 6
+    assert scan.groups == []
+    assert scan.lone_files == []
+    assert plan_cleanup(check_folder(scan), skip_flagged=False).selected == []
 
 
 def test_scan_lone_copy_forms_group_without_plain_file(tmp_path: Path) -> None:
