@@ -591,6 +591,30 @@ def test_markdown_exports_are_excluded_from_live_notes(
     assert "possible return" not in out
 
 
+@pytest.mark.parametrize(
+    ("planned", "expected"),
+    [("Notes/Café.MD", 2), ("Notes/CAFE\u0301.MD", 2), ("Notes/Cafe.MD", 0)],
+)
+def test_restore_checks_spelling_conflicts_and_preserves_the_trash_path(
+    trees: tuple[Path, Path, Path], planned: str, expected: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Alternate plan spellings block a restore while an unrelated note leaves it eligible."""
+    vault, _, backup = trees
+    note = "Notes/Cafe\u0301.MD"
+    trash = vault / ".trash" / note
+    _write(trash)
+    plans = _plans(backup.parent, _plan(_REMOTE, path=planned))
+
+    assert _run(trees, "--sync-plans", plans, "--restore", note, "--sha256", _DIGEST) == expected
+    out = capsys.readouterr().out
+    assert f"vault/.trash/{note}  sha256 {_DIGEST}" in out
+    assert f"{planned}  remote missing" in out
+    if expected == 2:
+        assert "conflicting evidence  ambiguous path spellings" in out
+    else:
+        assert f"Restore vault/{note} from {trash}" in out
+
+
 def test_refuse_occupied_or_aliased_vault_name(
     trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -339,6 +339,22 @@ def test_unlisted_alias_of_a_target_is_occupied(
     assert not backup.exists()
 
 
+def test_merge_preserves_unicode_spelling_when_numbering_a_copy(
+    trees: tuple[Path, Path, Path],
+) -> None:
+    """An unaccented name stays separate from a collision with a decomposed accent."""
+    source, destination, backup = trees
+    (source / "Cafe\u0301.MD").write_bytes(b"incoming")
+    (destination / "Cafe\u0301.MD").write_bytes(b"existing")
+    (destination / "Cafe (1).MD").write_bytes(b"unrelated")
+
+    assert _apply(source, backup) == 0
+    merged = _contents(destination)
+    assert merged["Cafe\u0301 (1).MD"] == b"incoming"
+    assert merged["Cafe\u0301.MD"] == b"existing"
+    assert merged["Cafe (1).MD"] == b"unrelated"
+
+
 @pytest.mark.parametrize("kind", ["file", "folder", "unrelated"])
 def test_generated_copy_preserves_planned_names(
     trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str], kind: str

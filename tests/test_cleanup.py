@@ -3870,6 +3870,23 @@ def test_nesting_after_a_move_stops_with_recovery_records(
     assert _journal(backup) == [{"group": "x.md", **a} for a in outcome.actions]
 
 
+@pytest.mark.parametrize("other", ["Café", "CAFE\u0301"])
+def test_keep_all_reserves_alternate_spellings_of_the_destination(root: Path, other: str) -> None:
+    """A lone copy can claim the proposed name even when the name itself is free."""
+    plain = "Cafe\u0301.MD"
+    (root / plain).write_bytes(b"original")
+    (root / "Cafe\u0301 (1).MD").write_bytes(b"new")
+    (root / "Cafe - 1 (2).MD").touch()
+    review = Review(fingerprint(_check(root).groups[0].contents), keep_all=True)
+
+    (planned,) = plan_cleanup(_check(root, {plain: review}), skip_flagged=False).selected
+    assert [target.name for _, target in planned.rename] == ["Cafe\u0301 - 1.MD"]
+
+    (root / f"{other} - 1 (2).MD").touch()
+    with pytest.raises(CleanupRefusedError, match="conflicting numbered file"):
+        plan_cleanup(_check(root, {plain: review}), skip_flagged=False)
+
+
 def test_nesting_after_a_keep_all_rename_stops_before_the_next_one(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

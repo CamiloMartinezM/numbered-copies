@@ -8,10 +8,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR
-from unicodedata import normalize
 
 from numbered_copies import cleanup, fileops
-from numbered_copies.copies import copy_suffix, group_key, parse_copy_name, plain_folder_name
+from numbered_copies.copies import copy_suffix, parse_copy_name, plain_folder_name, spelling_key
 
 __all__ = ["MergePlan", "apply_merge", "plan_merge"]
 
@@ -132,11 +131,6 @@ def apply_merge(plan: MergePlan, backup: Path) -> None:
     _require_free(plan.source)
 
 
-def _key(name: str) -> str:
-    """Reject alternate case and canonical Unicode spellings even on a sensitive volume."""
-    return normalize("NFC", group_key(name))
-
-
 def _check_roots(source: Path, destination: Path) -> None:
     """Require one exact spelling of each sibling before traversing either tree.
 
@@ -151,7 +145,7 @@ def _check_roots(source: Path, destination: Path) -> None:
     fileops.check_folders(source.parent)
     names = [entry.name for entry in source.parent.iterdir()]
     for root in (source, destination):
-        if [n for n in names if _key(n) == _key(root.name)] != [root.name]:
+        if [n for n in names if spelling_key(n) == spelling_key(root.name)] != [root.name]:
             raise ValueError(f"Expected one exact folder named {root}")
         fileops.check_folders(root)
     fileops.require_separate(source, destination)
@@ -210,7 +204,7 @@ def _read_trees(*roots: Path) -> dict[Path, _Folder]:
         folder = _Folder(identity, set(), {})
         folders[path] = folder
         names = sorted(p.name for p in path.iterdir())
-        if len({_key(n) for n in names}) != len(names):
+        if len({spelling_key(n) for n in names}) != len(names):
             raise OSError(f"Ambiguous names in {path}")
         for name in names:
             entry = path / name
@@ -262,7 +256,7 @@ def _merge_names(target: Path, incoming: _Folder, existing: _Folder | None) -> d
 
     # An absent plain name still matters. Taking it can create a nested group.
     reserved = files | dirs | slots.keys()
-    keys = {_key(n) for n in reserved}
+    keys = {spelling_key(n) for n in reserved}
     if len(keys) != len(reserved):
         raise ValueError(f"Ambiguous spellings in {target}")
     # Folders are created first. Move unchanged names before generated copies so
@@ -275,21 +269,21 @@ def _merge_names(target: Path, incoming: _Folder, existing: _Folder | None) -> d
             number = 1
             while True:
                 new = f"{name.removesuffix(suffix)} ({number}){suffix}"
-                if number not in slots[name] and _key(new) not in keys:
+                if number not in slots[name] and spelling_key(new) not in keys:
                     break
                 number += 1
             if parse_copy_name(new) != (name, number):
                 raise ValueError(f"Cannot represent a copy of {target / name}")
             slots[name].add(number)
-            keys.add(_key(new))
+            keys.add(spelling_key(new))
         result[name] = new
 
     if not check_groups:
         return result
     groups = [name for name, nums in slots.items() if name in files or len(nums) > 1]
-    group_keys = {_key(name) for name in groups}
+    group_keys = {spelling_key(name) for name in groups}
     for name in groups:
-        if (parsed := parse_copy_name(name)) and _key(parsed[0]) in group_keys:
+        if (parsed := parse_copy_name(name)) and spelling_key(parsed[0]) in group_keys:
             raise ValueError(f"Nested groups at {target / name}")
     return result
 

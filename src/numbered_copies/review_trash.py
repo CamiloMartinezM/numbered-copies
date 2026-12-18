@@ -9,10 +9,9 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from stat import S_ISDIR, S_ISREG
-from unicodedata import normalize
 
 from numbered_copies import cleanup, fileops, trash_exports
-from numbered_copies.copies import group_key, parse_copy_name
+from numbered_copies.copies import parse_copy_name, spelling_key
 from numbered_copies.trash_exports import (
     FILE_PULLS,
     LOCAL_MISSING,
@@ -121,14 +120,14 @@ def review(inputs: Inputs) -> Review:
                 if plan.trigger == "dry":
                     dry_plans.append(plan)
                 else:
-                    result.groups[_key(_plain(plan.path))].plans.append(plan)
+                    result.groups[spelling_key(_plain(plan.path))].plans.append(plan)
             result.lines.extend(_plan_lines(dry_plans))
         else:
             for row in trash_exports.drive_files(text):
                 if row.path is None:
                     result.lines.append(f"unmapped (information only)  {_drive_line(row)}")
                 else:
-                    result.groups[_key(_plain(row.path))].drive.append(row)
+                    result.groups[spelling_key(_plain(row.path))].drive.append(row)
 
     _scan(inputs.vault, "vault", result)
     _scan(inputs.mirror, "mirror", result)
@@ -303,7 +302,7 @@ def _scan(root: Path, side: str, result: Review) -> None:
         names = set()
         for path in sorted(folder.iterdir()):
             check_name(path.name)
-            key = _key(path.name)
+            key = spelling_key(path.name)
             if key in names:
                 raise OSError(f"Ambiguous spelling: {path}")
             names.add(key)
@@ -325,7 +324,7 @@ def _scan(root: Path, side: str, result: Review) -> None:
                 label = side
                 if name.startswith(".trash/"):
                     label, name = _TRASH, name.removeprefix(".trash/")
-                group = result.groups[_key(_plain(name))]
+                group = result.groups[spelling_key(_plain(name))]
                 group.notes[label, name] = fileops.read_file(path)
 
 
@@ -359,7 +358,7 @@ def _report(result: Review, group: _Evidence) -> None:
     reason = ""
     if len(plain) != 1:
         reason = "ambiguous path spellings"
-    elif any(_plain(p) != p and _key(p) in result.groups for p in paths | plain):
+    elif any(_plain(p) != p and spelling_key(p) in result.groups for p in paths | plain):
         reason = "nested numbered names"
     elif missing and remote:
         reason = "opposite planned deletion directions"
@@ -458,11 +457,6 @@ def _plain(path: str) -> str:
     return path
 
 
-def _key(path: str) -> str:
-    """Collect alternate case and canonical spellings for conflict detection."""
-    return normalize("NFC", group_key(path))
-
-
 def _check_path(path: Path, *, evidence: bool = False, missing_ok: bool = False) -> None:
     """Reject traversal, device names, trash roots and aliases before reading inputs.
 
@@ -491,7 +485,8 @@ def _check_path(path: Path, *, evidence: bool = False, missing_ok: bool = False)
         if missing_ok:
             return
         raise
-    if [n for n in os.listdir(path.parent) if _key(n) == _key(path.name)] != [path.name]:
+    names = os.listdir(path.parent)
+    if [n for n in names if spelling_key(n) == spelling_key(path.name)] != [path.name]:
         raise OSError(f"Expected one exact spelling: {path}")
 
 
@@ -531,7 +526,7 @@ def _require_free(path: Path) -> None:
     Raises:
         OSError: If another entry occupies the name or the lookup fails.
     """
-    if any(_key(name) == _key(path.name) for name in os.listdir(path.parent)):
+    if any(spelling_key(name) == spelling_key(path.name) for name in os.listdir(path.parent)):
         raise FileExistsError(f"Expected a free path: {path}")
     try:
         path.lstat()

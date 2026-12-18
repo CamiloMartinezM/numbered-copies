@@ -290,6 +290,18 @@ def test_scan_groups_names_that_differ_in_case(tmp_path: Path) -> None:
     assert group.slot_collisions == {}
 
 
+def test_grouping_folds_case_without_normalizing_unicode(tmp_path: Path) -> None:
+    """Only the copy with the same accent encoding belongs to the plain file."""
+    names = {"CAFÉ.md", "café (1).md", "cafe\u0301 (2).md"}
+    for name in names:
+        _write(tmp_path / name)
+
+    (group,), lone = copies.groups_in_folder(tmp_path, names)
+
+    assert [copy.path.name for copy in group.all_copies] == ["CAFÉ.md", "café (1).md"]
+    assert [path.name for path in lone] == ["cafe\u0301 (2).md"]
+
+
 def test_scan_finds_a_plain_file_spelled_differently(tmp_path: Path) -> None:
     """The group takes the spelling of the plain file that exists."""
     _write(tmp_path / "Notes.md")
