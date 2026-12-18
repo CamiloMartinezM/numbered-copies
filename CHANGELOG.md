@@ -14,6 +14,8 @@
 
 - Review files now support `keep-all <fingerprint>  <relative path>` for distinct documents. Cleanup leaves the plain file in place, previews each new name, backs up every version and renames numbered files locally without replacement. Stale or unsafe requests and conflicting decisions block cleanup. The JSON report, manifest and journal describe the decisions and renames (#55).
 
+- On Linux and macOS, `check` and `clean` reject active ordinary and `keep-all` review paths containing a backslash to prevent approval of a different group. Generate a fresh review with `check --write-flagged` and use `/` between folders. Literal backslashes in names get a comment only. Windows still accepts both slash styles (#101).
+
 - Rule 8 now warns about differing binary or oversized copies even when size and time favor the kept copy. `check` and `clean` can accept content differences with `--trust-from FOLDER` when an independent local file matches the strictly newest kept copy. The JSON report and cleanup plan distinguish manual reviews from automatic matches and record the evidence path and SHA-256. Cleanup verifies the evidence again after backup (#54).
 
 - `compare VAULT MIRROR` reports possible Markdown note reverts before mirror cleanup. Preview individually reviewed paths with `--restore`. Applying requires `--apply` and an external `--backup-dir` for verified snapshots, moved originals and a recovery manifest. The mirror stays unchanged (#53).

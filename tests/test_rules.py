@@ -16,6 +16,7 @@ from numbered_copies.rules import (
     GroupReport,
     Review,
     Status,
+    accept_trusted,
     check_folder,
     evaluate_group,
     fingerprint,
@@ -869,7 +870,7 @@ def test_accept_file_keeps_paths_exactly_as_written(tmp_path: Path) -> None:
     accept_file = tmp_path / "accept.txt"
     accept_file.write_text(
         f"# comment\n\n   # indented comment\n{fp}  docs/ends with space.md \n"
-        f"{fp}   lead.md\n {fp}  docs/a.md\n\t{fp}  sub\\b.md\r\n",
+        f"{fp}   lead.md\n {fp}  docs/a.md\n\t{fp}  sub/b.md\r\n",
         encoding="utf-8",
         newline="",
     )
@@ -894,17 +895,64 @@ def test_bare_terminal_cr_belongs_to_the_accepted_path(tmp_path: Path) -> None:
     assert not report.groups[0].accepted
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows accepts both separators")
+@pytest.mark.parametrize("relative", ["sub/a.md", r"sub\a.md"])
+@pytest.mark.parametrize("prefix", ["", "keep-all "])
+def test_windows_review_accepts_both_separators(
+    tmp_path: Path, relative: str, prefix: str
+) -> None:
+    """Either slash style selects the nested group for either review decision."""
+    _ladder(tmp_path / "sub", "a.md", FLAGGED)
+    scan = scan_folder(tmp_path)
+    fp = fingerprint(check_folder(scan).groups[0].contents)
+    review = tmp_path / "review.txt"
+    review.write_bytes(f"{prefix}{fp}  {relative}\r\n".encode())
+
+    (group,) = check_folder(scan, accepted=read_accept_file(review)).groups
+
+    assert group.accepted
+    assert group.keep_all == bool(prefix)
+
+
 @posix_only
-def test_keep_all_cannot_be_redirected_by_a_literal_backslash(tmp_path: Path) -> None:
-    """Two equal fingerprints cannot make a reviewed literal name select a different group."""
+@pytest.mark.parametrize("prefix", ["", "keep-all "])
+def test_only_the_nested_group_has_a_review_entry(tmp_path: Path, prefix: str) -> None:
+    """Even with identical histories, reviewing every offered entry leaves the literal name out."""
     _ladder(tmp_path, r"sub\a.md", FLAGGED)
     _ladder(tmp_path / "sub", "a.md", FLAGGED)
     scan = scan_folder(tmp_path)
+    report = check_folder(scan)
+    text, count, blocked = flagged_report(report)
     review = tmp_path / "review.txt"
-    fp = fingerprint(check_folder(scan).groups[0].contents)
-    review.write_text(f"keep-all {fp}  sub\\a.md\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="keep-all"):
-        check_folder(scan, accepted=read_accept_file(review))
+    review.write_text(text, encoding="utf-8")
+
+    assert (count, blocked) == (2, 0)
+    assert re.search(r"^# .*backslash.*sub\\a\.md$", text, re.MULTILINE)
+    assert read_accept_file(review) == {}
+    edited = re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", prefix, text)
+    review.write_text(edited, encoding="utf-8")
+    accepted = read_accept_file(review)
+    assert list(accepted) == ["sub/a.md"]
+    plan = plan_cleanup(check_folder(scan, accepted=accepted), skip_flagged=True)
+
+    (selected,) = plan.selected
+    (flagged,) = plan.flagged
+    assert selected.report.group.relative_to(tmp_path) == "sub/a.md"
+    assert selected.report.keep_all == bool(prefix)
+    assert flagged.group.relative_to(tmp_path) == r"sub\a.md"
+
+
+@posix_only
+def test_trust_from_still_matches_only_the_exact_literal_name(tmp_path: Path) -> None:
+    """Independent evidence uses the actual file name without interpreting review entries."""
+    root, trusted = tmp_path / "scanned", tmp_path / "trusted"
+    _ladder(root, r"sub\a.md", FLAGGED)
+    _ladder(root / "sub", "a.md", FLAGGED)
+    _ladder(trusted, r"sub\a.md", {0: FLAGGED[1]})
+
+    report = accept_trusted(check_folder(scan_folder(root)), trusted)
+
+    assert [g.group.relative_to(root) for g in report.groups if g.accepted] == [r"sub\a.md"]
 
 
 def test_accept_file_reads_windows_line_ends(tmp_path: Path) -> None:

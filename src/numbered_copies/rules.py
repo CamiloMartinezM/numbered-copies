@@ -53,6 +53,7 @@ __all__ = [
     "flagged_report",
     "format_time",
     "read_accept_file",
+    "review_path_problem",
     "trusted_match",
 ]
 
@@ -176,7 +177,7 @@ class GroupReport:
 
     def has_accept_entry(self, root: Path) -> bool:
         """Whether the group can have an entry in the review file relative to this root."""
-        return self.acceptable and not _LINE_END_CHARS.search(self.group.relative_to(root))
+        return self.acceptable and review_path_problem(self.group.relative_to(root)) is None
 
 
 @dataclass(frozen=True)
@@ -310,11 +311,6 @@ def check_folder(
     reports = []
     for group in scan.groups:
         relative = group.relative_to(scan.root)
-        # Backslashes in a review mean separators, but POSIX permits them in a file name.
-        if "\\" in relative:
-            alias = accepted.get(relative.replace("\\", "/"))
-            if alias is not None and alias.keep_all:
-                raise ValueError(f"ambiguous keep-all path: {relative!r}")
         review = accepted.get(relative)
         keep_all = review is not None and review.keep_all
         contents = {
@@ -326,18 +322,17 @@ def check_folder(
             )
             for number, copy in group.copies.items()
         }
+        problem = review_path_problem(relative) if review is not None else None
         reviewed = (
-            review is not None
-            and not _LINE_END_CHARS.search(relative)
-            and review.fingerprint == fingerprint(contents)
+            review is not None and problem is None and review.fingerprint == fingerprint(contents)
         )
         report = evaluate_group(group, contents, accepted=reviewed)
         if keep_all:
             if not report.acceptable:
                 raise ValueError(f"keep-all {relative!r} fails rule 9")
-            if not report.has_accept_entry(scan.root) or any(
-                _LINE_END_CHARS.search(c.path.name) for c in group.all_copies
-            ):
+            if problem is not None:
+                raise ValueError(f"keep-all {relative!r} contains a {problem}")
+            if any(_LINE_END_CHARS.search(c.path.name) for c in group.all_copies):
                 raise ValueError(f"keep-all {relative!r} contains a line separator")
             if not report.accepted:
                 raise ValueError(f"keep-all {relative!r} changed since the review")
@@ -442,12 +437,22 @@ def fingerprint(contents: Mapping[int, FileContent]) -> str:
     return hashlib.sha256(state.encode("utf-8")).hexdigest()[:16]
 
 
+def review_path_problem(relative: str) -> str | None:
+    """Name the first reason a slash-separated group path cannot have a review entry."""
+    if _LINE_END_CHARS.search(relative):
+        return "line separator"
+    # Group.relative_to uses / even on Windows, so any backslash here is literal.
+    if "\\" in relative:
+        return "backslash"
+    return None
+
+
 def read_accept_file(path: Path) -> dict[str, Review]:
     """Read requested acceptances, preserving exact paths for validation by `check_folder`.
 
     Each entry is optional 'keep-all ', the fingerprint, two spaces, and the path relative to the
-    scanned folder, as `flagged_report` writes it (backslashes count as forward slashes). The
-    path is kept exactly as written up to the end of the line, including spaces at either end.
+    scanned folder, as `flagged_report` writes it. Only Windows accepts backslashes as separators.
+    The path otherwise stays exactly as written, including spaces at either end.
     Whitespace before the fingerprint, blank lines, and lines starting with ``#`` (after
     optional whitespace) are ignored.
 
@@ -478,7 +483,13 @@ def read_accept_file(path: Path) -> dict[str, Review]:
                 f"{path}, line {number}: expected '<fingerprint>  <path>' with optional "
                 f"'keep-all ' prefix, got {line!r}"
             )
-        relative = match["path"].replace("\\", "/")
+        relative = match["path"].replace(os.sep, "/")
+        if "\\" in relative:
+            raise ValueError(
+                f"{path}, line {number}: backslash in {match['keep_all'] or ''}path {relative!r}. "
+                "Generate a fresh review with check --write-flagged and use / as the directory "
+                "separator. Names with literal backslashes cannot be accepted through this file."
+            )
         if relative in entries:
             raise ValueError(
                 f"{path}, line {number}: duplicate decision for {relative!r}. "
@@ -494,7 +505,8 @@ def flagged_report(report: FolderReport) -> tuple[str, int, int]:
     Accepting is opt-in: the user removes the ``# `` in front of the entries of the groups
     they reviewed. Each entry carries the group's fingerprint, so an acceptance lapses if the
     group changes afterwards. A group that fails rule 9 cannot be accepted, so it is written
-    as comments only, with its reasons and a note, and has no entry.
+    as comments only, with its reasons and a note, and has no entry. A literal backslash in
+    the relative path also prevents an entry because it could be read as a separator.
 
     Nothing written ends a line except the line feed that does. A character that
     `str.splitlines()` would end a line at, such as U+2028, can occur in a path or in a reason
@@ -508,8 +520,7 @@ def flagged_report(report: FolderReport) -> tuple[str, int, int]:
 
     Returns:
         tuple[str, int, int]: Report text, number of flagged groups, and how many of them
-            fail rule 9. A path containing a line-end character alone does not count
-            toward the last number.
+            fail rule 9. Path restrictions alone do not count toward the last number.
     """
     flagged = [g for g in report.groups if g.verdict is Status.RED]
     lines = [
@@ -525,6 +536,8 @@ def flagged_report(report: FolderReport) -> tuple[str, int, int]:
         "# Rule 9 (unreadable, changed, empty, or nested copies, or two files for one copy",
         "# number) cannot be accepted. These groups have no entry to uncomment.",
         "# A group with a line separator in its relative path also has no entry.",
+        "# Use / as the directory separator. Windows also accepts backslashes.",
+        "# On Linux and macOS, a literal backslash in a relative path prevents an entry.",
         "",
     ]
     for group in flagged:
@@ -534,10 +547,15 @@ def flagged_report(report: FolderReport) -> tuple[str, int, int]:
         shown = _escape_line_ends(relative)
         if not group.acceptable:
             lines.append(f"# cannot be accepted (rule 9), so it has no entry: {shown}")
-        elif not group.has_accept_entry(report.scan.root):
+        elif problem := review_path_problem(relative):
+            reason = (
+                "a character that ends a line, shown escaped"
+                if problem == "line separator"
+                else "a literal backslash"
+            )
             lines.append(
-                "# cannot be accepted through this file (its path holds a character that ends "
-                f"a line, shown escaped), so it has no entry: {shown}"
+                f"# cannot be accepted through this file (its path holds {reason}), "
+                f"so it has no entry: {shown}"
             )
         else:
             lines.append(f"# {fingerprint(group.contents)}  {relative}")
@@ -580,7 +598,8 @@ def _eligible_for_trust(report: GroupReport, root: Path) -> bool:
     Returns:
         bool: Whether independent bytes could settle the group's remaining concerns.
     """
-    if report.accepted or not report.has_accept_entry(root):
+    # Independent evidence uses the exact file name, even for a literal backslash.
+    if report.accepted or _LINE_END_CHARS.search(report.group.relative_to(root)):
         return False
     status = {r.rule: r.status for r in report.results}
     if any(status[n] is not Status.GREEN for n in (2, 6, 9)):

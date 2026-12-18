@@ -685,8 +685,9 @@ def _flagged_refusal(flagged: list[GroupReport], root: Path) -> str:
         )
     if not any(group.has_accept_entry(root) for group in flagged):
         return (
-            f"{message}. No entry can be accepted because of a line separator in a path "
-            "or a rule 9 failure. Review the files or leave them out with --skip-flagged."
+            f"{message}. A line separator, a literal backslash in a path or a rule 9 failure "
+            "prevents an entry for each group. Review the files or leave them out with "
+            "--skip-flagged."
         )
     if blocked:
         message += f" ({blocked} fail{'s' if blocked == 1 else ''} rule 9 and cannot be accepted)"
