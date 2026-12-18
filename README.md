@@ -33,7 +33,7 @@
 Sync clients sometimes leave several versions of one file side by side: `notes.md`, `notes (1).md`, `notes (2).md`. The highest number is usually the latest version, but not always: in the animation above, `thesis (2).tex` is the newest copy and still smaller than `thesis (1).tex`. `numbered-copies` finds these groups in any folder (a synced drive, a notes folder, a downloads folder), checks each one against ten rules, and keeps the highest-numbered copy under the plain name only where the check finds nothing wrong, after backing up every copy.
 
 > [!WARNING]
-> **Do not run `clean --apply` on a streamed Google Drive folder.** In a Windows test, cleanup kept the newest bytes and exited 0 with sync paused. After sync resumed, the live note reverted to the oldest contents. In other runs, the newest bytes survived under a different cloud file ID. Use `scan`, `check` or a dry run for review. Keep an independent copy outside Drive. [See the experiment and its limits](docs/design.md#google-drive-for-desktop-experiment).
+> **Do not run `clean --apply` on a streamed Google Drive folder.** In a Windows test, cleanup kept the newest bytes and exited 0 with sync paused. After sync resumed, the live note reverted to the oldest contents. In other runs, the newest bytes survived under a different cloud file ID. Cleanup now refuses volumes matching the tested Windows setup, but other mounts can go undetected. Use `scan`, `check` or a dry run for review. Keep an independent copy outside Drive. [See the experiment and its limits](docs/design.md#google-drive-for-desktop-experiment).
 
 ## Highlights
 
@@ -322,6 +322,8 @@ Pause sync and close editors before review and cleanup. These are local renames.
 
 ## Cleanup
 
+On Windows, `clean --apply` exits 2 before confirmation or backup if the scanned folder's volume matches the [streamed Google Drive test](docs/design.md#google-drive-for-desktop-experiment) or Windows cannot check the volume. This also applies to reviewed `keep-all` groups, which stopped between renames in the test even with sync paused. There is no override. A successful volume check cannot establish how a sync client will handle local changes.
+
 **If you already cleaned a streamed Drive folder**, pause sync and keep the backup. Compare the live note and the kept copy's snapshot under `files/` with the SHA-256 recorded in `manifest.json`. Check the original Drive links and revision histories before deciding which files to keep. A file under `originals/` may now carry the kept note's cloud ID. Copy any versions you need outside Drive before further changes.
 
 If even one folder could not be listed, `clean` shows a partial plan and exits 1 unless a flagged group blocks the plan (exit 2). **`clean --apply` refuses an incomplete scan with exit 2** before confirmation, backup or file changes, even with no groups to clean. The options `--yes`, `--skip-flagged` and `--include-warned` cannot override this check. Check access to the named folders and run the command again. Folders deliberately skipped with `--exclude-dir` are outside the scan.
@@ -364,7 +366,7 @@ Each move and rename requires an atomic operation that refuses an occupied desti
 |---|---|
 | 0 | Cleanup finished or a dry run completed with a full scan |
 | 1 | Partial dry run, cancellation or a skipped group |
-| 2 | Refused because of an incomplete scan with `--apply`, a flagged group, an unusable accept file, an invalid trusted tree or an unusable backup folder |
+| 2 | Refused because of a failed Windows volume check or incomplete scan with `--apply`, a flagged group, an unusable accept file, an invalid trusted tree or an unusable backup folder |
 | 3 | Stopped part-way, including a manifest or journal write failure after a group started |
 | 130 | Interrupted with Ctrl+C |
 
