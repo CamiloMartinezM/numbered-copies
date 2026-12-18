@@ -13,6 +13,7 @@ from numbered_copies.copies import (
     read_content,
     scan_folder,
 )
+from tests.helpers import make_folder_link
 
 EN_DASH = chr(0x2013)  # a non-ASCII character common in note titles
 
@@ -378,11 +379,29 @@ def test_scan_skips_excluded_dirs(tmp_path: Path) -> None:
     assert len(scan_folder(tmp_path).groups) == 1
 
 
-def test_unlistable_folder_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A folder the walk cannot list is reported instead of silently missing."""
-    _write(tmp_path / "ok" / "a.md")
-    locked = tmp_path / "locked"
+def test_scan_skips_numbered_folder_links(tmp_path: Path) -> None:
+    """A linked folder contributes neither its numbered name nor its files to the scan."""
+    root = tmp_path / "root"
+    root.mkdir()
+    target = tmp_path / "outside"
+    _write(target / "a.md")
+    make_folder_link(root / "link (1)", target)
+
+    scan = scan_folder(root)
+
+    assert scan.numbered_dirs == []
+    assert scan.files_scanned == 0
+
+
+def test_scan_lists_each_folder_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A single listing supplies files and numbered folders, even one we cannot enter."""
+    readable = tmp_path / "ok (1)"
+    _write(readable / "a.md")
+    _write(readable / "a (1).md")
+    locked = tmp_path / "locked (2)"
     _write(locked / "b.md")
+    _write(tmp_path / "Skip (3)" / "c.md")
+    listings: list[Path] = []
     real_scandir = os.scandir
 
     def fake_scandir(path: str) -> object:
@@ -397,14 +416,19 @@ def test_unlistable_folder_is_reported(tmp_path: Path, monkeypatch: pytest.Monke
         Raises:
             PermissionError: For the locked folder.
         """
+        listings.append(Path(path))
         if Path(path) == locked:
             raise PermissionError(13, "Access is denied", path)
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", fake_scandir)
 
-    scan = scan_folder(tmp_path)
+    scan = scan_folder(tmp_path, exclude_dirs=["skip*"])
 
+    assert sorted(listings) == [tmp_path, locked, readable]
+    assert scan.files_scanned == 2
+    assert [g.relative_to(tmp_path) for g in scan.groups] == ["ok (1)/a.md"]
+    assert scan.numbered_dirs == [locked, readable]
     assert scan.unreadable_dirs == [locked]
 
 

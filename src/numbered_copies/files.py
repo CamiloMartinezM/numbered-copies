@@ -3,8 +3,9 @@
 `find_files` lists the files below a folder that match extensions or name patterns, with a
 depth limit, excluded folder names, and a callback for folders that cannot be listed. It can
 return paths exactly as walked, and when links are not followed it skips Windows junctions
-as well as symlinks, which `os.walk` alone does not. `find_dirs` lists folders with the same
-walk, and `format_size_bytes` turns a byte count into a readable size.
+as well as symlinks, which `os.walk` alone does not. `find_dirs` lists folders. Both use
+`walk_tree`, which the scan uses directly to collect files and folders in one pass.
+`format_size_bytes` turns a byte count into a readable size.
 
 The scan uses only some of these options. The rest are kept on purpose, with a test each,
 because planned features will use them beyond the scan.
@@ -21,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
-__all__ = ["find_dirs", "find_files", "format_size_bytes"]
+__all__ = ["find_dirs", "find_files", "format_size_bytes", "walk_tree"]
 
 
 @overload
@@ -128,7 +129,7 @@ def find_files(
         if not case_sensitive:
             pattern_list = [p.lower() for p in pattern_list]
 
-    walk = _walk(
+    walk = walk_tree(
         folder_path,
         depth=depth,
         case_sensitive=case_sensitive,
@@ -204,7 +205,7 @@ def find_dirs(
         patterns = [p.lower() for p in patterns]
 
     found: list[Path] = []
-    walk = _walk(
+    walk = walk_tree(
         folder_path,
         depth=depth,
         case_sensitive=case_sensitive,
@@ -268,7 +269,7 @@ def format_size_bytes(
     return f"{s} {size_name[i]}"
 
 
-def _walk(
+def walk_tree(
     folder: Path,
     *,
     depth: int | None,

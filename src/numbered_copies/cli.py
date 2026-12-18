@@ -135,9 +135,12 @@ def check(
 ) -> int:
     """Read every copy, check the ten rules, and show each as green, yellow, or red.
 
-    Exits with 0 for green, 1 for yellow and 2 for red. Report paths must be distinct
-    from one another and from --accept. Only empty files and previous reports of the same
-    kind can be overwritten. All entries in a flagged report must still be commented out.
+    Exits with 0 for green, 1 for yellow and 2 for red. A folder that could not be listed
+    makes rule 10 yellow and blocks cleanup.
+
+    Report paths must be distinct from one another and from --accept. Only empty files and
+    previous reports of the same kind can be overwritten. All entries in a flagged report
+    must still be commented out.
     An unusable path or accept file exits 2 before scanning. A write failure after the
     verdict stops at the first failed write and exits 2. JSON is written first.
 
@@ -216,6 +219,10 @@ def clean(
 ) -> int:
     """Keep each group's highest-numbered copy under the plain name; a dry run unless --apply.
 
+    If any folder could not be listed, a dry run shows a partial plan unless a flagged
+    group blocks it. With --apply, an incomplete scan always stops cleanup before
+    confirmation or backup, even when there are no groups.
+
     Clear and accepted groups are cleaned; warned groups, and accepted groups inside numbered
     folders, only with --include-warned. Any flagged (red) group stops the cleanup unless
     --skip-flagged leaves flagged groups out.
@@ -224,11 +231,12 @@ def clean(
     journal.jsonl beside it records each group's backups before its first deletion and each
     deletion and rename right after it, even when the run ends abruptly.
 
-    Exits with 0 when done or after a dry run, 1 when cancelled or a group was skipped, 2 when
-    refused before anything changed (a flagged group, an accept file that cannot be used, or a
-    backup folder that is unusable, for example inside FOLDER, not empty, a file, below a file,
-    or one that cannot be created), 3 when the run stopped part-way, also when its manifest or
-    journal could not be written, and 130 when it was interrupted with Ctrl+C.
+    Exits with 0 when done or after a complete dry run, 1 for a partial dry run, cancellation
+    or a skipped group, 2 when refused before anything changed (an incomplete scan with
+    --apply, a flagged group, an accept file that cannot be used, or a backup folder that
+    is unusable, for example inside FOLDER, not empty, a file, below a file, or one that
+    cannot be created), 3 when the run stopped part-way, also when its manifest or journal
+    could not be written, and 130 when it was interrupted with Ctrl+C.
 
     Args:
         folder: Folder to clean.
@@ -247,11 +255,9 @@ def clean(
             Adds -2, -3, ... when that name is taken.
 
     Returns:
-        int: 0 when done (or a dry run), 1 when cancelled or a group was skipped, 2 when
-            refused (also when the accept file cannot be used or the backup folder cannot be
-            created or its first manifest written), 3 when the run stopped part-way (also when
-            its manifest or journal could not be written after a group was started), 130 when it
-            was interrupted with Ctrl+C.
+        int: 0 when done or after a complete dry run, 1 for a partial dry run, cancellation
+            or a skipped group, 2 when refused (including --apply after an incomplete scan),
+            3 when the run stopped part-way, 130 when interrupted with Ctrl+C.
     """
     root = Path(os.path.abspath(folder))
     accepted = _read_accept(accept)
@@ -259,6 +265,10 @@ def clean(
         return 2
     report = _check(root, exclude_dir, accepted)
     _print_report(report, diff=False, include_warned=include_warned)
+    incomplete = bool(report.scan.unreadable_dirs)
+    if apply and incomplete:
+        _console.print("[bold red]Not cleaning:[/] incomplete scan. Check folder access first.")
+        return 2
     try:
         planned, flagged = plan_cleanup(
             report, skip_flagged=skip_flagged, include_warned=include_warned
@@ -272,7 +282,10 @@ def clean(
         for g in report.groups
         if g.verdict is Status.YELLOW and g.group.relative_to(root) not in planned_names
     ]
-    _print_plan(planned, flagged, warned_left, root)
+    _print_plan(planned, flagged, warned_left, root, incomplete=incomplete)
+    if incomplete:
+        _console.print("[bold]Dry run:[/] nothing was changed. Check folder access and retry.")
+        return 1
     if not planned:
         _console.print("Nothing to clean.")
         return 0
@@ -677,11 +690,13 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
             _print_diffs(group_report, root)
 
     clear = len(report.groups) - len(flagged) - len(warned)
-    counted = f"{len(flagged)} flagged, {len(warned)} warned, {clear} clear groups"
-    if report.verdict is Status.GREEN:
+    counted = f"{len(flagged)} flagged, {len(warned)} warned, {clear} clear"
+    if report.scan.unreadable_dirs:
+        message = f"incomplete scan (rule 10). Cleanup is blocked. Found {counted}."
+    elif report.verdict is Status.GREEN:
         message = f"every rule passed; clean would keep (max) in all {clear} groups"
     elif report.verdict is Status.YELLOW:
-        message = _yellow_message(report, counted, include_warned=include_warned)
+        message = _yellow_message(report, f"{counted} groups", include_warned=include_warned)
     else:
         accept = (
             "accept reviewed groups with --accept, "
@@ -689,7 +704,7 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
             else ""
         )
         message = (
-            f"{counted}. Review the flagged ones (--diff), {accept}or leave them out with "
+            f"{counted} groups. Review the flagged ones (--diff), {accept}or leave them out with "
             "--skip-flagged"
         )
     _console.print(f"Verdict: {_WORD[report.verdict]}: {message}")
@@ -798,6 +813,8 @@ def _print_plan(
     flagged: list[GroupReport],
     warned_left: list[GroupReport],
     root: Path,
+    *,
+    incomplete: bool,
 ) -> None:
     """Print which groups a cleanup would change, and which groups it leaves alone.
 
@@ -806,13 +823,15 @@ def _print_plan(
         flagged: Flagged groups left out.
         warned_left: Warned groups left out because --include-warned was not given.
         root: The scanned folder, for relative paths.
+        incomplete: Whether a folder could not be listed, blocking cleanup.
     """
+    title = "Partial plan" if incomplete else "Plan"
     deletions = sum(len(p.delete) for p in planned)
     _console.print(
-        f"[bold]Plan:[/] clean {len(planned)} groups: back up every copy, delete {deletions} "
+        f"[bold]{title}:[/] clean {len(planned)} groups: back up every copy, delete {deletions} "
         f"files, then give each kept copy its plain name. Left alone: {len(flagged)} flagged "
         f"and {len(warned_left)} warned groups"
-        + (" (add --include-warned to clean those)." if warned_left else ".")
+        + (" (add --include-warned to clean those)." if warned_left and not incomplete else ".")
     )
     if not planned:
         return
