@@ -2356,6 +2356,34 @@ def test_clean_refuses_a_bad_backup_folder_before_asking(
     assert not (backup / "manifest.json").exists()
 
 
+@pytest.mark.parametrize("kind", ["root", "empty", "missing"])
+def test_clean_checks_the_backup_folder_identity_before_asking(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    """Only a genuinely separate folder can reach the confirmation prompt."""
+    paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    alternate = root.with_name("Synced")
+    alternate.mkdir(exist_ok=True)
+    backup = alternate if kind == "root" else alternate / "backup"
+    if kind == "empty":
+        backup.mkdir()
+    questions = _record_confirmations(monkeypatch, answer=False)
+
+    code = _run("clean", root, "--apply", "--backup-dir", backup)
+
+    if alternate.samefile(root):
+        assert code == 2
+        assert not questions
+        assert "must lie outside" in " ".join(capsys.readouterr().out.split())
+    else:
+        assert code == 1
+        assert len(questions) == 1
+    assert all(path.exists() for path in paths)
+    assert not (backup / "manifest.json").exists()
+    if kind == "missing":
+        assert not backup.exists()
+
+
 @pytest.mark.parametrize("kind", ["missing", "empty"])
 def test_clean_asks_and_cleans_with_a_usable_backup_folder(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
