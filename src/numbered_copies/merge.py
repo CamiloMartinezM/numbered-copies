@@ -7,7 +7,7 @@ import os
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from stat import S_ISDIR, S_ISREG
+from stat import S_ISDIR
 from unicodedata import normalize
 
 from numbered_copies import cleanup, fileops
@@ -16,23 +16,13 @@ from numbered_copies.copies import copy_suffix, group_key, parse_copy_name, plai
 __all__ = ["MergePlan", "apply_merge", "plan_merge"]
 
 
-@dataclass(frozen=True)
-class _File:
-    """The original file identity and the bytes to preserve."""
-
-    identity: tuple[int, int]
-    size: int
-    mtime_ns: int
-    sha256: str
-
-
 @dataclass
 class _Folder:
     """Keep exact child spellings even on systems where Path ignores case."""
 
     identity: tuple[int, int]
     dirs: set[str]
-    files: dict[str, _File]
+    files: dict[str, fileops.FileState]
 
 
 @dataclass(frozen=True)
@@ -230,43 +220,13 @@ def _read_trees(*roots: Path) -> dict[Path, _Folder]:
             if S_ISDIR(info.st_mode) and not entry.is_junction():
                 folder.dirs.add(name)
             else:
-                file = _read_file(entry)
+                file = fileops.read_file(entry)
                 if file.identity[0] != device or file.identity in seen:
                     raise OSError(f"Repeated file or different filesystem: {entry}")
                 seen.add(file.identity)
                 folder.files[name] = file
         pending.extend(path / name for name in sorted(folder.dirs, reverse=True))
     return folders
-
-
-def _read_file(path: Path) -> _File:
-    """Hash a single regular file and bind the result to its name and open handle.
-
-    Args:
-        path: File below a checked folder.
-
-    Returns:
-        _File: Stable identity, size, time and SHA-256.
-
-    Raises:
-        OSError: If the file is linked, special, unreadable or changed.
-    """
-    info = path.lstat()
-    if not S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise OSError(f"Expected a regular file without links: {path}")
-    with fileops.open_regular_file(path) as handle:
-        before = os.fstat(handle.fileno())
-        digest = fileops.hash_stream(handle)
-        after = os.fstat(handle.fileno())
-    for check in (before, after, path.lstat()):
-        if (
-            not os.path.samestat(info, check)
-            or check.st_nlink != 1
-            or check.st_size != info.st_size
-            or check.st_mtime_ns != info.st_mtime_ns
-        ):
-            raise OSError(f"File changed while reading: {path}")
-    return _File(_identity(info), info.st_size, info.st_mtime_ns, digest)
 
 
 def _merge_names(target: Path, incoming: _Folder, existing: _Folder | None) -> dict[str, str]:
@@ -394,7 +354,7 @@ def _save_recovery(plan: MergePlan, backup: Path) -> None:
         if set(os.listdir(saved)) != entries.dirs | entries.files.keys():
             raise OSError(f"Snapshot folder changed: {saved}")
         for name, file in entries.files.items():
-            if _read_file(saved / name).sha256 != file.sha256:
+            if fileops.read_file(saved / name).sha256 != file.sha256:
                 raise OSError(f"Snapshot changed: {saved / name}")
     fileops.check_folders(backup)
     with fileops.open_regular_file(manifest) as handle:
@@ -427,9 +387,9 @@ def _move(old: Path, new: Path, folders: dict[Path, _Folder]) -> None:
     plain = new.parent / old.name
     _check_folder(old.parent, folders)
     _check_folder(new.parent, folders)
-    if new != plain and _read_file(plain) != destination.files[old.name]:
+    if new != plain and fileops.read_file(plain) != destination.files[old.name]:
         raise OSError(f"Destination file changed: {plain}")
-    if _read_file(old) != expected:
+    if fileops.read_file(old) != expected:
         raise OSError(f"Source changed: {old}")
     _require_free(new)
     cleanup.rename_without_replacing(old, new)
@@ -439,7 +399,7 @@ def _move(old: Path, new: Path, folders: dict[Path, _Folder]) -> None:
     _require_free(old)
     fileops.fsync_folder(old.parent)
     fileops.fsync_folder(new.parent)
-    if _read_file(new) != expected:
+    if fileops.read_file(new) != expected:
         raise OSError(f"Moved file changed: {new}")
-    if new != plain and _read_file(plain) != destination.files[old.name]:
+    if new != plain and fileops.read_file(plain) != destination.files[old.name]:
         raise OSError(f"Destination file changed: {plain}")

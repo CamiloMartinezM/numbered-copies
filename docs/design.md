@@ -11,13 +11,14 @@ Sync clients sometimes leave several versions of one file side by side as `name.
 - Find every group of numbered copies in a folder tree, deterministically: the same folder state always gives the same groups, results, and report.
 - Check a fixed set of rules and show each as green (fine), yellow (a warning), or red (do not proceed), with counts and the groups that fail.
 - Identify vault notes matching older mirror copies and restore individually reviewed possible reverts from a local mirror before cleanup.
+- Review local evidence for returning or missing notes and quarantine or restore one exact file after an explicit decision.
 - Bring a selected numbered folder into its plain sibling while preserving every file for separate review.
 - By default, keep the highest-numbered copy under the plain name. Include clear groups, groups the user approves and content differences backed by a trusted local copy the user explicitly selects. Keep every document separately when a review requests it.
 - Preserve every verified snapshot and every moved original. Record enough information to recover both after an interruption, and stop if a moved file differs or a record cannot be written.
 
 ## Non-goals
 
-- Synchronizing folders, merging edits, inferring the user's intended version or recovering deleted notes from trash.
+- Synchronizing folders, merging edits, inferring deletion intent or the user's intended version, or recovering files from system trash or remote services.
 - Automatically merging folders during scanning, checking or cleanup.
 - Talking to any cloud API: the tool sees only the local file system.
 
@@ -123,6 +124,26 @@ Recovery uses the same exclusive snapshot and no-replace operations as cleanup. 
 
 Each rename is atomic. The pair leaves a gap in which another program can take the vault name. Failures stop the batch and leave the recovery files for inspection. Automatic rollback could overwrite a concurrent edit. The command assumes stable folder trees and paused writers, with no locks or control over sync clients.
 
+## Local trash review
+
+`compare` needs a mirror group to identify an older version. A deletion can leave just a plain file, a lone numbered survivor or no live file at all. `review-trash` therefore inventories individual Markdown notes on both sides. It reads `VAULT/.trash` separately. It excludes other trash folders and the Obsidian configuration and Remotely Save debug folders from live notes. Any unsafe entry or incomplete observation in the scan stops review before a missing note can be inferred.
+
+Collect evidence by relative plain path, including the folder. Preserve every exact spelling and digest. Case folding and canonical Unicode normalization expose ambiguous spellings. A numbered name below 1000 can be a survivor of the plain name. Larger numbers may be years and require evidence at the literal name. Even identical bytes never justify acting on another file.
+
+Remotely Save 0.5.25 [exports proposed changes](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/src/debugMode.ts#L32-L69) and [records them before execution](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/pro/src/sync.ts#L2033-L2050). Read the entire Google Drive plan export. Sort plans by integer `generateTime` in milliseconds. Display dry runs but exclude them from decisions.
+
+| Decision | Interpretation |
+|---|---|
+| `local_is_deleted_thus_also_delete_remote` | Local missing, planned remote removal. A same-folder survivor or return is eligible for individual quarantine review. |
+| `remote_is_deleted_thus_also_delete_local` | Remote missing, planned local removal. A missing vault path may be a loss. |
+| `remote_is_created_then_pull` | Planned download. Only a strictly later plan for the exact path suggests a subsequent pull. |
+
+These observations cannot prove an operation, a particular plugin failure or the user's intent. A local trash file may reflect an intentional deletion. An explicit restore can use that exact file even without a history export. A plan that saw the local note missing blocks restore. Opposite directions, simultaneous conflicting decisions, ambiguous names, multiple Drive IDs mapped to one path or a checksum contradicting the corresponding trash file block both actions for that finding.
+
+Drive names and parent IDs give no reliable vault path. Keep unmapped rows separate. Only a reviewer-supplied path with an exact basename connects a row to a note. The [Drive file fields](https://developers.google.com/workspace/drive/api/reference/rest/v3/files) may omit the trash time. Neither time nor metadata supplies recoverable bytes. A download must be an independent local file matching the unique annotated row's SHA-256 and the explicit digest.
+
+The selection must exactly match a displayed path and full digest. Applying saves and flushes an exclusive manifest and a verified snapshot of that source. Restoration stages a second copy, preserving the original. Repeat the inventory and export checks and verify recovery files before changing the live tree. Create any planned missing vault parents exclusively, then make one no-replace move, flush the affected directories and check the moved identity and bytes. Quarantine retains the actual original separately so late writes can survive. The manifest describes intent even after interruption. Inspect both paths, snapshots and hashes before manual recovery. No lock prevents a concurrent change or controls what happens when sync resumes.
+
 ## Cleanup
 
 If even one folder could not be listed, the scan may have missed groups. Rule 10 stays yellow and the verdict explains that cleanup is blocked. A dry run shows the partial plan and exits 1 unless a flagged group already prevents planning (exit 2). `clean --apply` checks the list of unreadable folders before planning and exits 2 if the list has any entries, even if there are no groups. This prevents confirmation, backups and changes to other groups. Neither accepting nor skipping groups can make a scan complete.
@@ -181,5 +202,5 @@ The walk uses paths as given and prunes excluded folders, symlinked folders and 
 ## Implementation
 
 - Python 3.12 or later, managed with uv; `cyclopts` for the command line and `rich` for output.
-- `src/numbered_copies/` contains `files.py` (folder walking), `fileops.py` (shared filesystem checks, reads and flushes), `copies.py` (name parsing, groups, file content), `rules.py` (rules, reports, manual and trusted acceptance), `keep_all.py` (destination checks), `cleanup.py` (plan, backups, manifest, journal), `merge.py` (explicit folder merge), `compare.py` (vault comparison and reviewed restores) and `cli.py` (commands).
+- `src/numbered_copies/` contains `files.py` (folder walking), `fileops.py` (shared filesystem checks, reads and flushes), `copies.py` (name parsing, groups, file content), `rules.py` (rules, reports, manual and trusted acceptance), `keep_all.py` (destination checks), `cleanup.py` (plan, backups, manifest, journal), `merge.py` (explicit folder merge), `compare.py` (vault comparison and reviewed restores), `trash_exports.py` (local export readers), `review_trash.py` (trash review and individual decisions) and `cli.py` (commands).
 - Tests build their folders in `tmp_path` and never touch real folders; `ruff`, `ruff format`, and strict `mypy` gate every change.

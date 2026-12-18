@@ -10,6 +10,7 @@ import errno
 import hashlib
 import os
 import sys
+from dataclasses import dataclass
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING
 
@@ -21,10 +22,12 @@ if TYPE_CHECKING:
     from typing import BinaryIO
 
 __all__ = [
+    "FileState",
     "check_folders",
     "fsync_folder",
     "hash_stream",
     "open_regular_file",
+    "read_file",
     "require_separate",
     "windows_open",
 ]
@@ -36,6 +39,16 @@ _GENERIC_READ = 0x8000_0000
 _FILE_SHARE_ALL = 0x7  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
 _OPEN_EXISTING = 3
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000
+
+
+@dataclass(frozen=True)
+class FileState:
+    """The original file identity and the bytes to preserve."""
+
+    identity: tuple[int, int]
+    size: int
+    mtime_ns: int
+    sha256: str
 
 
 def check_folders(folder: Path, *, missing_ok: bool = False, create: bool = False) -> None:
@@ -122,6 +135,36 @@ def open_regular_file(path: Path) -> BinaryIO:
     except OSError:
         os.close(descriptor)
         raise
+
+
+def read_file(path: Path) -> FileState:
+    """Hash a single regular file and bind the result to its name and open handle.
+
+    Args:
+        path: File below a checked folder.
+
+    Returns:
+        FileState: Stable identity, size, time and SHA-256.
+
+    Raises:
+        OSError: If the file is linked, special, unreadable or changed.
+    """
+    info = path.lstat()
+    if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError(f"Expected a regular file without links: {path}")
+    with open_regular_file(path) as handle:
+        before = os.fstat(handle.fileno())
+        digest = hash_stream(handle)
+        after = os.fstat(handle.fileno())
+    for check in (before, after, path.lstat()):
+        if (
+            not os.path.samestat(info, check)
+            or check.st_nlink != 1
+            or check.st_size != info.st_size
+            or check.st_mtime_ns != info.st_mtime_ns
+        ):
+            raise OSError(f"File changed while reading: {path}")
+    return FileState((info.st_dev, info.st_ino), info.st_size, info.st_mtime_ns, digest)
 
 
 def hash_stream(handle: BinaryIO) -> str:

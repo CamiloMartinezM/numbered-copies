@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `review-trash VAULT MIRROR` reports possible returns, losses and uncertain or conflicting evidence from local Markdown notes, vault trash and optional Remotely Save and Drive exports. Preview one reviewed file by exact path and SHA-256. With `--apply` and an external backup, quarantine a possible return or restore a missing note from local trash or a verified download (#58).
+
 - `merge-folders` previews moving one numbered folder into its existing plain sibling. Applying requires an external `--backup-dir` for snapshots of both trees and a recovery manifest. Same-name files stay separate as numbered copies for review with `check`. The numbered-folder warning points to the preview. Windows can now flush snapshots of read-only files that stay in place (#57).
 
 - Review files now support `keep-all <fingerprint>  <relative path>` for distinct documents. Cleanup leaves the plain file in place, previews each new name, backs up every version and renames numbered files locally without replacement. Stale or unsafe requests and conflicting decisions block cleanup. The JSON report, manifest and journal describe the decisions and renames (#55).
