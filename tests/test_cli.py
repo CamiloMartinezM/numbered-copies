@@ -2220,6 +2220,41 @@ def test_diff_keeps_latex_backslashes(root: Path, capsys: pytest.CaptureFixture[
     assert "+z \\\\" in lines
 
 
+def test_diff_previews_use_checked_text_and_limit_each_older_copy(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """The four diffs have 40, 41, zero and 1,004 lines, including the headers."""
+    old = [f"old {n}\r\n".encode() for n in range(37)]
+    (root / "note.md").write_bytes(b"".join(old[:36]))
+    (root / "note (1).md").write_bytes(b"".join(old))
+    (root / "note (2).md").write_bytes(b"kept\n")
+    (root / "note (3).md").write_bytes(b"other\n" * 1000)
+    (root / "note (4).md").write_bytes(b"kept")
+    (report,) = check_folder(scan_folder(root)).groups
+    root.rename(root.with_name("moved"))
+
+    cli._print_diffs(report, root)
+
+    # Skip the group heading. A final newline alone produces no diff for copy 2.
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        "--- plain",
+        "+++ (4)",
+        "@@ -1,36 +1 @@",
+        *(f"-old {n}" for n in range(36)),
+        "+kept",
+        "--- (1)",
+        "+++ (4)",
+        "@@ -1,37 +1 @@",
+        *(f"-old {n}" for n in range(37)),
+        "... 1 more diff lines",
+        "--- (3)",
+        "+++ (4)",
+        "@@ -1,1000 +1 @@",
+        *(["-other"] * 37),
+        "... 964 more diff lines",
+    ]
+
+
 def test_clean_apply_requires_confirmation_or_yes(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
