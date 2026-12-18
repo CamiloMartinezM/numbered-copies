@@ -10,8 +10,8 @@ from pathlib import PurePosixPath
 from typing import NoReturn
 
 __all__ = [
+    "FILE_PULLS",
     "LOCAL_MISSING",
-    "PULL",
     "REMOTE_MISSING",
     "SKIP_FOLDERS",
     "DriveFile",
@@ -23,8 +23,14 @@ __all__ = [
 
 LOCAL_MISSING = "local_is_deleted_thus_also_delete_remote"
 REMOTE_MISSING = "remote_is_deleted_thus_also_delete_local"
-PULL = "remote_is_created_then_pull"
+FILE_PULLS = {
+    "remote_is_created_then_pull",
+    "remote_is_modified_then_pull",
+    "conflict_created_then_keep_remote",
+    "conflict_modified_then_keep_remote",
+}
 SKIP_FOLDERS = {".obsidian", "_debug_remotely_save"}
+_DECISIONS = {LOCAL_MISSING, REMOTE_MISSING, *FILE_PULLS}
 _META = "/$@meta"
 _TRIGGERS = {"manual", "auto", "auto_once_init", "auto_sync_on_save", "dry"}
 _BLOCK = re.compile(r"```json[ \t]*\r?\n(.*?)\r?\n```(?=\s|$)\s*", re.DOTALL)
@@ -95,7 +101,7 @@ def sync_plans(text: str) -> list[Plan]:
             decision = entry.get("decision")
             if not isinstance(decision, str) or not decision:
                 raise ValueError(f"Invalid sync plan decision: {path!r}")
-            if decision not in (LOCAL_MISSING, REMOTE_MISSING, PULL):
+            if decision not in _DECISIONS:
                 continue
             check_name(path.split("/")[-1])
             if not path.casefold().endswith(".md"):

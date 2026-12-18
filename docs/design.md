@@ -141,7 +141,7 @@ Remotely Save 0.5.25 [exports proposed changes](https://github.com/CamiloMartine
 |---|---|
 | `local_is_deleted_thus_also_delete_remote` | Local missing, planned remote removal. A same-folder survivor or return is eligible for individual quarantine review. |
 | `remote_is_deleted_thus_also_delete_local` | Remote missing, planned local removal. A missing vault path may be a loss. |
-| `remote_is_created_then_pull` | Planned download. Only a strictly later plan for the exact path suggests a subsequent pull. |
+| `remote_is_created_then_pull`, `remote_is_modified_then_pull`, `conflict_created_then_keep_remote`, `conflict_modified_then_keep_remote` | [Planned file download](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/pro/src/sync.ts#L1537-L1549). A later planned pull requires a strictly greater `generateTime` than the removal plan for the exact same path. |
 
 These observations cannot prove an operation, a particular plugin failure or the user's intent. A local trash file may reflect an intentional deletion. An explicit restore can use that exact file even without a history export. A plan that saw the local note missing blocks restore. Opposite directions, simultaneous conflicting decisions, ambiguous names, multiple Drive IDs mapped to one path or a checksum contradicting the corresponding trash file block both actions for that finding.
 
