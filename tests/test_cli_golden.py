@@ -13,9 +13,9 @@ from pathlib import Path
 import pytest
 from rich.console import Console, ConsoleDimensions
 
-from numbered_copies.cli import app
+from tests.helpers import T0
+from tests.helpers import run_cli as _run
 
-T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 GOLDEN_DIR = Path(__file__).parent / "golden"
 # With this environment variable set to 1, the test rewrites the expected files.
 REWRITE_SWITCH = "UPDATE_GOLDEN"
@@ -152,20 +152,6 @@ def test_keep_all_review_and_dry_run_match_golden_files(
     review.write_text(reviewed, encoding="utf-8")
     code = _run("clean", folder, "--accept", review)
     _check_golden("clean_keep_all.txt", _transcript(capsys, code, folder))
-
-
-def _run(*tokens: str | Path) -> int:
-    """Run the CLI with `tokens` and return the command's exit code.
-
-    Args:
-        *tokens: Command-line tokens.
-
-    Returns:
-        int: The exit code the command returned.
-    """
-    result = app([str(t) for t in tokens], result_action="return_value", exit_on_error=False)
-    assert isinstance(result, int)
-    return result
 
 
 def _ladder(folder: Path, name: str, contents: list[bytes]) -> None:

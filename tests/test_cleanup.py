@@ -39,13 +39,12 @@ from numbered_copies.rules import (
     check_folder,
     fingerprint,
 )
-from tests.helpers import before_first_call, deny_path, make_dangling_link, make_folder_link
+from tests.helpers import T0, before_first_call, deny_path, make_dangling_link, make_folder_link
+from tests.helpers import text_ladder as _ladder
 
 if sys.platform == "win32":
     import _winapi
     import msvcrt
-
-T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 
 windows_only = pytest.mark.skipif(
     sys.platform != "win32", reason="needs the Windows read-only attribute or file locking"
@@ -4255,29 +4254,6 @@ def _growing(count: int, prefix: str = "line") -> list[str]:
         list[str]: Contents for the plain file and copies 1..count-1, a clear group.
     """
     return ["".join(f"{prefix} {i}\n" for i in range(n + 1)) for n in range(count)]
-
-
-def _ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
-    """Create a plain file and copies 1..n with the given contents and increasing times.
-
-    Args:
-        folder: Folder to create the files in.
-        name: Plain file name such as ``"a.md"``.
-        contents: Content per copy number, starting with the plain file.
-
-    Returns:
-        list[Path]: The created files, plain file first.
-    """
-    stem, dot, ext = name.rpartition(".")
-    paths = []
-    for number, content in enumerate(contents):
-        path = folder / (name if number == 0 else f"{stem} ({number}){dot}{ext}")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="")
-        mtime = T0 + number * 10 * 10**9
-        os.utime(path, ns=(mtime, mtime))
-        paths.append(path)
-    return paths
 
 
 def _check(root: Path, accepted: Mapping[str, Review] | None = None) -> FolderReport:

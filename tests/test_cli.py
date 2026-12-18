@@ -24,9 +24,10 @@ from numbered_copies.compare import compare_folders
 from numbered_copies.copies import ScanResult, scan_folder
 from numbered_copies.rules import check_folder, fingerprint, format_time
 from scripts.make_demo_gif import run_command
-from tests.helpers import before_first_call, deny_path, make_dangling_link, make_folder_link
+from tests.helpers import T0, before_first_call, deny_path, make_dangling_link, make_folder_link
+from tests.helpers import run_cli as _run
+from tests.helpers import text_ladder as _ladder
 
-T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 # Local time to the minute; the seconds are exact in every time zone (offsets are whole minutes).
 MINUTE_STAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
 
@@ -247,6 +248,29 @@ def test_scan_counts_both_hard_links_sharing_a_copy_number(
 
     assert _run("scan", root) == 0
     assert "3 files in groups (5.0 B)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("plain_name", "copy_name"), [("README", "README (1)"), (".env", ".env (1)")]
+)
+def test_check_and_clean_files_without_extensions(
+    root: Path, tmp_path: Path, plain_name: str, copy_name: str
+) -> None:
+    """A copy number follows the entire name of an extensionless file or dotfile."""
+    _ladder(root, plain_name, ["a\n", "a\nb\n"])
+    assert {path.name for path in root.iterdir()} == {plain_name, copy_name}
+
+    report = tmp_path / "report.json"
+    assert _run("check", root, "--json", report) == 0
+    (group,) = json.loads(report.read_bytes())["groups"]
+    assert group["group"] == plain_name
+    assert [copy["name"] for copy in group["copies"]] == [plain_name, copy_name]
+
+    backup = tmp_path / "backup"
+    assert _run("clean", root, "--apply", "--yes", "--backup-dir", backup) == 0
+    assert (root / plain_name).read_bytes() == b"a\nb\n"
+    assert not (root / copy_name).exists()
+    assert (backup / "files" / plain_name).read_bytes() == b"a\n"
 
 
 def test_scan_and_check_show_every_file_sharing_a_copy_number(
@@ -2815,43 +2839,6 @@ def _record_confirmations(monkeypatch: pytest.MonkeyPatch, *, answer: bool) -> l
 
     monkeypatch.setattr(Confirm, "ask", ask)
     return questions
-
-
-def _run(*tokens: str | Path) -> int:
-    """Run the CLI with `tokens` and return the command's exit code.
-
-    Args:
-        *tokens: Command-line tokens.
-
-    Returns:
-        int: The exit code the command returned.
-    """
-    result = app([str(t) for t in tokens], result_action="return_value", exit_on_error=False)
-    assert isinstance(result, int)
-    return result
-
-
-def _ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
-    """Create a plain file and copies 1..n with the given contents and increasing times.
-
-    Args:
-        folder: Folder to create the files in.
-        name: Plain file name such as ``"a.md"``.
-        contents: Content per copy number, starting with the plain file.
-
-    Returns:
-        list[Path]: The created files, plain file first.
-    """
-    stem, dot, ext = name.rpartition(".")
-    paths = []
-    for number, content in enumerate(contents):
-        path = folder / (name if number == 0 else f"{stem} ({number}){dot}{ext}")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="")
-        mtime = T0 + number * 10 * 10**9
-        os.utime(path, ns=(mtime, mtime))
-        paths.append(path)
-    return paths
 
 
 def _set_mtime(path: Path, mtime_ns: int) -> None:

@@ -10,9 +10,8 @@ from pathlib import Path
 import pytest
 
 from numbered_copies import cleanup
-from numbered_copies.cli import app
 from tests import manifests
-from tests.helpers import before_first_call, deny_path, make_folder_link
+from tests.helpers import before_first_call, deny_path, make_folder_link, run_cli
 
 _LOCAL = "local_is_deleted_thus_also_delete_remote"
 _REMOTE = "remote_is_deleted_thus_also_delete_local"
@@ -801,10 +800,7 @@ def _plans(root: Path, *plans: dict[str, object]) -> Path:
 
 def _run(trees: tuple[Path, Path, Path], *args: str | Path) -> int:
     """Run the public command with both local trees."""
-    tokens = ["review-trash", *map(str, trees[:2]), *map(str, args)]
-    code = app(tokens, result_action="return_value", exit_on_error=False)
-    assert isinstance(code, int)
-    return code
+    return run_cli("review-trash", *trees[:2], *args)
 
 
 def _apply(trees: tuple[Path, Path, Path], *args: str | Path) -> int:

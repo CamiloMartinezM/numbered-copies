@@ -1,4 +1,4 @@
-"""Helpers for simulating filesystem changes and creating links in temporary trees."""
+"""Helpers for running the CLI and building or changing temporary file trees."""
 
 import os
 import sys
@@ -8,8 +8,49 @@ from typing import Any
 
 import pytest
 
+from numbered_copies.cli import app
+
 if sys.platform == "win32":
     import _winapi
+
+T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
+
+
+def run_cli(*tokens: str | Path) -> int:
+    """Run the CLI with `tokens` and return the command's exit code.
+
+    Args:
+        *tokens: Command-line tokens.
+
+    Returns:
+        int: The exit code the command returned.
+    """
+    result = app(list(map(str, tokens)), result_action="return_value", exit_on_error=False)
+    assert isinstance(result, int)
+    return result
+
+
+def text_ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
+    """Create a plain text file and its copies ten seconds apart.
+
+    Args:
+        folder: Folder to create the files in.
+        name: Plain file name such as ``"a.md"``.
+        contents: Content per copy number, starting with the plain file.
+
+    Returns:
+        list[Path]: The created files, plain file first.
+    """
+    plain = folder / name
+    paths = []
+    for number, content in enumerate(contents):
+        path = plain if number == 0 else plain.with_stem(f"{plain.stem} ({number})")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8", newline="")
+        mtime = T0 + number * 10 * 10**9
+        os.utime(path, ns=(mtime, mtime))
+        paths.append(path)
+    return paths
 
 
 def before_first_call(

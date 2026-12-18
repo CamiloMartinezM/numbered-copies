@@ -13,9 +13,9 @@ from pathlib import Path
 import pytest
 
 from numbered_copies import cleanup
-from numbered_copies.cli import app
 from tests import manifests
 from tests.helpers import before_first_call, deny_path, make_folder_link
+from tests.helpers import run_cli as _run
 
 
 @pytest.fixture
@@ -578,13 +578,6 @@ def _contents(root: Path) -> dict[str, bytes | None]:
         p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None
         for p in root.rglob("*")
     }
-
-
-def _run(*tokens: str | Path) -> int:
-    """Run the public command and return its exit code."""
-    result = app(list(map(str, tokens)), result_action="return_value", exit_on_error=False)
-    assert isinstance(result, int)
-    return result
 
 
 def _apply(source: Path, backup: Path) -> int:
