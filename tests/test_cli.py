@@ -1621,6 +1621,7 @@ def test_clean_incomplete_scan_with_no_groups(
     backup = tmp_path / "backup"
 
     assert _run("clean", root) == 1
+    assert _run("clean", root, "--skip-flagged") == 1
     assert _run("clean", root, "--apply", "--yes", "--backup-dir", backup) == 2
 
     assert not backup.exists()
@@ -1629,11 +1630,12 @@ def test_clean_incomplete_scan_with_no_groups(
 
 def test_clean_dry_run_shows_a_partial_plan_unless_flagged_groups_block_it(
     root: Path,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     wide_console: None,
 ) -> None:
-    """A red group still stops a dry run, and leaving it out still leaves an incomplete scan."""
+    """A red group blocks a dry run unless skipped. Apply always refuses the incomplete scan."""
     _ladder(root, "clear.md", ["a\n", "a\nb\n"])
     _ladder(root, "red.md", ["longer text", "short"])
     _ladder(root, "warned.md", ["a\nb\n", "a\nc\nd\n"])
@@ -1643,13 +1645,18 @@ def test_clean_dry_run_shows_a_partial_plan_unless_flagged_groups_block_it(
     assert _run("check", root) == 2
     assert "incomplete scan" in _verdict(capsys.readouterr().out)
     assert _run("clean", root) == 2
-    assert "Not cleaning:" in capsys.readouterr().out
+    assert "Not cleaning: 1 group is flagged red" in capsys.readouterr().out
+    backup = tmp_path / "backup"
+    assert _run("clean", root, "--apply", "--yes", "--backup-dir", backup) == 2
+    assert "Not cleaning: incomplete scan" in capsys.readouterr().out
+    assert not backup.exists()
     assert _run("clean", root, "--skip-flagged") == 1
 
     out = capsys.readouterr().out
     assert _section(out, "Folders that could not be listed (1)") == ["locked"]
     assert "incomplete scan" in out
     assert "Partial plan" in out
+    assert "Left alone: 1 flagged and 1 warned groups" in out
     assert "clear.md" in out
     assert "Add --apply" not in out
     assert "--include-warned" not in out
