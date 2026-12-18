@@ -155,7 +155,8 @@ def scan(folder: _ExistingFolder, /, *, exclude_dir: _ExcludeDirs = None) -> int
     table.add_column("Copies (size, modified)")
     table.add_column("Newest", justify="center")
     for group in result.groups:
-        lines = [_copy_line(copy, group) for copy in group.all_copies]
+        kept_number = group.max_number
+        lines = [_copy_line(copy, group, kept_number) for copy in group.all_copies]
         table.add_row(escape(group.relative_to(root)), "\n".join(lines), _newest_label(group))
     _console.print(table)
     return 1 if result.unreadable_dirs else 0
@@ -1222,12 +1223,13 @@ def _group_table(title: str, reports: list[GroupReport], root: Path) -> Table:
     table.add_column("Rules")
     for report in reports:
         group = report.group
+        kept_number = None if report.keep_all else group.max_number
         copies = []
         for copy in group.all_copies:
             content = report.content_for(copy)
             count = content.characters if content is not None else None
             chars = f", {count:,} chars" if count is not None else ""
-            copies.append(_copy_line(copy, group, extra=chars, keep_all=report.keep_all))
+            copies.append(_copy_line(copy, group, kept_number, extra=chars))
         results = [
             f"{_MARK[r.status]} {r.rule}: {escape(r.detail)}"
             for r in report.results
@@ -1251,13 +1253,14 @@ def _print_diffs(report: GroupReport, root: Path) -> None:
         root: The scanned folder, for the heading.
     """
     group = report.group
-    kept_text = report.contents[group.max_number].text
+    kept_number = group.max_number
+    kept_text = report.contents[kept_number].text
     if kept_text is None:
         return
     _console.rule(Text(group.relative_to(root)))
     kept_lines = None
     for number, content in report.contents.items():
-        if number == group.max_number or content.text is None:
+        if number == kept_number or content.text is None:
             continue
         if kept_lines is None:
             kept_lines = kept_text.splitlines()
@@ -1265,7 +1268,7 @@ def _print_diffs(report: GroupReport, root: Path) -> None:
             content.text.splitlines(),
             kept_lines,
             fromfile=copy_label(number),
-            tofile=copy_label(group.max_number),
+            tofile=copy_label(kept_number),
             lineterm="",
             n=1,
         )
@@ -1446,14 +1449,14 @@ def _newest_label(group: Group) -> str:
     )
 
 
-def _copy_line(copy: CopyFile, group: Group, *, extra: str = "", keep_all: bool = False) -> str:
+def _copy_line(copy: CopyFile, group: Group, kept_number: int | None, *, extra: str = "") -> str:
     """Describe one copy on one line: label, size, modification time, and extras.
 
     Args:
         copy: The copy.
         group: The group, to distinguish a shared number from a unique kept copy.
+        kept_number: The highest copy number, or None to mark every copy in a keep-all group.
         extra: Text appended after the time, such as a character count.
-        keep_all: Mark every file in a keep-all group as kept.
 
     Returns:
         str: Rich markup for the line.
@@ -1464,7 +1467,9 @@ def _copy_line(copy: CopyFile, group: Group, *, extra: str = "", keep_all: bool 
     line = f"{copy_label(copy.number)} {size}, {when}{extra}"
     if copy.number in group.slot_collisions:
         return f"{line}  {escape(copy.path.name)} (shared number)"
-    return f"[bold]{line}  <- kept[/]" if keep_all or copy.number == group.max_number else line
+    if kept_number is None or copy.number == kept_number:
+        return f"[bold]{line}  <- kept[/]"
+    return line
 
 
 def main() -> None:

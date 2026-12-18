@@ -48,6 +48,8 @@
 
 - `check --diff` uses less memory for large rewrites. It still shows the first 40 lines of each diff and counts the rest without storing them (#123).
 
+- `scan`, `check` and `clean` now find the highest copy number once per group when listing copies, showing diffs or planning cleanup. This speeds up long ladders (#125).
+
 - For Python callers, `plan_cleanup` now returns a `CleanupPlan` to pass to `apply_cleanup`. The plan records the absolute scan path, whether any folders were unreadable and which groups were selected or left out. Applying an incomplete plan or using a different root raises `CleanupRefusedError` before backup, even with no selected groups (#95).
 
 - `compare --apply` rechecks every staged replacement and vault snapshot after preparation. Damage detected in a later selection now stops the restore before the first note moves. Changes during installation can still stop a restore partway through (#113).
