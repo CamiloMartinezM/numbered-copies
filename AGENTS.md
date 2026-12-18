@@ -17,7 +17,7 @@ Instructions for anyone, human or coding agent, who changes this repository.
 ## Safety
 
 - `scan` and `check` are read-only and may run on any folder.
-- `clean --apply` deletes and renames files. Run it only on throwaway folders, or on a real folder whose owner has approved that exact folder and those options. In a synced folder every deletion also reaches the cloud copy.
+- `clean --apply` moves older originals to the backup folder and renames kept copies. Run it only on throwaway folders, or on a real folder whose owner has approved that exact folder and those options. Moving a file out of a synced folder can delete the cloud copy.
 - Tests build their folders in `tmp_path`; never point a test at a real folder.
 
 ## Environment

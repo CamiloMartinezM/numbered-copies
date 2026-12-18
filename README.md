@@ -23,7 +23,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/demo.gif" alt="A synced folder holds thesis.tex, thesis (1).tex and thesis (2).tex: copy 2 is the newest, but copy 1 is larger. numbered-copies check flags that group red; clean removes the older copies of the two clear groups, with backups, and leaves thesis.tex for review.">
+  <img src="docs/demo.gif" alt="A synced folder holds thesis.tex, thesis (1).tex and thesis (2).tex: copy 2 is the newest, but copy 1 is larger. numbered-copies check flags that group red; clean moves the older copies of the two clear groups into the backup folder and leaves thesis.tex for review.">
 </p>
 
 Sync clients sometimes leave several versions of one file side by side: `notes.md`, `notes (1).md`, `notes (2).md`. The highest number is usually the latest version, but not always: in the animation above, `thesis (2).tex` is the newest copy and still smaller than `thesis (1).tex`. `numbered-copies` finds these groups in any folder (a synced drive, a notes folder, a downloads folder), checks each one against ten rules, and keeps the highest-numbered copy under the plain name only where the check finds nothing wrong, after backing up every copy.
@@ -32,9 +32,9 @@ Sync clients sometimes leave several versions of one file side by side: `notes.m
 
 - **Every group in a folder tree.** A plain file and its copies form a group, compared ignoring case, so `Notes.md` and `notes (1).md` belong together, and `archive (1).tar.gz` is a copy of `archive.tar.gz`.
 - **Ten rules before any change.** `check` compares the copies' sizes, characters, modification times and lines, and shows each rule as green, yellow or red.
-- **Nothing deleted blind.** `clean` is a dry run until `--apply`. It backs up every copy, checks each file's hash right before it deletes the file, and records the plan and every action in a manifest and a journal, so the record survives a run that ends abruptly.
+- **Dry run by default.** With `--apply`, cleanup saves a verified snapshot of every copy, then moves older originals into a separate folder so late edits survive too.
 - **Doubtful groups wait for you.** A flagged group stays as it is until you review it (`check --diff`) and accept it (`--accept`).
-- **Safe in synced folders.** It deletes from the highest number down and finds the kept copy by its hash when the sync client renumbers the files.
+- **Handles renumbering.** It moves older copies from the highest number down and finds the kept copy by its hash when the sync client renumbers the files.
 - **Read-only by default.** `scan` reads metadata. `check` reads the copies and only writes reports you request with `--json` or `--write-flagged`.
 
 ## Where numbered copies come from
@@ -78,7 +78,7 @@ numbered-copies check ~/Sync --diff
 # Dry run of the cleanup: prints the plan, changes nothing
 numbered-copies clean ~/Sync --skip-flagged
 
-# Clean the clear groups: back up every copy, delete the older ones, give the kept copy its plain name
+# Clean the clear groups: back up every copy, move the older ones and rename the kept copy
 numbered-copies clean ~/Sync --skip-flagged --apply
 
 # Also clean the warned groups
@@ -141,7 +141,7 @@ The verdict is red when any group is flagged, yellow when a group is warned or r
 
 ## Reviewing flagged groups
 
-A red result means "look before deleting". To clean a flagged group after you have checked it:
+A red result calls for review before cleanup. To clean a flagged group after you have checked it:
 
 1. Run `check --write-flagged flagged.txt`. The file lists each flagged group and its red results. For groups you can accept, it includes a commented entry `# <fingerprint>  <relative path>`. The fingerprint identifies the exact copies you are reviewing. Groups that fail rule 9 or have a line separator in their relative path get a note with no entry to uncomment. Editors can split such paths across lines, so the file shows the separator as an escape such as `\u2028`. A handwritten entry cannot authorize cleanup of these groups either. The command counts each omitted entry once, under rule 9 if both reasons apply.
 2. Look at the groups (`check --diff` shows the line differences) and remove the `# ` in front of the entries you accept, leaving the rest of the line as it is (the path is read exactly as written, spaces included). Be careful with groups without a plain file: numbered names without a plain file are often distinct documents.
@@ -153,21 +153,37 @@ The kept copy is always `(max)`; to keep a different copy, handle that group by 
 
 If even one folder could not be listed, `clean` shows a partial plan and exits 1 unless a flagged group blocks the plan (exit 2). **`clean --apply` refuses an incomplete scan with exit 2** before confirmation, backup or file changes, even with no groups to clean. The options `--yes`, `--skip-flagged` and `--include-warned` cannot override this check. Check access to the named folders and run the command again. Folders deliberately skipped with `--exclude-dir` are outside the scan.
 
-`clean` changes nothing without `--apply`, refuses while any group is flagged (unless accepted, or left out with `--skip-flagged`), and asks for confirmation unless `--yes` (end of input at the question counts as "no": it prints "Cancelled; nothing was changed." and exits 1). It cleans clear and accepted groups; warned groups, and accepted groups inside numbered folders, only with `--include-warned`. For each group it:
+`clean` changes nothing without `--apply`. Accept reviewed groups or use `--skip-flagged` to leave flagged groups alone. Cleanup includes clear and accepted groups by default. Warned groups and accepted groups inside numbered folders require `--include-warned`. The command asks for confirmation unless you pass `--yes`. If input ends at the prompt, cleanup cancels and exits 1.
 
-1. Verifies each copy's size, modification time and SHA-256 against the check. It looks for locks and other obstacles to deletion or renaming, including a folder or link holding the plain name.
-2. Backs up every copy, including the kept copy, under `files` with its relative path. Cleanup creates each backup exclusively, flushes it, checks the hash and records the verified backups in the journal. If the backup volume treats two names as the same, the earlier backup survives and the later group is skipped.
-3. After the journal flush, checks all copies again and lists the folder. A changed copy or an extra file in the group skips the group with nothing deleted. Links count even if they point to directories or missing targets. A numbered folder alone does not count. A change in capitals is harmless only when one entry remains and both spellings refer to it.
-4. Deletes the other copies from the highest number down to the plain file. It checks each copy immediately before deletion and records each deletion in the journal.
-5. Finds the kept copy by hash, even if a sync client has renumbered it, and gives it the plain name. A file, folder or link there stops the group with “another file took the plain name”. Windows refuses to replace an existing name. Linux and macOS must support an atomic rename that refuses replacement. If that operation is unavailable or fails, cleanup stops with the kept copy still numbered. Earlier deletions are recorded and the backups remain available.
-6. Verifies that the plain file holds the kept copy's contents and no other file in the group remains. The journal records the rename as soon as it happens. The final manifest lists each group's outcome, actions and hashes.
+**Choose a backup folder on the same filesystem as the scanned folder.** It must be outside the scanned folder and either empty or missing. The default is `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`, with `-2`, `-3`, ... added if that name is taken. If your home folder is on another drive, use `--backup-dir` to choose a suitable location.
 
-The backup folder defaults to `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`, with `-2`, `-3`, ... added when that name is already taken (for example by a run started in the same second), must lie outside the scanned folder, and must be missing or an empty folder (an existing file, or a path below one, is refused). `clean --apply` checks this before it asks for confirmation and exits 2 without changing anything when the folder does not qualify or cannot be examined (an empty folder without permission to list it, for example). Right before the first backup it also reserves the folder for its own run, by creating the folder, or `manifest.json` in an empty one, so that it can never be created twice; a run that finds another run already holding the folder exits 2 with "the backup folder is in use by another run" and changes nothing. Any other file-system error while it creates the folder or writes the first manifest, such as a read-only folder or one that another program removed, also exits 2 with "Not cleaning: ..." and the folder's path, before any file of the scanned folder is touched and any backup is made; a failed first write leaves the empty `manifest.json` in the folder, so the folder must be emptied or removed before the next try. A group where anything goes wrong before its first deletion is skipped and the run goes on: a file that changed after the check, a copy that changed after its backup, a file of the group's name that the check did not see, one that cannot be deleted or renamed, a plain name that a folder, a link or another entry already holds, a backup that cannot be made or does not match, or a deletion that fails before anything was deleted. No file of that group was deleted, and the final manifest lists any verified backups it made. The run stops at the first group where something goes wrong after a deletion, because that group is half cleaned; a file of the group's name that arrives after the first deletion and is still there when the kept copy has the plain name is such a problem, and the detail names it. An interrupted run (Ctrl+C) records the current group's actions in the manifest, unless the manifest cannot be written either: the interrupt carries a note that says so, which `clean` prints together with the backup folder before it exits 130, and the journal may hold actions missing from the last manifest snapshot.
+Allow space for a snapshot of every copy. The older originals also stay on disk, so cleanup does not free their space. Both trees preserve paths relative to the scanned folder. For example, after cleaning `notes/a.md`, `notes/a (1).md` and `notes/a (2).md`, the backup folder looks like this.
 
-What "can be deleted and renamed" means depends on the system, and the group is checked once, before its first backup:
+```text
+files/notes/a.md            verified snapshots of all three files
+files/notes/a (1).md
+files/notes/a (2).md
+originals/notes/a.md        the two older files, including any late writes
+originals/notes/a (1).md
+manifest.json
+journal.jsonl
+```
 
-- Windows: none of the files the group will delete or rename, the kept copy included, is read-only, and every one of them can be opened with delete access, which fails for a file that another program holds open without sharing delete access. The tool probes this through the Windows API (`ctypes`); a file that another program opens after the check can still make its deletion fail, which skips the group when nothing was deleted yet and stops the run otherwise.
-- Linux and macOS: the group's folder has write and search permission. The permissions of the files themselves do not matter, so a read-only file in a writable folder is cleaned and a writable file in a read-only folder is not.
+The scanned folder now has copy 2 under `notes/a.md`. A program with an older file still open can keep writing to it under `originals/`. Those writes leave the snapshot in `files/` intact.
+
+### How cleanup works
+
+Before asking for confirmation, `clean --apply` checks the backup folder. It reserves the folder for this run by creating it or claiming an empty one with an exclusive `manifest.json`. An unusable folder, a competing run or a failed initial manifest write ends the command with exit 2 before any copies change. A failed initial write can leave an empty manifest there.
+
+For each group, cleanup takes these steps.
+
+1. Check size, modification time and SHA-256 for each copy. Check for obstacles such as locks or an occupied plain name. Windows checks for read-only files and for programs that deny delete access. Linux and macOS require write and search permission on the group's folder.
+2. Save every copy, including the kept copy, under `files/`. Create each snapshot exclusively, flush it, verify its hash and record the verified backups in the journal.
+3. After the journal flush, check all copies again and list the folder. A change or an extra file skips the group. Links count even if they point to directories or missing targets. A numbered folder alone does not count.
+4. Move the other files into `originals/` from the highest number down to the plain file. Check each file immediately before the move, record the move, then verify the moved file. A mismatch stops the run before the next change. Keep both versions for comparison.
+5. Find the kept copy by hash, even if a sync client has renumbered it, and give it the plain name. Record the rename and verify that the plain file holds the kept copy's contents and no other file in the group remains.
+
+Each move and rename requires an atomic operation that refuses an occupied destination. If the operation is unavailable or the move would cross filesystems, the source stays in place. A problem before the group's first move skips the group and the run continues. A problem after a move stops the run, leaving later groups untouched. A record failure always ends the run.
 
 | `clean` exit code | Meaning |
 |---|---|
@@ -179,26 +195,23 @@ What "can be deleted and renamed" means depends on the system, and the group is 
 
 ### What is recorded when
 
-Two records sit at the top of the backup folder, beside the `files` folder that holds the backups, where no scanned file's name can reach them:
+- `manifest.json` starts with the entire `plan` before cleanup touches any group. Each copy has a source `path`, a snapshot `backup`, size, modification time (`mtime_ns`) and SHA-256. The ordered `move` list pairs each older file's `from` path with its `to` path under `originals/`. The group also lists the kept copy and its new plain name (`target`). Cleanup saves the first outcome immediately and all outcomes in `groups` when the run finishes or stops.
+- `journal.jsonl` records one group action per line. The `backup` lines identify verified snapshots with their paths, sizes, times and hashes. Cleanup flushes them together before moving any file in the group. Each successful `move` gets its own `from` and `to` record immediately, even if verification then fails. A `rename` or `renamed by sync client` line gives the kept copy's old and new names and expected hash.
 
-- `manifest.json` starts with the entire `plan` before cleanup touches any group. It records every copy's path, size, modification time (`mtime_ns`) and SHA-256, the paths to delete in order, the kept copy and its new plain name (`target`). Cleanup saves the first group's outcome immediately to detect write errors early. When the run finishes or stops early, it saves all outcomes in `groups`, including each group's status, detail and actions. Each snapshot keeps the plan and is flushed to disk before replacing the previous one.
-- `journal.jsonl` starts with the first group whose backups have all been verified and flushed. Each line contains a group path and one action. A `backup` line gives the original `path`, the `backup` path under `files`, the size, modification time and SHA-256. A `delete` line gives the path and hash. A `rename` or `renamed by sync client` line gives the old and new names (`from` and `to`) and hash. Cleanup flushes the backup records before checking the group again. It records and flushes each deletion and rename immediately afterward.
-
-Cleanup also flushes the directories containing new backup entries, including the parents of newly created folders, where supported. Windows and some network volumes cannot flush directories. A disk error interrupts the affected step. No flush guarantees recovery after power loss.
+Cleanup also flushes the affected directories where supported. Windows and some network volumes cannot flush directories. No flush guarantees recovery after power loss.
 
 ### Recovering after an interruption
 
-1. Read the plan and the last saved outcomes in `manifest.json`. Check `journal.jsonl` for later actions, even for groups missing from `groups`. A hard exit can leave several completed groups only in the journal. Ignore an incomplete final line. A recorded deletion confirms that the file was removed. An interruption between a deletion and its journal entry can leave that last action uncertain.
-2. Compare the current paths with the recorded actions and hashes. The plan describes intent. A missing file or a changed hash can also result from an editor or sync client. Even an unchanged hash can hide a rename when the plain file and the kept copy had identical bytes. A skipped group can have backup records, for instance if a final check found a change or the first deletion failed.
-3. Find the original `path` in a backup record. Verify the SHA-256 of the file at `backup` against the plan with `Get-FileHash` in PowerShell, `sha256sum` on Linux or `shasum -a 256` on macOS. Restore only verified files. If the original name is occupied or you are unsure, copy the backup to a fresh name and compare the files. Never overwrite an existing entry.
+1. Pause syncing and close editors. Read the plan and the last saved outcomes in `manifest.json`. Check `journal.jsonl` for later actions, even for groups missing from `groups`. Ignore an incomplete final line. A skipped group can have verified backups. A hard exit can occur between a move and its journal entry.
+2. For each planned move, inspect both `from` and `to`, even when the journal has no move entry. Check what currently holds each name. A sync client can reuse a name or rename identical files. Avoid following links or opening special files.
+3. Match `from` to the copy's `path`. Verify its `backup` under `files/` against the plan's SHA-256 with `Get-FileHash` in PowerShell, `sha256sum` on Linux or `shasum -a 256` on macOS. Compare it with the original under `originals/` and any current file. A different original may contain your newest work, even after a successful cleanup.
+4. Preserve differing versions under fresh names for review. Restore the version you want without overwriting an existing entry. Keep the backup folder until you have checked the result.
 
-A manifest or journal that cannot be written after a group was started (an antivirus or indexer holds the file, or the disk is full) ends the run instead of letting it go on without a record. If the journal cannot be written before the group's first deletion, the group is skipped with nothing deleted; after it, the group is stopped, before any further change. If the last manifest write fails, use the journal to check for completed changes since the previous snapshot. In every case no later group is touched, and the command prints what happened and where the backup folder is, and exits 3. The first write of `manifest.json`, before any group is touched, belongs to the start of the run and is refused with exit 2, as described above.
+If a record write fails, the command names the backup folder and reports which records were saved. A failed journal write can leave the last move only in the manifest. A failed manifest update can leave several groups only in the journal. Ctrl+C attempts to save completed and partial outcomes and reports any failure to save them.
 
 ### Synced folders
 
-- Stop the sync client that created the copies before cleaning, or new copies keep appearing. A new copy of a group skips the group, or stops the run if it arrives after a deletion, instead of being left beside the kept copy under a "done"; run `check` and `clean` again to plan the group with it.
-- Deleting in a synced folder deletes in the cloud too (most services keep deleted files in a trash for a while), so the backups are a second safety net.
-- A desktop sync client may renumber the remaining siblings after a deletion. The cleanup deletes from the highest number down, verifies every file by hash before touching it, and finds the kept copy by hash before renaming it.
+Pause the sync client and close editors before cleanup. Moving a file out of a synced folder can delete the cloud copy. A provider may expose a separate filesystem that cannot move files to your home folder. Choose a backup location on the same filesystem, preferably outside the synced area. If the provider cannot perform atomic moves without replacing files, cleanup cannot proceed there.
 
 ## Development
 
