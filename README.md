@@ -96,11 +96,13 @@ numbered-copies clean ~/Sync --skip-flagged --include-warned --apply
 
 Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"`. From a clone, prefix the commands with `uv run`.
 
-For `scan`, `check` and `clean`, `--exclude-dir NAME` (repeatable, glob patterns such as `.git` or `.*`) skips folders with everything below them. Symlinked folders and Windows junctions are never followed.
+For `scan`, `check` and `clean`, `--exclude-dir NAME` (repeatable, glob patterns such as `.git` or `.*`) skips folders with everything below them. The scan skips symlinked folders and Windows junctions inside the tree.
 
 These three commands collect files and folders in one walk. The summary names numbered folders such as `Projects (1)` and folders that could not be listed. It shows up to 20 relative paths of each kind, followed by "and N more" for longer lists. `check --json` keeps the full lists in `numbered_dirs` and `unreadable_dirs`, with absolute paths as walked. These commands leave the folders themselves in place.
 
 `scan` exits 1 if it could not list a folder, because groups may be missing, and 0 otherwise. Numbered folders alone leave it at 0. An incomplete scan makes rule 10 yellow, so `check` exits 1 unless a red result or another error makes it exit 2.
+
+If the scan root or any of its ancestors is a symlink or Windows junction, the command exits 2 before scanning. The same applies to `--backup-dir` in `clean` and `compare`. Relative paths such as `../notes` work. In `work/project/../notes`, `project` must be an existing, unlinked folder because following a link before stepping up can lead to a different tree.
 
 If multiple files share a copy number, `scan` and `check` list each file and mark the shared number. The JSON report marks every affected file with `"collision": true`. Only the first name in sorted order for each number is read. The other files have sizes and times, with `null` for content fields. Rule 9 keeps the group flagged and prevents cleanup.
 

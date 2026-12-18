@@ -21,7 +21,7 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Annotated
 
-from cyclopts import App, Parameter, validators
+from cyclopts import App, Parameter
 from rich.console import Console
 from rich.markup import escape
 from rich.progress import Progress
@@ -104,9 +104,26 @@ _KEEP_ALL_RECOVERY = (
     "with files/ before restoring anything."
 )
 
-_ExistingFolder = Annotated[
-    Path, Parameter(validator=validators.Path(exists=True, file_okay=False, dir_okay=True))
-]
+
+def _validate_source(_type: type[Path], folder: Path) -> None:
+    """Check the original components before the command collapses parent steps.
+
+    The usual existence check would already follow a link to inspect its target.
+
+    Args:
+        _type: Argument type supplied by Cyclopts.
+        folder: Source as supplied to scan, check or clean.
+
+    Raises:
+        ValueError: If any component is missing, linked or inaccessible.
+    """
+    try:
+        fileops.check_folders(folder.absolute())
+    except OSError as error:
+        raise ValueError(str(error)) from error
+
+
+_ExistingFolder = Annotated[Path, Parameter(validator=_validate_source)]
 _TrustFrom = Annotated[Path | None, Parameter(metavar="FOLDER")]
 # One value per flag, so a folder argument after the option is never taken as a pattern.
 _ExcludeDirs = Annotated[list[str] | None, Parameter(name="--exclude-dir", consume_multiple=False)]
@@ -306,12 +323,14 @@ def clean(
             3 when the run stopped part-way, 130 when interrupted with Ctrl+C.
     """
     root = Path(os.path.abspath(folder))
-    if apply:
-        try:
+    try:
+        if apply:
             check_cleanup_volume(root)
-        except CleanupRefusedError as error:
-            _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
-            return 2
+        if backup_dir is not None:
+            backup_dir = _backup_path(backup_dir)
+    except (CleanupRefusedError, ValueError) as error:
+        _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
+        return 2
     trust_from = trust_from.absolute() if trust_from else None
     accepted = _check_inputs(folder, accept, trust_from, backup_dir)
     if accepted is None:
@@ -340,11 +359,7 @@ def clean(
         return 0
 
     try:
-        backup = (
-            Path(os.path.abspath(backup_dir))
-            if backup_dir is not None
-            else default_backup_dir(root, datetime.now(tz=UTC).astimezone())
-        )
+        backup = backup_dir or default_backup_dir(root, datetime.now(tz=UTC).astimezone())
         if trust_from is not None:
             check_trust_from(root, trust_from, backup)
         check_backup_dir(root, backup)
@@ -430,8 +445,8 @@ def compare(
         int: The report or restore exit code.
     """
     vault, mirror = vault.absolute(), mirror.absolute()
-    backup = Path(os.path.abspath(backup_dir)) if backup_dir else None
     try:
+        backup = _backup_path(backup_dir) if backup_dir else None
         if apply and (not restore or backup is None):
             raise ValueError("--apply requires --restore and --backup-dir.")
         findings = compare_folders(vault, mirror)
@@ -602,10 +617,10 @@ def merge_folders(
     try:
         if not source.name or source.name == "..":
             raise ValueError("Specify the numbered folder by name.")
-        backup = _merge_path(backup_dir) if backup_dir else None
+        backup = _collapse_parents(backup_dir) if backup_dir else None
         if apply and backup is None:
             raise ValueError("--apply requires --backup-dir.")
-        plan = plan_merge(_merge_path(source), backup)
+        plan = plan_merge(_collapse_parents(source), backup)
     except (OSError, ValueError, CleanupRefusedError) as error:
         _print_line(f"Refused: {error}")
         return 2
@@ -639,8 +654,28 @@ def merge_folders(
     return 0
 
 
-def _merge_path(path: Path) -> Path:
-    """Keep recovery paths usable after removal without normalizing away a link."""
+def _backup_path(path: Path) -> Path:
+    """Allow missing backup folders only after the last parent step.
+
+    Args:
+        path: The supplied backup folder.
+
+    Returns:
+        Path: Absolute folder for the plan and recovery records.
+
+    Raises:
+        ValueError: If a component is linked, inaccessible or unsafe to collapse.
+    """
+    try:
+        backup = _collapse_parents(path)
+        fileops.check_folders(backup, missing_ok=True)
+    except OSError as error:
+        raise ValueError(f"Cannot use --backup-dir {path}: {error}") from error
+    return backup
+
+
+def _collapse_parents(path: Path) -> Path:
+    """Check through the last .. before shortening a path for use in recovery records."""
     path = path.absolute()
     for parent in (path, *path.parents):
         if parent.name == "..":

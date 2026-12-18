@@ -19,6 +19,7 @@ from rich.prompt import Confirm
 
 from numbered_copies import cleanup, cli, copies
 from numbered_copies.cli import app
+from numbered_copies.compare import compare_folders
 from numbered_copies.copies import ScanResult, scan_folder
 from numbered_copies.rules import check_folder, fingerprint, format_time
 from scripts.make_demo_gif import run_command
@@ -96,6 +97,104 @@ def test_scan_lists_groups_without_reading_content(
 
     assert _run("scan", root) == 0
     assert "a.md" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["scan", "check", "clean"])
+@pytest.mark.parametrize("folder", ["link", "link/notes", "link/../notes"])
+def test_linked_source_is_refused_before_scanning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+    command: str,
+    folder: str,
+) -> None:
+    """Reject a junction or symlink before a parent step can select a different tree."""
+    work, archive = tmp_path / "work", tmp_path / "archive"
+    project = archive / "project"
+    files = _ladder(work / "notes", "local.md", ["local\n", "local\nedit\n"])
+    files += _ladder(archive / "notes", "remote.md", ["remote\n", "remote\nedit\n"])
+    files += _ladder(project / "notes", "nested.md", ["nested\n", "nested\nedit\n"])
+    make_folder_link(work / "link", project)
+    before = {path: path.read_bytes() for path in files}
+    monkeypatch.chdir(work)
+    scan = Mock(wraps=scan_folder)
+    monkeypatch.setattr(cli, "scan_folder", scan)
+    questions = _record_confirmations(monkeypatch, answer=True)
+    backup = tmp_path / "backup"
+    options = ["--apply", "--backup-dir", str(backup)] if command == "clean" else []
+
+    with pytest.raises(SystemExit) as stopped:
+        app([command, folder, *options], result_action="sys_exit")
+
+    assert stopped.value.code == 2
+    assert "without links" in capsys.readouterr().err
+    scan.assert_not_called()
+    assert not questions
+    assert not backup.exists()
+    assert {path: path.read_bytes() for path in files} == before
+
+
+@pytest.mark.parametrize("command", ["clean", "compare"])
+@pytest.mark.parametrize(
+    "destination", ["link", "link/new", "link/../backup", "missing/../link/../backup"]
+)
+def test_linked_backup_is_refused_before_reading_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, destination: str
+) -> None:
+    """Neither an empty linked backup nor a link hidden by .. can redirect recovery files."""
+    work, archive = tmp_path / "work", tmp_path / "archive"
+    project = archive / "project"
+    project.mkdir(parents=True)
+    vault, mirror = work / "vault", work / "mirror"
+    files = _ladder(vault, "note.md", ["old\n"])
+    files += _ladder(mirror, "note.md", ["old\n", "old\nnew\n"])
+    make_folder_link(work / "link", project)
+    before = {path: path.read_bytes() for path in files}
+    questions = _record_confirmations(monkeypatch, answer=True)
+    args: tuple[str | Path, ...]
+    if command == "clean":
+        args = ("clean", mirror)
+        read = Mock(wraps=scan_folder)
+        monkeypatch.setattr(cli, "scan_folder", read)
+    else:
+        args = ("compare", vault, mirror, "--restore", "note.md")
+        read = Mock(wraps=compare_folders)
+        monkeypatch.setattr(cli, "compare_folders", read)
+
+    assert _run(*args, "--apply", "--backup-dir", work / destination) == 2
+
+    read.assert_not_called()
+    assert not questions
+    assert not list(project.iterdir())
+    assert not (work / "missing").exists()
+    assert not (work / "backup").exists()
+    assert not (archive / "backup").exists()
+    assert {path: path.read_bytes() for path in files} == before
+
+
+def test_relative_folders_with_ordinary_parent_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ordinary parent steps still work for scans and new nested backup folders."""
+    (tmp_path / "work").mkdir()
+    plain, copy = _ladder(tmp_path / "notes", "a.md", ["old\n", "old\nnew\n"])
+    _ladder(tmp_path / "vault", "a.md", ["old\n"])
+    monkeypatch.chdir(tmp_path)
+    source = Path("work/../notes")
+    backups = Path("work/../new")
+
+    assert _run("scan", source) == 0
+    assert _run("check", source) == 0
+    restore = ("compare", "vault", source, "--restore", "a.md")
+    assert _run(*restore, "--apply", "--yes", "--backup-dir", backups / "restore") == 0
+    assert _run("clean", source, "--apply", "--yes", "--backup-dir", backups / "cleanup") == 0
+
+    assert plain.read_bytes() == b"old\nnew\n"
+    assert not copy.exists()
+    assert (tmp_path / "vault/a.md").read_bytes() == b"old\nnew\n"
+    assert (tmp_path / "new/restore/files/a.md").read_bytes() == b"old\n"
+    assert (tmp_path / "new/cleanup/files/a.md").read_bytes() == b"old\n"
 
 
 def test_scan_and_check_show_every_file_sharing_a_copy_number(
