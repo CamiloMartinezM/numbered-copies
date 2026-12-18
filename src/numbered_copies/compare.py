@@ -77,31 +77,36 @@ def compare_folders(vault: Path, mirror: Path) -> list[Finding]:
     mirror_errors: list[Finding] = []
     notes: dict[str, list[str]] = defaultdict(list)
     groups: dict[str, list[Group]] = defaultdict(list)
-    singletons: dict[str, list[str]] = defaultdict(list)
+    alternatives: dict[str, list[str]] = defaultdict(list)
     for folder, names in _note_folders(vault, vault_errors):
         for name in names:
             relative = (folder / name).relative_to(vault).as_posix()
             notes[group_key(relative)].append(relative)
     for folder, names in _note_folders(mirror, mirror_errors):
         found, _ = groups_in_folder(folder, names)
+        local_keys = set()
         for group in found:
-            groups[group_key(group.relative_to(mirror))].append(group)
-        # A lone note under a different spelling of the folder can shadow a group.
-        grouped = {copy.path.name for group in found for copy in group.all_copies}
-        for name in names - grouped:
-            lone = (folder / name).relative_to(mirror)
-            singletons[group_key(lone.as_posix())].append(lone.as_posix())
+            key = group_key(group.relative_to(mirror))
+            groups[key].append(group)
+            local_keys.add(key)
+        # a (2).md can match both a (2).md and a.md. Skip only the matches
+        # already represented by a group in this folder.
+        relative_folder = folder.relative_to(mirror)
+        for name in names:
+            relative = (relative_folder / name).as_posix()
+            keys = {group_key(relative)}
             if parsed := parse_copy_name(name):
-                key = group_key(lone.with_name(parsed[0]).as_posix())
-                singletons[key].append(lone.as_posix())
+                keys.add(group_key((relative_folder / parsed[0]).as_posix()))
+            for key in keys - local_keys:
+                alternatives[key].append(relative)
 
     findings = vault_errors + mirror_errors
     for key in sorted(notes.keys() | groups.keys()):
         paths, matches = sorted(notes[key]), groups[key]
-        if len(paths) > 1 or len(matches) > 1 or (matches and key in singletons):
+        if len(paths) > 1 or len(matches) > 1 or (matches and key in alternatives):
             labels = [f"vault/{p}" for p in paths]
             labels.extend(f"mirror/{g.relative_to(mirror)}" for g in matches)
-            labels.extend(f"mirror/{p}" for p in singletons[key])
+            labels.extend(f"mirror/{p}" for p in alternatives[key])
             findings.append(Finding(key, "ambiguous", ", ".join(sorted(labels))))
         elif not paths and vault_errors:
             path = matches[0].relative_to(mirror)
