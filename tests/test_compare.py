@@ -133,28 +133,21 @@ def test_one_bad_selection_refuses_all_before_backup(
     assert not backup.exists()
 
 
-def test_refuse_unsafe_groups_and_folded_collisions(
+def test_refuse_unsafe_groups(
     trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Report uncertainty instead of picking an arbitrary path or unsafe kept copy."""
+    """Block an empty, smaller or nested kept copy before changing any note."""
     vault, mirror, backup = trees
     _group(mirror, "empty.md", kept=b"")
     _group(mirror, "smaller.md", kept=b"x")
     _group(mirror, "nested.md")
     _write(mirror / "nested (1) (1).md", b"new", 3)
-    _group(mirror, "strasse.md")
-    _group(mirror, "straße/a.md")
-    _group(mirror, "strasse/a.md")
-    for name in ("empty.md", "smaller.md", "nested.md", "straße.md", "strasse.md", "strasse/a.md"):
+    for name in ("empty.md", "smaller.md", "nested.md"):
         _write(vault / name, b"old", 0)
-        if name == "straße.md":
-            continue
         assert _apply(vault, mirror, backup, "--restore", name) == 2
     out = capsys.readouterr().out
     assert "rule 9" in out
     assert "ambiguous  nested.md" in out
-    assert "ambiguous  strasse.md" in out
-    assert "ambiguous  strasse/a.md" in out
     assert not backup.exists()
 
 
@@ -175,14 +168,26 @@ def test_both_roots_and_backup_must_be_separate_unlinked_folders(
     assert not (vault / "save").exists()
 
 
-def test_unrelated_singleton_can_make_a_folded_mirror_path_ambiguous(
-    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("other", ["vault note", "mirror group", "mirror singleton"])
+def test_folded_paths_are_ambiguous_only_for_distinct_entries(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str], other: str
 ) -> None:
-    """Do not restore from a folded group when the exact mirror path holds another note."""
+    """Two names can refer to one folder on macOS and two on other volumes."""
     vault, mirror, backup = trees
     _write(vault / "straße/a.md", b"old", 0)
-    _write(mirror / "straße/a.md", b"unrelated", 0)
     _group(mirror, "strasse/a.md")
+    extra = vault / "strasse" if other == "vault note" else mirror / "straße"
+    if extra.exists():
+        # Both spellings already lead to the same entry. Only the exact vault
+        # spelling can select it, even when the file system accepts both.
+        assert _compare(vault, mirror, "--restore", "strasse/a.md") == 2
+        assert _compare(vault, mirror, "--restore", "straße/a.md") == 0
+        assert "ambiguous" not in capsys.readouterr().out
+        return
+    if other == "mirror group":
+        _group(extra, "a.md")
+    else:
+        _write(extra / "a.md", b"unrelated", 0)
     assert _apply(vault, mirror, backup, "--restore", "straße/a.md") == 2
     assert "ambiguous  strasse/a.md" in capsys.readouterr().out
     assert not backup.exists()
