@@ -189,7 +189,7 @@ class FileContent:
     Attributes:
         sha256: Hex digest of the bytes, or None if the file could not be read.
         text: The content decoded as UTF-8 (a leading BOM removed; ``""`` for an empty file), or
-            None for binary files, files larger than `TEXT_SIZE_LIMIT`, and unreadable files.
+            None for binary, oversized or unreadable files and after a group releases its text.
         error: Why the file could not be read, or None.
         kind: ``"text"``, ``"binary"`` (a NUL byte, or bytes that are not UTF-8), ``"empty"``,
             or ``"too large"`` (above `TEXT_SIZE_LIMIT`: hashed, not decoded); None when the
@@ -197,6 +197,7 @@ class FileContent:
         changed_during_check: True when the size or modification time differs from the scan,
             the bytes read disagree with the size, or the file changes during the read.
             No state of such a file is judged, so its hash, text and kind are None too.
+        characters: Length of the decoded text, even after release, or None if never decoded.
     """
 
     sha256: str | None
@@ -204,6 +205,7 @@ class FileContent:
     error: str | None
     kind: ContentKind | None = None
     changed_during_check: bool = False
+    characters: int | None = None
 
 
 def parse_copy_name(name: str) -> tuple[str, int] | None:
@@ -440,7 +442,13 @@ def read_content(
         kind = "binary"
     else:
         kind = "text"
-    return FileContent(sha256=digest.hexdigest(), text=text, error=None, kind=kind)
+    return FileContent(
+        sha256=digest.hexdigest(),
+        text=text,
+        error=None,
+        kind=kind,
+        characters=len(text) if text is not None else None,
+    )
 
 
 def groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[Path]]:

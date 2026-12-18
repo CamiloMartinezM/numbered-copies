@@ -145,7 +145,8 @@ class GroupReport:
 
     Attributes:
         group: The group.
-        contents: What reading each copy gave, keyed by copy number.
+        contents: What reading each copy gave, keyed by copy number. Folder checks retain
+            decoded text only for requested diffs.
         results: Results of rules 2 to 9, in rule order, then rule 10 when the group lies inside
             a numbered folder below the scanned folder.
         accepted: Whether a manual review or independent match accepted this group.
@@ -300,6 +301,7 @@ def check_folder(
     *,
     accepted: Mapping[str, Review] | None = None,
     trust_from: Path | None = None,
+    diff: bool = False,
     on_group: Callable[[GroupReport], None] | None = None,
 ) -> FolderReport:
     """Read every copy of every group and evaluate all ten rules.
@@ -313,6 +315,7 @@ def check_folder(
             group's copies still have the reviewed fingerprint.
         trust_from: Separate local folder validated by `check_trust_from`. Independent evidence
             can settle content disagreements only after all keep-all requests are honored.
+        diff: Keep checked text for diffs of warned and flagged groups.
         on_group: Called for progress after reading each group, before independent evidence.
 
     Returns:
@@ -365,6 +368,12 @@ def check_folder(
         in_numbered_folder = _numbered_folder_rule(group, scan.root)
         if in_numbered_folder is not None:
             report = replace(report, results=[*report.results, in_numbered_folder])
+        # Rule 10 can add a warning. A later trusted match leaves the group at least yellow.
+        if not diff or report.verdict is Status.GREEN or contents[group.max_number].text is None:
+            contents = {
+                n: replace(c, text=None) if c.text is not None else c for n, c in contents.items()
+            }
+            report = replace(report, contents=contents)
         reports.append(report)
         if on_group is not None:
             on_group(report)
