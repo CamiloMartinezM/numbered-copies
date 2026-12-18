@@ -71,11 +71,7 @@ def compare_folders(vault: Path, mirror: Path) -> list[Finding]:
         OSError: If a root is inaccessible or linked.
         ValueError: If the roots overlap or include trash.
     """
-    for root in (vault, mirror):
-        fileops.check_folders(root)
-        if any(part.casefold() == ".trash" for part in root.parts):
-            raise ValueError(f"Choose a live folder outside .trash: {root}")
-    fileops.require_separate(vault, mirror)
+    _check_roots(vault, mirror)
 
     vault_errors: list[Finding] = []
     mirror_errors: list[Finding] = []
@@ -141,8 +137,9 @@ def plan_restore(
         list[Restore]: Only the requested notes, in request order.
 
     Raises:
-        ValueError: If the scan was incomplete, a selection is invalid or roots overlap.
-        OSError: If a backup ancestor is linked or inaccessible.
+        ValueError: If the scan was incomplete, a selection is invalid, roots overlap
+            or a vault or mirror path includes trash.
+        OSError: If a root or ancestor is linked or inaccessible.
         CleanupRefusedError: If the backup folder is unsuitable.
     """
     if any(f.incomplete for f in findings):
@@ -154,8 +151,7 @@ def plan_restore(
         if candidate is None:
             raise ValueError(f"Expected a unique, eligible --restore path as printed: {path!r}")
         plan.append(candidate)
-    if backup is not None:
-        _check_backup(vault, mirror, backup)
+    _check_roots(vault, mirror, backup)
     return plan
 
 
@@ -169,11 +165,12 @@ def apply_restore(plan: list[Restore], vault: Path, mirror: Path, backup: Path) 
         backup: Empty or missing folder on the vault filesystem, outside both trees.
 
     Raises:
-        ValueError: If the trees overlap or the comparison has changed.
+        ValueError: If the trees overlap, a vault or mirror path includes trash
+            or the comparison has changed.
         CleanupRefusedError: If the backup cannot be used.
         OSError: If a file changed or a copy, flush, verification or move failed.
     """
-    _check_backup(vault, mirror, backup)
+    _check_roots(vault, mirror, backup)
     paths = [item.note.path.relative_to(vault).as_posix() for item in plan]
     records = [
         {
@@ -222,26 +219,35 @@ def apply_restore(plan: list[Restore], vault: Path, mirror: Path, backup: Path) 
         _install(item, record)
 
 
-def _check_backup(vault: Path, mirror: Path, backup: Path) -> None:
-    """Check backup ancestors, separation from both trees and the vault device.
+def _check_roots(vault: Path, mirror: Path, backup: Path | None = None) -> None:
+    """Require separate live trees and check the proposed backup when supplied.
 
     Args:
-        vault: Root containing the live notes.
-        mirror: Root containing the read-only mirror groups.
-        backup: The proposed recovery folder.
+        vault: Root of the live notes.
+        mirror: Root of the read-only mirror groups.
+        backup: Optional recovery folder on the vault filesystem.
 
     Raises:
-        OSError: If any folder is inaccessible or linked.
-        ValueError: If two trees overlap.
+        OSError: If a root or ancestor is linked or inaccessible.
+        ValueError: If two trees overlap or a vault or mirror path includes trash.
         CleanupRefusedError: If the folder cannot be used for recovery.
     """
-    fileops.check_folders(vault)
-    fileops.check_folders(mirror)
+    for root in (vault, mirror):
+        fileops.check_folders(root)
+        # A Windows short name can hide .trash. Resolve before each .. as well,
+        # since resolving the whole path drops the folder it steps out of.
+        parts = [*root.parts, *root.resolve(strict=True).parts]
+        for path in (root, *root.parents):
+            if path.name == "..":
+                parts.extend(path.parent.resolve(strict=True).parts)
+        if any(part.casefold() == ".trash" for part in parts):
+            raise ValueError(f"Choose a live folder outside .trash: {root}")
     fileops.require_separate(vault, mirror)
-    fileops.check_folders(backup, missing_ok=True)
-    fileops.require_separate(backup, mirror)
-    fileops.require_separate(backup, vault)
-    cleanup.check_backup_dir(vault, backup)
+    if backup is not None:
+        fileops.check_folders(backup, missing_ok=True)
+        fileops.require_separate(backup, mirror)
+        fileops.require_separate(backup, vault)
+        cleanup.check_backup_dir(vault, backup)
 
 
 def _note_folders(root: Path, findings: list[Finding]) -> Iterator[tuple[Path, set[str]]]:

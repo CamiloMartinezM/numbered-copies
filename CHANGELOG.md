@@ -26,6 +26,8 @@
 
 - `check` and `clean` now read only regular files in each group. Rule 9 blocks approval if a plain file or numbered copy is a symbolic link or special file, or if it is replaced during opening or reading. Neither command waits for a writer on a named pipe (#103).
 
+- `compare` refuses vault and mirror paths that include `.trash` even when a Windows short name hides that folder. It exits 2 before offering a restore, creating a backup or changing any note (#107).
+
 - `compare VAULT MIRROR` reports possible Markdown note reverts before mirror cleanup. Preview individually reviewed paths with `--restore`. Applying requires `--apply` and an external `--backup-dir` for verified snapshots, moved originals and a recovery manifest. The mirror stays unchanged (#53).
 
 - The scan collects files and folders in one walk. If any folder could not be listed, `clean --apply` refuses with exit 2 before confirmation or backup, even with nothing planned. A dry run shows a partial plan and exits 1 unless another refusal takes precedence. The exit codes of `scan` and `check` are unchanged (#59).
