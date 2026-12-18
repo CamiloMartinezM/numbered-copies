@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from unicodedata import normalize
 
 from numbered_copies import fileops
-from numbered_copies.copies import group_key, parse_copy_name
+from numbered_copies.copies import check_nesting, group_key, parse_copy_name
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -63,7 +63,8 @@ def check_names(group: Group, *, renamed: int = 0) -> None:
         renamed: Highest copy number already renamed, or zero before the first rename.
 
     Raises:
-        OSError: If an expected name changed, a destination conflicts or a lookup failed.
+        OSError: If an expected name changed, a destination conflicts, the group became
+            nested after a rename or a lookup failed.
     """
     fileops.check_folders(group.folder)
     names = set(os.listdir(group.folder))
@@ -94,6 +95,8 @@ def check_names(group: Group, *, renamed: int = 0) -> None:
         # A numbered folder cannot form a group. A link still occupies the name.
         if not S_ISDIR(path.lstat().st_mode) or path.is_junction():
             raise FileExistsError(f"conflicting numbered file: {path}")
+    if renamed:
+        check_nesting(group, names)
 
 
 def _key(name: str) -> str:

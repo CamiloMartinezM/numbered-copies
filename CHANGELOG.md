@@ -41,6 +41,7 @@
 - A carriage return at the end of an accept file is no longer silently stripped from a path unless a line feed follows it (#72).
 
 - Cleanup flushes newly created backup parents where supported and reports disk errors. It rechecks the group after flushing the journal, catches extra hard links and directory links, and refuses broken backup paths before confirmation (#64–#67, #71).
+- `clean --apply` rechecks for nested groups under rule 9 after flushing the journal and as files move. New nesting skips the group before its first move or stops the run after a move or rename. If the folder cannot be listed before the final rename, the kept copy stays numbered (#99).
 - The manifest and journal preserve filesystem names that cannot be encoded directly as UTF-8. Recovery instructions explain how to distinguish recorded moves from verified backups, including in skipped groups (#69, #70).
 
 - First version: `scan`, `check`, and `clean` commands that find numbered copies (`name (1).ext`, `name (2).ext`, ...) in a folder tree, check ten rules as green, yellow, or red, and keep the highest-numbered copy under the plain name with backups and a manifest.
