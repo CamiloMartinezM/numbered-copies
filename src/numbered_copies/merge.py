@@ -336,11 +336,7 @@ def _save_recovery(plan: MergePlan, backup: Path) -> None:
     fileops.check_folders(backup, create=True)
     manifest = backup / "manifest.json"
     contents = json.dumps(recovery, indent=2).encode()
-    with manifest.open("xb") as handle:
-        handle.write(contents)
-        handle.flush()
-        os.fsync(handle.fileno())
-    fileops.fsync_folder(backup)
+    fileops.write_new_file(manifest, contents)
 
     snapshots.mkdir()
     fileops.fsync_folder(backup)

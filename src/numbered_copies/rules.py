@@ -42,9 +42,9 @@ __all__ = [
     "FolderReport",
     "GroupReport",
     "Review",
+    "ReviewDiagnostics",
     "RuleResult",
     "Status",
-    "accept_trusted",
     "check_folder",
     "copy_label",
     "evaluate_group",
@@ -127,6 +127,19 @@ class Review:
 
 
 @dataclass(frozen=True)
+class ReviewDiagnostics:
+    """Paths of ignored manual reviews, before considering independent evidence.
+
+    The paths are sorted except for unrepresentable ones, which follow review file order.
+    """
+
+    missing: list[str]
+    unsafe: list[str]
+    unrepresentable: list[str]
+    stale: list[str]
+
+
+@dataclass(frozen=True)
 class GroupReport:
     """The rules evaluated for one group.
 
@@ -187,12 +200,14 @@ class FolderReport:
         scan: The scan the report is based on.
         groups: One report per group, in scan order.
         global_results: Results of rules 1 and 10.
+        review_diagnostics: Manual reviews that could not be applied.
         trust_from: Independent tree to protect, even when no evidence matched.
     """
 
     scan: ScanResult
     groups: list[GroupReport]
     global_results: list[RuleResult]
+    review_diagnostics: ReviewDiagnostics
     trust_from: Path | None = None
 
     @property
@@ -284,6 +299,7 @@ def check_folder(
     scan: ScanResult,
     *,
     accepted: Mapping[str, Review] | None = None,
+    trust_from: Path | None = None,
     on_group: Callable[[GroupReport], None] | None = None,
 ) -> FolderReport:
     """Read every copy of every group and evaluate all ten rules.
@@ -295,21 +311,25 @@ def check_folder(
         scan: The scan to judge.
         accepted: Reviews by relative group path. An acceptance applies only while the
             group's copies still have the reviewed fingerprint.
-        on_group: Called with each group's report as soon as it is ready, for progress output.
+        trust_from: Separate local folder validated by `check_trust_from`. Independent evidence
+            can settle content disagreements only after all keep-all requests are honored.
+        on_group: Called for progress after reading each group, before independent evidence.
 
     Returns:
-        FolderReport: Group reports in scan order plus the folder rules 1 and 10.
+        FolderReport: Final groups in scan order, folder rules 1 and 10, and ignored reviews.
 
     Raises:
         ValueError: If any keep-all request cannot be honored, even for a now clear group.
     """
     accepted = accepted or {}
-    pending = {name for name, review in accepted.items() if review.keep_all}
+    pending = dict(accepted)
+    unsafe = []
+    unrepresentable = set()
+    stale = []
     reports = []
     for group in scan.groups:
         relative = group.relative_to(scan.root)
-        review = accepted.get(relative)
-        keep_all = review is not None and review.keep_all
+        review = pending.pop(relative, None)
         contents = {
             number: read_content(
                 copy.path,
@@ -323,53 +343,46 @@ def check_folder(
             review is not None and problem is None and review.fingerprint == fingerprint(contents)
         )
         report = evaluate_group(group, contents, accepted=reviewed)
-        if keep_all:
+        if review is not None:
             if not report.acceptable:
-                raise ValueError(f"keep-all {relative!r} fails rule 9")
-            if problem is not None:
-                raise ValueError(f"keep-all {relative!r} contains a {problem}")
-            if any(_LINE_END_CHARS.search(c.path.name) for c in group.all_copies):
+                if review.keep_all:
+                    raise ValueError(f"keep-all {relative!r} fails rule 9")
+                unsafe.append(relative)
+            elif problem is not None:
+                if review.keep_all:
+                    raise ValueError(f"keep-all {relative!r} contains a {problem}")
+                unrepresentable.add(relative)
+            elif review.keep_all and any(
+                _LINE_END_CHARS.search(c.path.name) for c in group.all_copies
+            ):
                 raise ValueError(f"keep-all {relative!r} contains a line separator")
-            if not report.accepted:
-                raise ValueError(f"keep-all {relative!r} changed since the review")
-            pending.remove(relative)
-            report = replace(report, keep_all=True)
+            elif not report.accepted:
+                if review.keep_all:
+                    raise ValueError(f"keep-all {relative!r} changed since the review")
+                stale.append(relative)
+            elif review.keep_all:
+                report = replace(report, keep_all=True)
         in_numbered_folder = _numbered_folder_rule(group, scan.root)
         if in_numbered_folder is not None:
             report = replace(report, results=[*report.results, in_numbered_folder])
         reports.append(report)
         if on_group is not None:
             on_group(report)
-    if pending:
-        raise ValueError(f"keep-all paths match no group: {sorted(pending)!r}")
-    return FolderReport(scan, reports, [_same_max_rule(scan), _folders_rule(scan)])
 
-
-def accept_trusted(report: FolderReport, trust_from: Path) -> FolderReport:
-    """Accept content disagreements backed by an independent copy of the kept bytes.
-
-    Args:
-        report: The original check, including any manual reviews.
-        trust_from: Separate local folder validated by `check_trust_from`.
-
-    Returns:
-        FolderReport: Accepted groups retain all details, with red content results yellow.
-    """
-    root = report.scan.root
-    groups = []
-    for checked in report.groups:
-        path = trust_from / checked.group.relative_to(root)
-        if not _eligible_for_trust(checked, root) or not trusted_match(trust_from, path, checked):
-            groups.append(checked)
-            continue
-        results = [
-            replace(r, status=Status.YELLOW)
-            if r.rule in _CONTENT_RULES and r.status is Status.RED
-            else r
-            for r in checked.results
-        ]
-        groups.append(replace(checked, results=results, accepted=True, trusted_path=path))
-    return replace(report, groups=groups, trust_from=trust_from)
+    missing_keep_all = sorted(path for path, review in pending.items() if review.keep_all)
+    if missing_keep_all:
+        raise ValueError(f"keep-all paths match no group: {missing_keep_all!r}")
+    diagnostics = ReviewDiagnostics(
+        missing=sorted(pending),
+        unsafe=sorted(unsafe),
+        unrepresentable=[path for path in accepted if path in unrepresentable],
+        stale=sorted(stale),
+    )
+    if trust_from is not None:
+        reports = [_accept_trusted(report, scan.root, trust_from) for report in reports]
+    return FolderReport(
+        scan, reports, [_same_max_rule(scan), _folders_rule(scan)], diagnostics, trust_from
+    )
 
 
 def trusted_match(trust_from: Path, path: Path, report: GroupReport) -> bool:
@@ -584,18 +597,44 @@ def format_time(mtime_ns: int) -> str:
         return moment.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def _eligible_for_trust(report: GroupReport, root: Path) -> bool:
+def _accept_trusted(report: GroupReport, root: Path, trust_from: Path) -> GroupReport:
+    """Accept remaining content disagreements backed by an independent copy of the kept bytes.
+
+    Args:
+        report: Results after manual review.
+        root: Scanned root.
+        trust_from: Independent folder of intended versions.
+
+    Returns:
+        GroupReport: The original report or a trusted match with red content results yellow.
+    """
+    relative = report.group.relative_to(root)
+    if not _eligible_for_trust(report, relative):
+        return report
+    path = trust_from / relative
+    if not trusted_match(trust_from, path, report):
+        return report
+    results = [
+        replace(r, status=Status.YELLOW)
+        if r.rule in _CONTENT_RULES and r.status is Status.RED
+        else r
+        for r in report.results
+    ]
+    return replace(report, results=results, accepted=True, trusted_path=path)
+
+
+def _eligible_for_trust(report: GroupReport, relative: str) -> bool:
     """Require a complete, safe ladder with one strictly newest copy and a content concern.
 
     Args:
         report: Results after any manual review.
-        root: Scanned root for the relative path check.
+        relative: Group path relative to the scanned root.
 
     Returns:
         bool: Whether independent bytes could settle the group's remaining concerns.
     """
     # Independent evidence uses the exact file name, even for a literal backslash.
-    if report.accepted or _LINE_END_CHARS.search(report.group.relative_to(root)):
+    if report.accepted or _LINE_END_CHARS.search(relative):
         return False
     status = {r.rule: r.status for r in report.results}
     if any(status[n] is not Status.GREEN for n in (2, 6, 9)):

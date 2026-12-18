@@ -116,8 +116,13 @@ def review(inputs: Inputs) -> Review:
             raise OSError(f"Export changed: {path}")
         text = data.decode("utf-8-sig")
         if path == inputs.sync_plans:
+            dry_plans = []
             for plan in trash_exports.sync_plans(text):
-                result.groups[_key(_plain(plan.path))].plans.append(plan)
+                if plan.trigger == "dry":
+                    dry_plans.append(plan)
+                else:
+                    result.groups[_key(_plain(plan.path))].plans.append(plan)
+            result.lines.extend(_plan_lines(dry_plans))
         else:
             for row in trash_exports.drive_files(text):
                 if row.path is None:
@@ -225,11 +230,7 @@ def apply_review(result: Review, action: _Action, backup: Path) -> None:
     }
     contents = json.dumps(record, indent=2).encode()
     fileops.check_folders(backup, create=True)
-    with manifest.open("xb") as handle:
-        handle.write(contents)
-        handle.flush()
-        os.fsync(handle.fileno())
-    fileops.fsync_folder(backup)
+    fileops.write_new_file(manifest, contents)
     copies = [snapshot, old] if action.restore else [snapshot]
     for saved in copies:
         fileops.check_folders(saved.parent, create=True)
@@ -340,14 +341,14 @@ def _report(result: Review, group: _Evidence) -> None:
     """
     live = {(s, p): f for (s, p), f in group.notes.items() if s != _TRASH}
     trash = {p: f for (s, p), f in group.notes.items() if s == _TRASH}
-    plans = [p for p in group.plans if p.trigger != "dry"]
+    plans = group.plans
     missing = {p.path for p in plans if p.decision == LOCAL_MISSING}
     remote = {p.path for p in plans if p.decision == REMOTE_MISSING}
-    paths = {p for _, p in group.notes} | {p.path for p in group.plans}
+    paths = {p for _, p in group.notes} | {p.path for p in plans}
     mapped = {row.path for row in group.drive if row.path}
     paths.update(mapped)
     plain = {_plain(path) for path in paths}
-    if not (trash or group.plans or group.drive) and paths == plain and len(paths) == 1:
+    if not (trash or plans or group.drive) and paths == plain and len(paths) == 1:
         name = next(iter(paths))
         if (
             len(live) == 2
@@ -394,14 +395,14 @@ def _report(result: Review, group: _Evidence) -> None:
         title = "uncertain  local trash cannot establish deletion intent"
     elif not live:
         title = "uncertain  plan without a live match"
-    elif not group.plans and len(live) == 1:
+    elif not plans and len(live) == 1:
         title = f"uncertain  only observed in {next(iter(live))[0]}"
     else:
         title = "uncertain  no corroborated deletion direction"
     result.lines.append(f"{title}  {', '.join(sorted(plain))}")
     for (side, path), state in sorted(group.notes.items()):
         result.lines.append(f"  {side}/{path}  sha256 {state.sha256}")
-    result.lines.extend(_plan_lines(group.plans))
+    result.lines.extend(_plan_lines(plans))
     for row in group.drive:
         result.lines.append(f"  {row.path}  {_drive_line(row)}")
 

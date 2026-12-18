@@ -1,4 +1,4 @@
-"""Shared filesystem checks, regular-file reads and durable folder creation.
+"""Shared filesystem checks, regular-file reads and durable file and folder creation.
 
 Comparison, cleanup, folder merging and evidence checks share path and file identity rules.
 """
@@ -30,6 +30,7 @@ __all__ = [
     "read_file",
     "require_separate",
     "windows_open",
+    "write_new_file",
 ]
 
 _HASH_CHUNK = 1024 * 1024
@@ -177,6 +178,23 @@ def hash_stream(handle: BinaryIO) -> str:
     while chunk := handle.read(_HASH_CHUNK):
         digest.update(chunk)
     return digest.hexdigest()
+
+
+def write_new_file(path: Path, contents: bytes) -> None:
+    """Create a file exclusively and flush its contents before flushing its parent folder.
+
+    Args:
+        path: New file in a checked folder.
+        contents: Exact bytes to write.
+
+    Raises:
+        OSError: If the name is taken or creation, writing or flushing fails.
+    """
+    with path.open("xb") as handle:
+        handle.write(contents)
+        handle.flush()
+        os.fsync(handle.fileno())
+    fsync_folder(path.parent)
 
 
 def fsync_folder(path: Path) -> None:

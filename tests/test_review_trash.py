@@ -11,6 +11,7 @@ import pytest
 
 from numbered_copies import cleanup
 from numbered_copies.cli import app
+from tests import manifests
 from tests.helpers import before_first_call, deny_path, make_folder_link
 
 _LOCAL = "local_is_deleted_thus_also_delete_remote"
@@ -93,7 +94,9 @@ def test_whole_group_is_reported_but_only_one_copy_moves(
 
 
 def test_planned_local_removal_and_later_pull_preserve_local_trash(
-    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+    trees: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A planned re-download proves neither a local removal nor a subsequent recovery."""
     vault, mirror, backup = trees
@@ -114,11 +117,23 @@ def test_planned_local_removal_and_later_pull_preserve_local_trash(
         assert text in out
     assert not backup.exists()
     assert not (vault / "Notes").exists()
+    events = manifests.observe_writes(monkeypatch, backup)
     assert _apply(trees, *args, "--restore", _NOTE) == 0
-    record = json.loads((backup / "manifest.json").read_bytes())
-    assert record["source"] == str(trash)
-    assert record["to"] == str(vault / _NOTE)
-    assert Path(record["backup"]).read_bytes() == trash.read_bytes() == b"reviewed"
+    snapshot, staged = backup / "files" / _NOTE, backup / "staged" / _NOTE
+    expected = {
+        "action": "restore",
+        "source": str(trash),
+        "sha256": _DIGEST,
+        "backup": str(snapshot),
+        "create": [str(vault / "Notes")],
+        "from": str(staged),
+        "to": str(vault / _NOTE),
+        "evidence": {str(plans): hashlib.sha256(plans.read_bytes()).hexdigest()},
+    }
+    contents = json.dumps(expected, indent=2).encode()
+    assert (backup / "manifest.json").read_bytes() == contents
+    assert events == [contents, backup, snapshot, staged]
+    assert snapshot.read_bytes() == trash.read_bytes() == b"reviewed"
     assert (vault / _NOTE).read_bytes() == (mirror / _NOTE).read_bytes() == b"reviewed"
     assert _run(trees, *args, "--restore", _NOTE) == 2
 
@@ -270,6 +285,73 @@ def test_local_missing_plan_blocks_restoring_an_intentionally_removed_candidate(
     assert _apply(trees, *args) == 2
     assert not (vault / _NOTE).exists()
     assert not backup.exists()
+
+
+@pytest.mark.parametrize("action", ["--quarantine", "--restore"])
+@pytest.mark.parametrize(
+    ("path", "conflict"),
+    [
+        ("Notes/A (1).md", "ambiguous path spellings"),
+        ("Notes/a (1) (2).md", "nested numbered names"),
+        (_COPY, "different decisions at the same time"),
+    ],
+)
+def test_only_active_plans_can_block_a_reviewed_action(
+    trees: tuple[Path, Path, Path],
+    action: str,
+    path: str,
+    conflict: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A dry pull adds a report line, while the same active pull prevents the move."""
+    vault, mirror, backup = trees
+    if action == "--quarantine":
+        source, selection = mirror / _COPY, f"mirror/{_COPY}"
+        plan = _plan(_LOCAL, path=_COPY)
+    else:
+        source, selection = vault / ".trash" / _COPY, _COPY
+        plan = _plan(_REMOTE, path=_COPY)
+    _write(source)
+    plans = _plans(backup.parent, plan)
+    args = ("--sync-plans", plans, action, selection, "--sha256", _DIGEST)
+    assert _run(trees, *args) == 0
+    baseline = capsys.readouterr().out.splitlines()
+
+    _plans(backup.parent, plan, _plan(_PULL, path=path, trigger="dry"))
+    assert _run(trees, *args) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert any("dry" in line and path in line and "(ignored)" in line for line in lines)
+    assert [line for line in lines if not line.endswith("(ignored)")] == baseline
+
+    _plans(backup.parent, plan, _plan(_PULL, path=path))
+    assert _apply(trees, *args) == 2
+    assert conflict in capsys.readouterr().out
+    assert source.read_bytes() == b"reviewed"
+    assert not (vault / _COPY).exists()
+    assert not backup.exists()
+
+
+def test_dry_deletions_do_not_explain_live_notes_or_later_pulls(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A dry deletion leaves an identical pair hidden and a lone note unexplained."""
+    vault, mirror, backup = trees
+    _write(vault / _NOTE)
+    _write(mirror / _NOTE)
+    plans = _plans(
+        backup.parent,
+        _plan(_LOCAL, trigger="dry"),
+        _plan(_LOCAL, path="a.md", trigger="dry"),
+        _plan(_LOCAL, path="pull.md", trigger="dry"),
+        _plan(_PULL, 2, path="pull.md"),
+    )
+    assert _run(trees, "--sync-plans", plans) == 0
+    out = capsys.readouterr().out
+    assert out.count("(ignored)") == 3
+    assert f"vault/{_NOTE}" not in out
+    assert "only observed in mirror  a.md" in out
+    assert "planned pull" in out
+    assert "later planned pull" not in out
 
 
 def test_download_needs_one_exact_annotated_row_and_checksum(
@@ -568,9 +650,19 @@ def test_incomplete_listing_or_unsafe_entry_never_means_missing(
     assert (mirror / "a.md").read_bytes() == b"unrelated"
 
 
-@pytest.mark.parametrize(
-    "change", ["source", "plan", "manifest", "snapshot", "staged", "arrival", "flush"]
-)
+@pytest.mark.parametrize("failure", manifests.FAILURES)
+def test_manifest_failure_stops_restore(
+    trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Keep local trash intact and leave the missing destination absent."""
+    vault, _, backup = trees
+    _write(vault / ".trash" / _NOTE)
+    plans = _plans(backup.parent, _plan(_REMOTE))
+    args = ("--restore", _NOTE, "--sha256", _DIGEST, "--sync-plans", plans)
+    manifests.check_failure(trees, monkeypatch, failure, lambda: _apply(trees, *args))
+
+
+@pytest.mark.parametrize("change", ["source", "plan", "manifest", "snapshot", "staged", "arrival"])
 def test_verify_recovery_and_recheck_after_preparation(
     trees: tuple[Path, Path, Path], change: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -597,15 +689,7 @@ def test_verify_recovery_and_recheck_after_preparation(
             path.write_bytes(b"changed")
         return verified
 
-    def fail() -> None:
-        """Simulate a failed flush of the recovery plan."""
-        raise OSError("flush failed")
-
-    if change == "flush":
-        backup.mkdir()
-        before_first_call(monkeypatch, os, "fsync", fail)
-    else:
-        monkeypatch.setattr(cleanup, "copy_verified", change_after_copy)
+    monkeypatch.setattr(cleanup, "copy_verified", change_after_copy)
     assert _apply(trees, "--restore", _NOTE, "--sha256", _DIGEST, "--sync-plans", plans) == 3
     if change == "arrival":
         assert (vault / _NOTE).read_bytes() == b"changed"

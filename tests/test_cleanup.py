@@ -36,7 +36,6 @@ from numbered_copies.rules import (
     FolderReport,
     Review,
     Status,
-    accept_trusted,
     check_folder,
     fingerprint,
 )
@@ -592,7 +591,7 @@ def test_empty_plan_keeps_the_backup_outside_the_trusted_tree(root: Path, tmp_pa
     """Even with no groups, a manifest must not be written into the trusted tree."""
     trusted = tmp_path / "trusted"
     trusted.mkdir()
-    planned = plan_cleanup(accept_trusted(_check(root), trusted), skip_flagged=False)
+    planned = plan_cleanup(check_folder(scan_folder(root), trust_from=trusted), skip_flagged=False)
     backup = trusted / "backup"
 
     with pytest.raises(CleanupRefusedError, match="trust-from"):
@@ -1326,13 +1325,14 @@ def test_nesting_during_the_backup_journal_flush_skips_before_any_move(
     contents = _growing(2) if decision == "ordinary" else ["longer", "new"]
     plain, kept = _ladder(root, "x.md", contents)
     later = _ladder(root, "y.md", _growing(2))
-    report = _check(root)
     if decision == "trust-from":
         trusted = tmp_path / "trusted"
         _ladder(trusted, "x.md", ["new"])
-        report = accept_trusted(report, trusted)
+        report = check_folder(scan_folder(root), trust_from=trusted)
         assert report.groups[0].trusted_path == trusted / "x.md"
-    elif decision == "keep-all":
+    else:
+        report = _check(root)
+    if decision == "keep-all":
         review = Review(fingerprint(report.groups[0].contents), keep_all=True)
         report = _check(root, {"x.md": review})
         assert report.groups[0].keep_all

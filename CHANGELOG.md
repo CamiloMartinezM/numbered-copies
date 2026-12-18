@@ -16,6 +16,8 @@
 
 - `scan`, `check` and `clean` refuse source paths that pass through a symlink or Windows junction. `clean` and `compare` also check `--backup-dir` before reading files. A path such as `link/../notes` can no longer hide a link and select a different folder (#96).
 
+- `review-trash` lists dry sync plans as ignored. Alternate spellings and nested copy names in those plans no longer create conflicts or block quarantine or restore (#109).
+
 - `review-trash VAULT MIRROR` reports possible returns, losses and uncertain or conflicting evidence from local Markdown notes, vault trash and optional Remotely Save and Drive exports. Preview one reviewed file by exact path and SHA-256. With `--apply` and an external backup, quarantine a possible return or restore a missing note from local trash or a verified download (#58).
 - `review-trash` now recognizes all four Remotely Save file pulls. A planned pull and a planned removal at the same time for the same path block quarantine and restore. Dry pulls at that path remain visible and do not count as conflicts (#108).
 
@@ -29,13 +31,18 @@
 
 - Rule 8 now warns about differing binary or oversized copies even when size and time favor the kept copy. `check` and `clean` can accept content differences with `--trust-from FOLDER` when an independent local file matches the strictly newest kept copy. The JSON report and cleanup plan distinguish manual reviews from automatic matches and record the evidence path and SHA-256. Cleanup verifies the evidence again after backup (#54).
 
+- `compare --restore` shows each selected note's rule warnings in the preview and before confirmation, including how many lines from earlier copies are missing from the kept copy. Warned notes remain eligible for restore (#112).
+
 - `check` and `clean` now read only regular files in each group. Rule 9 blocks approval if a plain file or numbered copy is a symbolic link or special file, or if it is replaced during opening or reading. Neither command waits for a writer on a named pipe (#103).
 
 - `compare` refuses vault and mirror paths that include `.trash` even when a Windows short name hides that folder. It exits 2 before offering a restore, creating a backup or changing any note (#107).
 
 - `compare VAULT MIRROR` reports possible Markdown note reverts before mirror cleanup. Preview individually reviewed paths with `--restore`. Applying requires `--apply` and an external `--backup-dir` for verified snapshots, moved originals and a recovery manifest. The mirror stays unchanged (#53).
+- `compare` now refuses a restore when a competing mirror file in a differently spelled folder matches the same plain path, even if that file belongs to another group (#106).
 
 - The scan collects files and folders in one walk. If any folder could not be listed, `clean --apply` refuses with exit 2 before confirmation or backup, even with nothing planned. A dry run shows a partial plan and exits 1 unless another refusal takes precedence. The exit codes of `scan` and `check` are unchanged (#59).
+
+- `scan`, `check` and `clean` now count each path once in the file and byte totals, even when it belongs to two nested groups. Both groups still list the shared file (#114).
 
 - For Python callers, `plan_cleanup` now returns a `CleanupPlan` to pass to `apply_cleanup`. The plan records the absolute scan path, whether any folders were unreadable and which groups were selected or left out. Applying an incomplete plan or using a different root raises `CleanupRefusedError` before backup, even with no selected groups (#95).
 

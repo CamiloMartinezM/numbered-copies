@@ -56,7 +56,6 @@ from numbered_copies.rules import (
     FolderReport,
     GroupReport,
     Status,
-    accept_trusted,
     check_folder,
     copy_label,
     flagged_report,
@@ -471,6 +470,8 @@ def compare(
         name = item.note.path.relative_to(vault).as_posix()
         source = item.group.kept.path.relative_to(mirror).as_posix()
         _console.print(Text(f"Restore {name} from {source}"))
+        for warning in item.warnings:
+            _print_line(f"  Warning for {name} (rule {warning.rule}): {warning.detail}")
     if not apply:
         _console.print("Dry run. Nothing changed. Add --apply and --backup-dir to restore.")
         return 0
@@ -945,8 +946,7 @@ def _check(
 ) -> FolderReport | None:
     """Scan `root`, read every copy with a progress bar, and evaluate the rules.
 
-    Accepted paths that match no group, accepted groups that fail rule 9 (which cannot be
-    accepted), and accepted groups whose copies changed since the review are reported.
+    Display warnings for ignored manual reviews before printing the final results.
 
     Args:
         root: Absolute folder to check.
@@ -964,47 +964,34 @@ def _check(
             report = check_folder(
                 result,
                 accepted=accepted,
+                trust_from=trust_from,
                 on_group=lambda _report: progress.advance(task),
             )
         except ValueError as error:
             _console.print(Text(f"Cannot use --accept: {error}"))
             return None
-    groups = {g.group.relative_to(root): g for g in report.groups}
-    unknown = sorted(path for path in accepted if path not in groups)
-    unacceptable = sorted(
-        path for path in accepted if path in groups and not groups[path].acceptable
-    )
-    omitted = [
-        path
-        for path in accepted
-        if path in groups and groups[path].acceptable and not groups[path].has_accept_entry(root)
-    ]
-    stale = sorted(
-        path
-        for path in accepted
-        if path in groups and groups[path].has_accept_entry(root) and not groups[path].accepted
-    )
-    if unknown:
+    diagnostics = report.review_diagnostics
+    if paths := diagnostics.missing:
         _console.print(
-            f"[yellow]{len(unknown)} accepted path(s) match no group:[/] "
-            + ", ".join(escape(path) for path in unknown)
+            f"[yellow]{len(paths)} accepted path(s) match no group:[/] "
+            + ", ".join(escape(path) for path in paths)
         )
-    if unacceptable:
+    if paths := diagnostics.unsafe:
         _console.print(
-            f"[yellow]{len(unacceptable)} accepted group(s) fail rule 9 and cannot be "
-            "accepted:[/] " + ", ".join(escape(path) for path in unacceptable)
+            f"[yellow]{len(paths)} accepted group(s) fail rule 9 and cannot be accepted:[/] "
+            + ", ".join(escape(path) for path in paths)
         )
-    if omitted:
+    if paths := diagnostics.unrepresentable:
         _console.print(
-            f"[yellow]{len(omitted)} group(s) cannot be accepted because their paths contain "
-            "a line separator:[/] " + ", ".join(escape(repr(path)) for path in omitted)
+            f"[yellow]{len(paths)} group(s) cannot be accepted because their paths contain "
+            "a line separator:[/] " + ", ".join(escape(repr(path)) for path in paths)
         )
-    if stale:
+    if paths := diagnostics.stale:
         _console.print(
-            f"[yellow]{len(stale)} group(s) changed since the review. "
-            "Ignoring their --accept entries:[/] " + ", ".join(escape(path) for path in stale)
+            f"[yellow]{len(paths)} group(s) changed since the review. "
+            "Ignoring their --accept entries:[/] " + ", ".join(escape(path) for path in paths)
         )
-    return accept_trusted(report, trust_from) if trust_from is not None else report
+    return report
 
 
 def _print_scan_summary(result: ScanResult) -> None:
@@ -1013,12 +1000,13 @@ def _print_scan_summary(result: ScanResult) -> None:
     Args:
         result: The scan.
     """
-    copies = [c for g in result.groups for c in g.all_copies]
-    size = sum(c.size for c in copies if c.size is not None)
+    # Nested groups can share a path. Compare strings since Path ignores case on Windows.
+    sizes = {str(copy.path): copy.size for group in result.groups for copy in group.all_copies}
+    total = sum(size for size in sizes.values() if size is not None)
     _console.print(f"[bold]Folder:[/] {escape(str(result.root))}")
     _console.print(
         f"{result.files_scanned:,} files scanned, {len(result.groups):,} groups, "
-        f"{len(copies):,} files in groups ({format_size_bytes(size)})"
+        f"{len(sizes):,} files in groups ({format_size_bytes(total)})"
     )
 
 

@@ -16,7 +16,6 @@ from numbered_copies.rules import (
     GroupReport,
     Review,
     Status,
-    accept_trusted,
     check_folder,
     evaluate_group,
     fingerprint,
@@ -481,7 +480,7 @@ def test_non_regular_copy_cannot_be_accepted(tmp_path: Path, entry: str) -> None
         kept.unlink()
         kept.mkdir()
 
-    report = check_folder(scan, accepted={"x.md": Review(reviewed)})
+    report = check_folder(scan, accepted={"x.md": Review(reviewed)}, trust_from=trusted)
 
     (group,) = report.groups
     assert _status(group, 9) is Status.RED
@@ -490,7 +489,7 @@ def test_non_regular_copy_cannot_be_accepted(tmp_path: Path, entry: str) -> None
     assert group.contents[1].error
     assert group.contents[1].sha256 is None
     assert group.contents[1].text is None
-    assert accept_trusted(report, trusted).groups[0].acceptance is None
+    assert report.review_diagnostics.unsafe == ["x.md"]
     assert not plan_cleanup(report, skip_flagged=True, include_warned=True).selected
     with pytest.raises(ValueError, match="fails rule 9"):
         check_folder(scan, accepted={"x.md": Review(reviewed, keep_all=True)})
@@ -1020,7 +1019,7 @@ def test_trust_from_still_matches_only_the_exact_literal_name(tmp_path: Path) ->
     _ladder(root / "sub", "a.md", FLAGGED)
     _ladder(trusted, r"sub\a.md", {0: FLAGGED[1]})
 
-    report = accept_trusted(check_folder(scan_folder(root)), trusted)
+    report = check_folder(scan_folder(root), trust_from=trusted)
 
     assert [g.group.relative_to(root) for g in report.groups if g.accepted] == [r"sub\a.md"]
 

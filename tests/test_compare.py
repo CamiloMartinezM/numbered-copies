@@ -13,6 +13,7 @@ import pytest
 
 from numbered_copies import cleanup, compare, fileops
 from numbered_copies.cli import app
+from tests import manifests
 from tests.helpers import before_first_call, deny_path, make_folder_link
 
 _T0 = 1_700_000_000
@@ -66,15 +67,67 @@ def test_read_only_comparison_prioritizes_hashes_then_strict_time(
     assert not backup.exists()
 
 
-def test_restore_only_reviewed_notes_and_recover_originals(
+@pytest.mark.parametrize("apply", [False, True])
+def test_restore_shows_line_loss_only_for_the_selected_warned_note(
     trees: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    apply: bool,
+) -> None:
+    """Preview and confirmation distinguish a replaced line from an added one."""
+    vault, mirror, backup = trees
+    _write(vault / "Ideas/Edit.md", b"old", 0)
+    _group(mirror, "ideas/edit.md", kept=b"replacement")
+    _write(vault / "clear.md", b"old", 0)
+    _group(mirror, "clear.md", kept=b"old\nnew")
+    _write(vault / "short.md", b"old", 0)
+    _group(mirror, "short.md", kept=b"x")
+    before = _contents(vault), _contents(mirror)
+    selection = ("--restore", "Ideas/Edit.md", "--restore", "clear.md", "--backup-dir", backup)
+
+    if apply:
+        monkeypatch.setattr(sys, "stdin", io.StringIO("n\n"))
+        assert _compare(vault, mirror, *selection, "--apply") == 1
+    else:
+        assert _compare(vault, mirror, *selection) == 0
+
+    out = capsys.readouterr().out
+    plan, end, _ = out.partition("Proceed?" if apply else "Dry run")
+    assert end
+    assert "restore blocked by rule 3" in " ".join(plan.split())
+    assert "Restore clear.md from" in plan
+    warning = "Warning for Ideas/Edit.md (rule 8)"
+    assert f"{warning}: 1 line of other copies not in (1) (plain: 1)" in plan
+    assert out.count("Warning") == 1  # Neither clear.md nor the unselected Note.md.
+    assert before == (_contents(vault), _contents(mirror))
+    assert not backup.exists()
+
+
+def test_restore_shows_all_warnings_for_a_tied_copy(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An eligible note can have both time and content warnings."""
+    vault, mirror, _ = trees
+    _write(mirror / "note.md", b"old", 1)
+    assert _compare(vault, mirror, "--restore", "Note.md") == 0
+    out = capsys.readouterr().out
+    assert "rule 6" in out
+    assert "shares its time with plain" in out
+    assert "rule 7" in out
+    assert "share the newest time with different content" in out
+    assert "rule 8" in out
+
+
+def test_restore_only_reviewed_notes_and_recover_originals(
+    trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The recovery record locates both old versions, the source and the destination."""
     vault, mirror, backup = trees
     for name in ("notes/second.md", "leave.md"):
         _group(mirror, name)
         _write(vault / name, b"old", 0)
-    backup.mkdir()
+    events = manifests.observe_writes(monkeypatch, backup)
     sources = _contents(mirror)
     assert _apply(vault, mirror, backup, "--restore", "notes/second.md") == 0
     assert _contents(vault) == {
@@ -83,21 +136,43 @@ def test_restore_only_reviewed_notes_and_recover_originals(
         "leave.md": b"old",
     }
     assert _contents(mirror) == sources
-    records = json.loads((backup / "manifest.json").read_bytes())["plan"]
-    assert len(records) == 2
+    records = [
+        {
+            "path": str(vault / name),
+            "sha256": hashlib.sha256(b"old").hexdigest(),
+            "source": str(mirror / source),
+            "source_sha256": hashlib.sha256(b"old and new").hexdigest(),
+            "backup": str(backup / "files" / name),
+            "original": str(backup / "originals" / name),
+            "staged": str(backup / "staged" / name),
+        }
+        for name, source in [
+            ("Note.md", "note (1).md"),
+            ("notes/second.md", "notes/second (1).md"),
+        ]
+    ]
+    expected = {"vault": str(vault), "mirror": str(mirror), "plan": records}
+    contents = json.dumps(expected, indent=2).encode()
+    assert (backup / "manifest.json").read_bytes() == contents
+    snapshots = [Path(record[key]) for record in records for key in ("backup", "staged")]
+    assert events == [contents, backup, *snapshots]
     for record in records:
         note = Path(record["path"])
-        assert note.is_relative_to(vault)
-        assert Path(record["source"]).is_relative_to(mirror)
         assert Path(record["source"]).read_bytes() == note.read_bytes()
-        assert record["source_sha256"] == hashlib.sha256(note.read_bytes()).hexdigest()
-        assert record["sha256"] == hashlib.sha256(b"old").hexdigest()
         assert not Path(record["staged"]).exists()
         original = Path(record["original"])
         assert original.read_bytes() == b"old"
         original.write_bytes(b"late save")
         assert Path(record["backup"]).read_bytes() == b"old"
         assert note.read_bytes() == b"old and new"
+
+
+@pytest.mark.parametrize("failure", manifests.FAILURES)
+def test_manifest_failure_stops_restore(
+    trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Keep both versions in place without a durable recovery record."""
+    manifests.check_failure(trees, monkeypatch, failure, lambda: _apply(*trees))
 
 
 def test_apply_requires_paths_backup_and_confirmation(
@@ -253,17 +328,79 @@ def test_folded_paths_are_ambiguous_only_for_distinct_entries(
     if extra.exists():
         # Both spellings already lead to the same entry. Only the exact vault
         # spelling can select it, even when the file system accepts both.
+        before = _contents(vault), _contents(mirror)
         assert _compare(vault, mirror, "--restore", "strasse/a.md") == 2
         assert _compare(vault, mirror, "--restore", "straße/a.md") == 0
         assert "ambiguous" not in capsys.readouterr().out
+        assert before == (_contents(vault), _contents(mirror))
         return
     if other == "mirror group":
         _group(extra, "a.md")
     else:
         _write(extra / "a.md", b"unrelated", 0)
+    before = _contents(vault), _contents(mirror)
     assert _apply(vault, mirror, backup, "--restore", "straße/a.md") == 2
     assert "ambiguous  strasse/a.md" in capsys.readouterr().out
+    assert before == (_contents(vault), _contents(mirror))
     assert not backup.exists()
+
+
+@pytest.mark.parametrize(
+    ("plain", "sibling"),
+    [("a.md", None), ("a.md", "a (2) (1).md"), ("a (2).md", "a.md")],
+)
+@pytest.mark.parametrize("options", [(), ("--apply", "--yes")], ids=["preview", "apply"])
+def test_competing_copy_stays_ambiguous_when_grouped(
+    trees: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    plain: str,
+    sibling: str | None,
+    options: tuple[str, ...],
+) -> None:
+    """A competing a (2).md can match by its literal name or as copy 2 of a.md."""
+    vault, mirror, backup = trees
+    name = f"Strasse/{plain}"
+    _write(vault / name, b"old", 0)
+    _group(mirror, name)
+    other = mirror / "Straße"
+    if other.exists():
+        pytest.skip("This volume treats Straße and Strasse as the same folder")
+    _write(other / "a (2).md", b"competing", 2)
+    if sibling:
+        _write(other / sibling, b"sibling", 3)
+    before = _contents(vault), _contents(mirror)
+    assert _compare(vault, mirror, "--restore", name, "--backup-dir", backup, *options) == 2
+    out = capsys.readouterr().out
+    assert f"ambiguous  {name.casefold()}" in out
+    assert "mirror/Straße/a (2).md" in out
+    assert before == (_contents(vault), _contents(mirror))
+    assert not backup.exists()
+
+
+def test_restore_uses_exact_vault_spelling_despite_an_unrelated_conflict(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only the selected note changes, even where notes and Notes name one folder."""
+    vault, mirror, backup = trees
+    _write(vault / "Notes/a.md", b"old", 0)
+    _group(mirror, "notes/a.md")
+    _write(vault / "Strasse/a.md", b"old", 0)
+    _group(mirror, "Strasse/a.md", kept=b"other version")
+    _group(mirror, "Straße/a (2).md")
+    notes, sources = _contents(vault), _contents(mirror)
+    alias = ("--restore", "notes/a.md", "--backup-dir", backup)
+    for options in ((), ("--apply", "--yes")):
+        assert _compare(vault, mirror, *alias, *options) == 2
+        assert (notes, sources) == (_contents(vault), _contents(mirror))
+        assert not backup.exists()
+    selection = ("--restore", "Notes/a.md", "--backup-dir", backup)
+    assert _compare(vault, mirror, *selection) == 0
+    assert "ambiguous  strasse/a.md" in capsys.readouterr().out.casefold()
+    assert (notes, sources) == (_contents(vault), _contents(mirror))
+    assert not backup.exists()
+    assert _compare(vault, mirror, *selection, "--apply", "--yes") == 0
+    assert _contents(vault) == {**notes, "Notes/a.md": b"old and new"}
+    assert _contents(mirror) == sources
 
 
 @pytest.mark.parametrize("side", [0, 1])
