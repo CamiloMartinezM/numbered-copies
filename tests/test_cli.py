@@ -1008,6 +1008,294 @@ def test_check_write_flagged_then_clean_accept(root: Path, tmp_path: Path) -> No
     assert (root / "a.md").read_text(encoding="utf-8") == "short"
 
 
+def test_keep_all_without_plain_previews_and_records_each_rename(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Two distinct notes get separate names, verified snapshots and a recoverable plan."""
+    folder = root / "notes"
+    folder.mkdir()
+    files = {" draft (1).md": b"first", " draft (3).md": b"another"}
+    for name, data in files.items():
+        (folder / name).write_bytes(data)
+    review, backup = tmp_path / "review", tmp_path / "backup"
+    assert _run("check", root, "--write-flagged", review) == 2
+    header = review.read_text(encoding="utf-8").split("\n\n", 1)[0]
+    assert "keep-all" in header
+    args = ("clean", root, "--accept", review)
+    assert _run(*args) == 2
+    _keep_all(review)
+    reviewed = review.read_bytes()
+    assert _run("check", root, "--write-flagged", review) == 2
+    assert review.read_bytes() == reviewed
+
+    capsys.readouterr()
+    assert _run(*args) == 0
+    preview = capsys.readouterr().out
+    assert "keep-all" in preview
+    targets = [" draft - 1.md", " draft - 3.md"]
+    for source, target in zip(files, targets, strict=True):
+        assert source in preview
+        assert target in preview
+        assert (folder / source).read_bytes() == files[source]
+    assert _run(*args, "--apply", "--yes", "--backup-dir", backup) == 0
+    manifest = json.loads((backup / "manifest.json").read_bytes())
+    (plan,) = manifest["plan"]
+    assert plan["acceptance"] == {"method": "keep-all"}
+    assert plan["move"] == []
+    pairs = [
+        (str(folder / source), str(folder / target))
+        for source, target in zip(files, targets, strict=True)
+    ]
+    assert [(r["from"], r["to"]) for r in plan["rename"]] == pairs
+    journal = [json.loads(row) for row in (backup / "journal.jsonl").read_bytes().splitlines()]
+    assert [r["action"] for r in journal] == ["backup", "backup", "rename", "rename"]
+    assert [(r["from"], r["to"]) for r in journal[2:]] == pairs
+    for source, target in zip(files, targets, strict=True):
+        assert (backup / "files/notes" / source).read_bytes() == files[source]
+        assert (folder / target).read_bytes() == files[source]
+    assert sorted(p.name for p in folder.iterdir()) == targets
+    assert _run("check", root) == 0
+    assert not scan_folder(root).groups
+
+
+def test_keep_all_with_plain_and_other_decisions(root: Path, tmp_path: Path) -> None:
+    """A trusted match cannot displace keep-all or ordinary manual review."""
+    review, trusted, backup = tmp_path / "review", tmp_path / "trusted", tmp_path / "bk"
+    for name in ("all.md", "manual.md", "automatic.md"):
+        _ladder(root, name, ["longer", "new"])
+        _ladder(trusted, name, ["new"])
+    plain = root / "all.md"
+    before = plain.stat()
+    assert _run("check", root, "--write-flagged", review) == 2
+    _keep_all(review, "all.md")
+    text = review.read_text(encoding="utf-8")
+    review.write_text(re.sub(r"(?m)^# (?=[0-9a-f]{16}  manual\.md$)", "", text), encoding="utf-8")
+    report = tmp_path / "report.json"
+    args = (root, "--accept", review, "--trust-from", trusted)
+    assert _run("check", *args, "--json", report) == 1
+    groups = json.loads(report.read_bytes())["groups"]
+    assert [g["acceptance"]["method"] for g in groups] == ["keep-all", "trust-from", "accept"]
+    assert groups[0]["kept"] is None
+    assert [c["target"] for c in groups[0]["copies"]] == ["all.md", "all - 1.md"]
+    assert _run("clean", *args, "--apply", "--yes", "--backup-dir", backup) == 0
+    assert os.path.samestat(before, plain.stat())
+    assert plain.read_bytes() == b"longer"
+    assert (root / "all - 1.md").read_bytes() == b"new"
+    assert (backup / "files/all.md").read_bytes() == b"longer"
+    assert not (backup / "originals/all.md").exists()
+    for name in ("manual.md", "automatic.md"):
+        assert (root / name).read_bytes() == b"new"
+        assert (backup / "originals" / name).read_bytes() == b"longer"
+
+
+def test_keep_all_still_applies_when_only_times_change(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A newly clear verdict cannot override a matching decision."""
+    plain, copy = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    _set_mtime(copy, T0 - 10**9)
+    review, backup = tmp_path / "review", tmp_path / "bk"
+    assert _run("check", root, "--write-flagged", review) == 2
+    _keep_all(review)
+    _set_mtime(copy, T0 + 10**9)
+    capsys.readouterr()
+    assert _run("check", root, "--accept", review) == 0
+    output = capsys.readouterr().out
+    assert "keep-all" in output
+    assert "keep (max)" not in output
+    assert _run("clean", root, "--accept", review, "--apply", "--yes", "--backup-dir", backup) == 0
+    assert plain.read_bytes() == b"a\n"
+    assert (root / "a - 1.md").read_bytes() == b"a\nb\n"
+
+
+def test_keep_all_in_numbered_folder_needs_consent_and_complete_scan(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the original suffixes and spelling, with folder safeguards intact."""
+    folder = root / "docs (1)"
+    folder.mkdir()
+    (folder / ".env (3)").mkdir()
+    for name in (".env (2)", ".env (4)", "x (1).tar.gz", "X.TAR (2).GZ"):
+        (folder / name).write_bytes(name.encode())
+    review, backup = tmp_path / "review", tmp_path / "bk"
+    assert _run("check", root, "--write-flagged", review) == 2
+    _keep_all(review)
+    args = ("clean", root, "--accept", review, "--apply", "--yes", "--backup-dir", backup)
+    assert _run(*args) == 0
+    assert not backup.exists()
+    (root / "locked").mkdir()
+    with monkeypatch.context() as patch:
+        _make_unlistable(patch, root / "locked")
+        assert _run(*args, "--include-warned", "--skip-flagged") == 2
+    assert not backup.exists()
+    assert _run(*args, "--include-warned") == 0
+    assert {p.name for p in folder.iterdir()} == {
+        ".env - 2",
+        ".env - 4",
+        ".env (3)",
+        "x - 1.tar.gz",
+        "X - 2.TAR.GZ",
+    }
+
+
+@pytest.mark.parametrize(
+    "problem", ["duplicate", "conflict", "missing", "now clear", "trusted", "rule 9", "separator"]
+)
+def test_bad_keep_all_refuses_whole_selection(
+    root: Path, tmp_path: Path, problem: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No other group, automatic match or cleanup option can bypass a bad decision."""
+    review, trusted, backup = tmp_path / "review", tmp_path / "trusted", tmp_path / "bk"
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    name = "b\u2028x.md" if problem == "separator" else "b.md"
+    plain, copy = _ladder(root, name, ["longer\n", "" if problem == "rule 9" else "new"])
+    _ladder(trusted, name, ["edit"])
+    group = check_folder(scan_folder(root)).groups[1]
+    entry = f"{fingerprint(group.contents)}  {name}\n"
+    text = f"keep-all {entry}"
+    if problem == "duplicate":
+        text += text
+    elif problem == "conflict":
+        text += entry
+    elif problem == "missing":
+        text += "keep-all 0123456789abcdef  absent.md\n"
+    elif problem == "now clear":
+        copy.write_bytes(plain.read_bytes() + b"more\n")
+    elif problem == "trusted":
+        copy.write_bytes(b"edit")
+    review.write_bytes(text.encode())
+    args = (root, "--accept", review, "--trust-from", trusted)
+    assert _run("check", *args) == 2
+    assert (
+        _run(
+            "clean",
+            *args,
+            "--skip-flagged",
+            "--include-warned",
+            "--apply",
+            "--yes",
+            "--backup-dir",
+            backup,
+        )
+        == 2
+    )
+    assert "keep-all" in capsys.readouterr().out
+    assert not backup.exists()
+    assert (root / "a (1).md").exists()
+    assert copy.exists()
+
+
+@pytest.mark.parametrize("occupant", ["alias", "case", "directory", "link", "lone", "group"])
+def test_keep_all_refuses_taken_names_before_cleanup(
+    root: Path, tmp_path: Path, occupant: str
+) -> None:
+    """A conflicting destination blocks even earlier groups and ordinary planned renames."""
+    review, backup = tmp_path / "review", tmp_path / "bk"
+    _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    plain, copy = _ladder(root, "b.md", ["longer", "x"])
+    target = root / "b - 1.md"
+    if occupant == "alias":
+        target.hardlink_to(copy)
+    elif occupant == "case":
+        (root / "B - 1.MD").write_bytes(b"taken")
+    elif occupant == "directory":
+        target.mkdir()
+    elif occupant == "link":
+        make_dangling_link(target, tmp_path)
+    elif occupant == "lone":
+        (root / "B - 1 (2001).md").write_bytes(b"another")
+    else:
+        (root / "b - 1 (3) (1).md").write_bytes(b"one")
+        (root / "b - 1 (3) (2).md").write_bytes(b"two")
+    assert _run("check", root, "--write-flagged", review) == 2
+    _keep_all(review, "b.md")
+    _uncomment_all(review)
+    args = ("clean", root, "--accept", review, "--skip-flagged", "--include-warned")
+    assert _run(*args) == 2
+    assert _run(*args, "--apply", "--yes", "--backup-dir", backup) == 2
+    assert not backup.exists()
+    assert plain.exists()
+    assert copy.exists()
+    assert (root / "a (1).md").exists()
+
+
+@pytest.mark.parametrize("arrival", ["new copy", "new target", "edit"])
+def test_keep_all_rechecks_after_snapshots(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arrival: str
+) -> None:
+    """A competing file or late edit during the backup prevents even the first rename."""
+    review, backup = tmp_path / "review", tmp_path / "bk"
+    plain, first, last = _ladder(root, "x.md", ["longer", "one", "two"])
+    assert _run("check", root, "--write-flagged", review) == 2
+    _keep_all(review)
+    late = {"new copy": "x (3).md", "new target": "X - 2 (1).md", "edit": plain.name}[arrival]
+    before_first_call(
+        monkeypatch, cleanup, "_append_journal", lambda: (root / late).write_bytes(b"edit")
+    )
+    assert _run("clean", root, "--accept", review, "--apply", "--yes", "--backup-dir", backup) == 1
+    assert (backup / "files/x.md").read_bytes() == b"longer"
+    assert (root / late).read_bytes() == b"edit"
+    assert first.exists()
+    assert last.exists()
+
+
+@pytest.mark.parametrize("event", ["arrival", "edit", "extra", "interrupt", "journal"])
+def test_partial_keep_all_stops_with_recovery_paths(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    event: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A partial rename is never reported as skipped, even without any moves to originals/."""
+    review, backup = tmp_path / "review", tmp_path / "bk"
+    _ladder(root, "x.md", ["longer", "one", "two"])
+    _ladder(root, "z.md", ["a\n", "a\nb\n"])
+    assert _run("check", root, "--write-flagged", review) == 2
+    _keep_all(review)
+    rename = cleanup.rename_without_replacing
+
+    def rename_then_change(source: Path, target: Path) -> None:
+        """Race a real rename or interrupt the run before recording it.
+
+        Args:
+            source: Numbered file.
+            target: Its new name.
+
+        Raises:
+            KeyboardInterrupt: When simulating Ctrl+C before the journal entry.
+            FileExistsError: When a competing file wins the destination.
+        """
+        if event == "arrival" and source.name == "x (2).md":
+            target.write_bytes(b"another")
+        rename(source, target)
+        if event == "interrupt":
+            raise KeyboardInterrupt
+        if event == "journal":
+            deny_path(monkeypatch, "open", backup / "journal.jsonl")
+        if source.name == "x (2).md":
+            if event == "edit":
+                (root / "x - 1.md").write_bytes(b"late")
+            elif event == "extra":
+                (root / "x - 2 (1).md").write_bytes(b"late")
+
+    monkeypatch.setattr(cleanup, "rename_without_replacing", rename_then_change)
+    code = _run("clean", root, "--accept", review, "--apply", "--yes", "--backup-dir", backup)
+    assert code == (130 if event == "interrupt" else 3)
+    assert "manifest.json" in capsys.readouterr().out
+    assert (root / "z (1).md").exists()
+    assert (backup / "files/x (1).md").read_bytes() == b"one"
+    assert (backup / "files/x (2).md").read_bytes() == b"two"
+    manifest = json.loads((backup / "manifest.json").read_bytes())
+    assert manifest["groups"][0]["status"] == "stopped"
+    assert Path(manifest["plan"][0]["rename"][0]["to"]).exists()
+    if event == "arrival":
+        assert (root / "x - 2.md").read_bytes() == b"another"
+        assert (root / "x (2).md").read_bytes() == b"two"
+    if event == "journal":
+        assert manifest["groups"][0]["actions"][-1]["action"] == "rename"
+
+
 def test_accept_file_round_trip_for_names_with_a_leading_space(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1959,6 +2247,15 @@ def test_check_help_explains_both_reasons_for_omitting_an_entry(
     assert "line separator" in help_text
 
 
+@pytest.mark.parametrize("command", ["check", "clean"])
+def test_review_help_shows_the_keep_all_syntax(
+    command: str, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """The help renderer must preserve both placeholders and the two-space separator."""
+    app([command, "--help"], result_action="return_value", exit_on_error=False)
+    assert "keep-all <fingerprint>  <relative path>" in capsys.readouterr().out
+
+
 def test_clean_help_names_the_default_backup_folder(
     capsys: pytest.CaptureFixture[str], wide_console: None
 ) -> None:
@@ -2177,6 +2474,13 @@ def _edit_after_scan(monkeypatch: pytest.MonkeyPatch, path: Path, content: str) 
         return result
 
     monkeypatch.setattr("numbered_copies.cli.scan_folder", scan_then_edit)
+
+
+def _keep_all(path: Path, name: str | None = None) -> None:
+    """Replace the comment prefix on the requested review entries with 'keep-all '."""
+    pattern = r"(?m)^# (?=[0-9a-f]{16}  " + (re.escape(name) + "$" if name else "") + ")"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(re.sub(pattern, "keep-all ", text), encoding="utf-8")
 
 
 def _uncomment_all(path: Path) -> None:

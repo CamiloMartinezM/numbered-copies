@@ -30,7 +30,7 @@ from numbered_copies.cleanup import (
     plan_cleanup,
 )
 from numbered_copies.copies import scan_folder
-from numbered_copies.rules import FolderReport, check_folder, fingerprint
+from numbered_copies.rules import FolderReport, Review, check_folder, fingerprint
 from tests.helpers import before_first_call, deny_path, make_dangling_link, make_folder_link
 
 if sys.platform == "win32":
@@ -121,7 +121,7 @@ def test_plan_skip_flagged_keeps_only_unflagged(root: Path) -> None:
 
     planned, skipped = plan_cleanup(_check(root), skip_flagged=True)
 
-    assert [p.target.name for p in planned] == ["good.md"]
+    assert [p.report.group.plain_name for p in planned] == ["good.md"]
     assert [s.group.plain_name for s in skipped] == ["bad.md"]
 
 
@@ -135,8 +135,12 @@ def test_plan_leaves_warned_groups_out_unless_included(root: Path) -> None:
     default, _ = plan_cleanup(report, skip_flagged=False)
     included, _ = plan_cleanup(report, skip_flagged=False, include_warned=True)
 
-    assert sorted(p.target.name for p in default) == ["clear.md", "reviewed.md"]
-    assert sorted(p.target.name for p in included) == ["clear.md", "reviewed.md", "warned.md"]
+    assert sorted(p.report.group.plain_name for p in default) == ["clear.md", "reviewed.md"]
+    assert sorted(p.report.group.plain_name for p in included) == [
+        "clear.md",
+        "reviewed.md",
+        "warned.md",
+    ]
 
 
 def test_plan_leaves_groups_inside_numbered_folders_out_unless_included(root: Path) -> None:
@@ -201,7 +205,7 @@ def test_plan_cleans_the_groups_of_a_numbered_scanned_folder(tmp_path: Path) -> 
 
     planned, _ = plan_cleanup(_check(scanned), skip_flagged=False)
 
-    assert [p.target.name for p in planned] == ["f.md"]
+    assert [p.report.group.plain_name for p in planned] == ["f.md"]
 
 
 def test_plan_orders_moves_high_to_low(root: Path) -> None:
@@ -211,8 +215,7 @@ def test_plan_orders_moves_high_to_low(root: Path) -> None:
     (planned,), _ = plan_cleanup(_check(root), skip_flagged=False)
 
     assert [c.number for c in planned.move] == [2, 1, 0]
-    assert planned.keep.number == 3
-    assert planned.target == root / "a.md"
+    assert [(c.number, target) for c, target in planned.rename] == [(3, root / "a.md")]
 
 
 def test_default_backup_dir_is_outside_and_timestamped(root: Path, home: Path) -> None:
@@ -3249,12 +3252,12 @@ def _ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
     return paths
 
 
-def _check(root: Path, accepted: Mapping[str, str] | None = None) -> FolderReport:
+def _check(root: Path, accepted: Mapping[str, Review] | None = None) -> FolderReport:
     """Scan and check `root`.
 
     Args:
         root: Folder to check.
-        accepted: Accepted groups, relative path mapped to the reviewed fingerprint.
+        accepted: Review decisions by relative group path.
 
     Returns:
         FolderReport: The report.
@@ -3262,7 +3265,7 @@ def _check(root: Path, accepted: Mapping[str, str] | None = None) -> FolderRepor
     return check_folder(scan_folder(root), accepted=accepted or {})
 
 
-def _accept(root: Path, relative: str) -> dict[str, str]:
+def _accept(root: Path, relative: str) -> dict[str, Review]:
     """Review one group as it is now and return the acceptance for it.
 
     Args:
@@ -3270,11 +3273,11 @@ def _accept(root: Path, relative: str) -> dict[str, str]:
         relative: The group's relative path.
 
     Returns:
-        dict[str, str]: ``{relative: fingerprint}`` as an accept file would give.
+        dict[str, Review]: The ordinary acceptance for the group.
     """
     report = _check(root)
     group = next(g for g in report.groups if g.group.relative_to(root) == relative)
-    return {relative: fingerprint(group.contents)}
+    return {relative: Review(fingerprint(group.contents))}
 
 
 def _sha(path: Path) -> str:

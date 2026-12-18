@@ -11,7 +11,7 @@ Sync clients sometimes leave several versions of one file side by side as `name.
 - Find every group of numbered copies in a folder tree, deterministically: the same folder state always gives the same groups, results, and report.
 - Check a fixed set of rules and show each as green (fine), yellow (a warning), or red (do not proceed), with counts and the groups that fail.
 - Identify vault notes matching older mirror copies and restore individually reviewed possible reverts from a local mirror before cleanup.
-- Keep the highest-numbered copy under the plain name. Include clear groups, groups the user approves and content differences backed by a trusted local copy the user explicitly selects.
+- By default, keep the highest-numbered copy under the plain name. Include clear groups, groups the user approves and content differences backed by a trusted local copy the user explicitly selects. Keep every document separately when a review requests it.
 - Preserve every verified snapshot and every moved original. Record enough information to recover both after an interruption, and stop if a moved file differs or a record cannot be written.
 
 ## Non-goals
@@ -87,8 +87,18 @@ A group that remains red needs a person to look at it. `check --write-flagged FI
 - The fingerprint is a hash over every copy number and its content hash. If the group changes after the review, for example when a new copy appears, the acceptance lapses and the tool reports it.
 - An entry is the fingerprint, exactly two spaces (as the tool writes it), and the path to the end of the line, kept exactly as written, so a path that starts or ends with a space still matches its group. Whitespace before the fingerprint is ignored, so removing only the `#` works, and backslashes in the path count as forward slashes.
 - A line ends only at a line feed; a carriage return right before it is dropped, so a file saved with Windows line ends reads the same. Other characters that `str.splitlines()` would end a line at (U+2028, U+2029, U+0085, a form feed and a few control characters) belong to their line. A file name can hold such a character, and a reader that split there could read an uncommented entry out of a name, so `--write-flagged` never writes one: in the comments it shows an escape such as `\u2028`, and a group whose path holds one is written as comments only, with a note, and has no entry, because an editor could reflow it into separate entries. The reader preserves exact paths, including a terminal carriage return without a line feed. `check_folder` never applies an acceptance to a relative path containing a line separator, even when the fingerprint matches. A freshly written file reads back with no entries.
-- A line that is neither a comment nor a fingerprint and a path is an error, so a typo cannot silently accept or skip a group.
+- A review can prefix the fingerprint with `keep-all `. Duplicate decisions for the same path and malformed entries are errors. A keep-all path that could also identify a literal backslash in a POSIX name is ambiguous and blocks cleanup.
 - An entry written by hand for a group that fails rule 9 does not accept it: the group stays flagged and unaccepted, and `check` names its path as not acceptable, as it names stale entries. `clean` refuses while a group is flagged, and its refusal suggests `--accept` only when some flagged group can be accepted; it also counts the flagged groups that fail rule 9.
+
+### Keeping separate documents
+
+The line `keep-all <fingerprint>  <relative path>` binds the same copy numbers and content hashes as an ordinary review. The group may have a plain file or only numbered files. The tool leaves an existing plain file in place. It never infers this decision from content or asks for destination paths.
+
+Ignoring an expired keep-all decision could let a clear group or trusted match lose a document from the source folder. The check therefore accounts for every requested path before considering independent evidence. A missing group, mismatched fingerprint, rule 9 failure or line separator invalidates the request. A valid decision still applies if only timestamps changed. The rule 10 restriction on numbered folders and the incomplete-scan block still apply.
+
+The copy parser supplies the spelling for each new name. Put ` - N` before the extension, retaining dotfiles and recognized compound archive extensions. Both `a (2).tar.gz` and `a.tar (2).gz` yield `a - 2.tar.gz`. The destination must be unnumbered. Compare all proposed names with each other and with other groups' plain names. A future plain name can itself be a numbered file, so reserve the plain name it would join as well.
+
+Check the folder listing for casefolded and canonically equivalent names and for numbered siblings, including numbers too large for the lone-file list. A free name could otherwise become the plain file of a new group. A separate lookup without following links catches occupied aliases missing from the listing. An unsafe name refuses the entire plan before cleanup. These checks cover local names only. Pause sync and other writers throughout review and cleanup.
 
 ## Vault comparison and recovery
 
@@ -122,6 +132,8 @@ The default name, `<folder name>-<YYYYmmdd-HHMMSS>`, gets `-2`, `-3`, ... if alr
 
 ### Applying a group
 
+The first three steps are common to both decisions. Steps 4 to 6 describe ordinary cleanup.
+
 1. Check every copy against its recorded size, modification time and SHA-256. Check permissions and locks before making any backup. If the group has no plain file, check that the plain name is free without following links. Any error except a missing name skips the group.
 2. Starting with the kept copy, create a snapshot of each file exclusively under `files/`, preserving the relative path. This protects verified backups against aliases such as NTFS short names. Flush each snapshot before checking its hash. Prepare the separate `originals/` tree and flush the folders and verified backup records.
 3. Check every copy again after all preparatory writes. List the folder for additional copies under any number. Skip on a change, an extra file or a listing error. Ignore names that have vanished and real directories named like numbered copies. A folder holding the plain name, a junction or a symlink counts as occupied even if its target is missing. A case-only rename counts as the same file when the previous spelling is absent and `os.path.samefile` confirms its identity. Two listed hard links count separately.
@@ -129,11 +141,13 @@ The default name, `<folder name>-<YYYYmmdd-HHMMSS>`, gets `-2`, `-3`, ... if alr
 5. Find the kept copy by hash under its own name, the plain name or another copy number in the group. If the sync client already gave it the plain name, record that. Otherwise check the plain name again and use the exclusive rename. A failed rename leaves the kept copy numbered unless the client already moved it to the plain name.
 6. Verify that only the plain name remains and holds the kept copy's contents. A case change is allowed under the same conditions as in step 3. Report any remaining extra name and stop.
 
+For `keep-all`, rebuild the group after the backup and journal flush, then check every destination again. Rename the numbered files in ascending order using the same exclusive operation. Each rename gets a journal entry before the directory flush and verification. Check the exact names after each rename, verify the renamed file and recheck all final contents, including any plain file. A failure after a rename stops the run, even though no file went into `originals/`. Each individual rename is atomic. The group can be partially renamed and automatic rollback could overwrite a later edit.
+
 When backing up or verifying a copy, cleanup reads only regular files. It checks the entry without following the last link and checks the open descriptor before reading. POSIX opens use `O_NOFOLLOW` and `O_NONBLOCK` so a link or FIFO substituted during the open cannot redirect or block it. Windows opens the entry itself with `FILE_FLAG_OPEN_REPARSE_POINT`.
 
 ### Recording and recovering changes
 
-The initial manifest describes every group before the first move. Each `copies` entry includes the scanned path, size, modification time, SHA-256 and planned snapshot path. The ordered `move` list maps each older source to its destination under `originals/`. The kept copy and target are recorded separately. Even if the process dies immediately after a move, both candidate locations and the independent snapshot are known.
+The initial manifest describes every group before the first move. Each `copies` entry includes the scanned path, size, modification time, SHA-256 and planned snapshot path. The ordered `move` list maps each older source to its destination under `originals/`. Ordinary groups record the kept copy and target separately. For `keep-all`, the move list is empty and the ordered `rename` list gives each numbered source and destination in the same folder. Even if the process dies immediately after a change, both candidate locations and the independent snapshot are known.
 
 Writing the complete plan and all earlier outcomes after each group would make the total bytes written grow quadratically. Cleanup replaces the initial manifest after the first group so a problem saving outcomes surfaces early. It writes the remaining outcomes together when the run finishes, stops early or handles an interruption. If the first group is also the last, one update covers both. Each update flushes a temporary file before replacing the previous snapshot. The final manifest has the same keys and contains every outcome in plan order.
 
@@ -156,5 +170,5 @@ The walk uses paths as given and prunes excluded folders, symlinked folders and 
 ## Implementation
 
 - Python 3.12 or later, managed with uv; `cyclopts` for the command line and `rich` for output.
-- `src/numbered_copies/` contains `files.py` (folder walking), `fileops.py` (shared filesystem checks, reads and flushes), `copies.py` (name parsing, groups, file content), `rules.py` (rules, reports, manual and trusted acceptance), `cleanup.py` (plan, backups, manifest, journal), `compare.py` (vault comparison and reviewed restores) and `cli.py` (commands).
+- `src/numbered_copies/` contains `files.py` (folder walking), `fileops.py` (shared filesystem checks, reads and flushes), `copies.py` (name parsing, groups, file content), `rules.py` (rules, reports, manual and trusted acceptance), `keep_all.py` (destination checks), `cleanup.py` (plan, backups, manifest, journal), `compare.py` (vault comparison and reviewed restores) and `cli.py` (commands).
 - Tests build their folders in `tmp_path` and never touch real folders; `ruff`, `ruff format`, and strict `mypy` gate every change.

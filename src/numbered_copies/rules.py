@@ -42,6 +42,7 @@ __all__ = [
     "RULES",
     "FolderReport",
     "GroupReport",
+    "Review",
     "RuleResult",
     "Status",
     "accept_trusted",
@@ -80,7 +81,9 @@ FLAGGED_HEADER = "# Groups flagged red by `numbered-copies check` in:"
 # An accept-file entry: the reviewed group's fingerprint, exactly two spaces, and its relative
 # path to the end of the line, with any spaces it starts or ends with. Whitespace before the
 # fingerprint is ignored, and the path needs at least one character that is not whitespace.
-_ACCEPT_ENTRY = re.compile(r"^\s*(?P<fingerprint>[0-9a-f]{16}) {2}(?P<path>.*\S.*)$")
+_ACCEPT_ENTRY = re.compile(
+    r"^\s*(?P<keep_all>keep-all )?(?P<fingerprint>[0-9a-f]{16}) {2}(?P<path>.*\S.*)$"
+)
 
 # The characters `str.splitlines()` ends a line at. The accept file's lines end only at a line
 # feed, but an editor or another program may split at these too, so `flagged_report` never writes
@@ -116,6 +119,14 @@ class RuleResult:
 
 
 @dataclass(frozen=True)
+class Review:
+    """The copies a person reviewed and whether to keep them all separately."""
+
+    fingerprint: str
+    keep_all: bool = False
+
+
+@dataclass(frozen=True)
 class GroupReport:
     """The rules evaluated for one group.
 
@@ -126,6 +137,7 @@ class GroupReport:
             a numbered folder below the scanned folder.
         accepted: Whether a manual review or independent match accepted this group.
         trusted_path: The independent plain file used for automatic acceptance, if any.
+        keep_all: Keep the plain file in place and give each numbered file a separate name.
     """
 
     group: Group
@@ -133,10 +145,13 @@ class GroupReport:
     results: list[RuleResult]
     accepted: bool
     trusted_path: Path | None = None
+    keep_all: bool = False
 
     @property
     def acceptance(self) -> dict[str, str] | None:
         """Return the same acceptance record for the JSON report and the cleanup plan."""
+        if self.keep_all:
+            return {"method": "keep-all"}
         if self.trusted_path is None:
             return {"method": "accept"} if self.accepted else None
         digest = self.contents[self.group.max_number].sha256
@@ -268,7 +283,7 @@ def evaluate_group(
 def check_folder(
     scan: ScanResult,
     *,
-    accepted: Mapping[str, str] | None = None,
+    accepted: Mapping[str, Review] | None = None,
     opener: Callable[[Path], BinaryIO] | None = None,
     on_group: Callable[[GroupReport], None] | None = None,
 ) -> FolderReport:
@@ -279,33 +294,63 @@ def check_folder(
 
     Args:
         scan: The scan to judge.
-        accepted: Groups the user reviewed and accepted: relative path (as in
-            `Group.relative_to`) mapped to the `fingerprint` of the copies they reviewed. An
-            acceptance applies only while the group's copies still have that fingerprint.
+        accepted: Reviews by relative group path. An acceptance applies only while the
+            group's copies still have the reviewed fingerprint.
         opener: Optional file opener for checks that must refuse links and special files.
         on_group: Called with each group's report as soon as it is ready, for progress output.
 
     Returns:
         FolderReport: Group reports in scan order plus the folder rules 1 and 10.
+
+    Raises:
+        ValueError: If any keep-all request cannot be honored, even for a now clear group.
     """
     accepted = accepted or {}
+    pending = {name for name, review in accepted.items() if review.keep_all}
     reports = []
     for group in scan.groups:
+        relative = group.relative_to(scan.root)
+        # Backslashes in a review mean separators, but POSIX permits them in a file name.
+        if "\\" in relative:
+            alias = accepted.get(relative.replace("\\", "/"))
+            if alias is not None and alias.keep_all:
+                raise ValueError(f"ambiguous keep-all path: {relative!r}")
+        review = accepted.get(relative)
+        keep_all = review is not None and review.keep_all
         contents = {
             number: read_content(
-                copy.path, scanned_size=copy.size, scanned_mtime_ns=copy.mtime_ns, opener=opener
+                copy.path,
+                scanned_size=copy.size,
+                scanned_mtime_ns=copy.mtime_ns,
+                opener=fileops.open_regular_file if keep_all else opener,
             )
             for number, copy in group.copies.items()
         }
-        relative = group.relative_to(scan.root)
-        reviewed = None if _LINE_END_CHARS.search(relative) else accepted.get(relative)
-        report = evaluate_group(group, contents, accepted=reviewed == fingerprint(contents))
+        reviewed = (
+            review is not None
+            and not _LINE_END_CHARS.search(relative)
+            and review.fingerprint == fingerprint(contents)
+        )
+        report = evaluate_group(group, contents, accepted=reviewed)
+        if keep_all:
+            if not report.acceptable:
+                raise ValueError(f"keep-all {relative!r} fails rule 9")
+            if not report.has_accept_entry(scan.root) or any(
+                _LINE_END_CHARS.search(c.path.name) for c in group.all_copies
+            ):
+                raise ValueError(f"keep-all {relative!r} contains a line separator")
+            if not report.accepted:
+                raise ValueError(f"keep-all {relative!r} changed since the review")
+            pending.remove(relative)
+            report = replace(report, keep_all=True)
         in_numbered_folder = _numbered_folder_rule(group, scan.root)
         if in_numbered_folder is not None:
             report = replace(report, results=[*report.results, in_numbered_folder])
         reports.append(report)
         if on_group is not None:
             on_group(report)
+    if pending:
+        raise ValueError(f"keep-all paths match no group: {sorted(pending)!r}")
     return FolderReport(scan, reports, [_same_max_rule(scan), _folders_rule(scan)])
 
 
@@ -397,10 +442,10 @@ def fingerprint(contents: Mapping[int, FileContent]) -> str:
     return hashlib.sha256(state.encode("utf-8")).hexdigest()[:16]
 
 
-def read_accept_file(path: Path) -> dict[str, str]:
+def read_accept_file(path: Path) -> dict[str, Review]:
     """Read requested acceptances, preserving exact paths for validation by `check_folder`.
 
-    Each entry is the group's fingerprint, exactly two spaces, and its path relative to the
+    Each entry is optional 'keep-all ', the fingerprint, two spaces, and the path relative to the
     scanned folder, as `flagged_report` writes it (backslashes count as forward slashes). The
     path is kept exactly as written up to the end of the line, including spaces at either end.
     Whitespace before the fingerprint, blank lines, and lines starting with ``#`` (after
@@ -414,11 +459,10 @@ def read_accept_file(path: Path) -> dict[str, str]:
         path: The accept file.
 
     Returns:
-        dict[str, str]: Relative path of each accepted group mapped to its reviewed fingerprint.
+        dict[str, Review]: The decision and reviewed fingerprint for each relative path.
 
     Raises:
-        ValueError: If a line is neither a comment nor a fingerprint followed by a path, or the
-            file is not UTF-8.
+        ValueError: For a duplicate path, malformed entry or file that is not UTF-8.
         OSError: If the file cannot be opened or read.
     """
     entries = {}
@@ -431,10 +475,16 @@ def read_accept_file(path: Path) -> dict[str, str]:
         match = _ACCEPT_ENTRY.match(line)
         if match is None:
             raise ValueError(
-                f"{path}, line {number}: expected '<fingerprint>  <path>' as written by "
-                f"check --write-flagged, got {line!r}"
+                f"{path}, line {number}: expected '<fingerprint>  <path>' with optional "
+                f"'keep-all ' prefix, got {line!r}"
             )
-        entries[match["path"].replace("\\", "/")] = match["fingerprint"]
+        relative = match["path"].replace("\\", "/")
+        if relative in entries:
+            raise ValueError(
+                f"{path}, line {number}: duplicate decision for {relative!r}. "
+                "Choose one entry, with or without keep-all."
+            )
+        entries[relative] = Review(match["fingerprint"], keep_all=bool(match["keep_all"]))
     return entries
 
 
@@ -465,10 +515,13 @@ def flagged_report(report: FolderReport) -> tuple[str, int, int]:
     lines = [
         FLAGGED_HEADER,
         f"# {_escape_line_ends(str(report.scan.root))}",
-        "# Every entry starts commented out. To accept a group you have reviewed, remove the",
-        '# "# " in front of its entry, then pass this file to `clean --accept`, which then',
-        "# keeps (max) for that group. An entry lapses if the group's files change.",
-        "# Careful with groups that have no plain file: they may be distinct documents.",
+        "# Every entry starts commented out. Review the files, then use clean --accept FILE.",
+        '# Remove "# " to keep only (max). A changed group loses this acceptance.',
+        "# Groups without a plain file may be distinct documents.",
+        '# To keep every file, replace "# " with "keep-all " so the entry reads',
+        "# keep-all <fingerprint>  <relative path>",
+        "# Leave the plain file in place and rename each copy, e.g. note (2).md to note - 2.md.",
+        "# Use one decision per group. An invalid keep-all entry blocks cleanup. Pause sync.",
         "# Rule 9 (unreadable, changed, empty, or nested copies, or two files for one copy",
         "# number) cannot be accepted. These groups have no entry to uncomment.",
         "# A group with a line separator in its relative path also has no entry.",

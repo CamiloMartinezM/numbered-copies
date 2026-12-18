@@ -10,6 +10,7 @@ Instructions for anyone, human or coding agent, who changes this repository.
 - `src/numbered_copies/copies.py`: copy-name parsing, groups, and file content.
 - `src/numbered_copies/rules.py`: the ten rules, group and folder reports, accept files and trusted copies.
 - `src/numbered_copies/fileops.py`: shared folder checks, regular-file reads and disk flushes.
+- `src/numbered_copies/keep_all.py`: check the names of documents kept separately after review.
 - `src/numbered_copies/cleanup.py`: cleanup plan, backups, manifest.
 - `src/numbered_copies/compare.py`: local vault comparison and recovery of reviewed notes.
 - `src/numbered_copies/cli.py`: the `scan`, `check`, `clean`, and `compare` commands (cyclopts and rich).
@@ -19,7 +20,7 @@ Instructions for anyone, human or coding agent, who changes this repository.
 ## Safety
 
 - `scan` and `check` are read-only and may run on any folder.
-- `clean --apply` moves older originals to the backup folder and renames kept copies. Run it only on throwaway folders, or on a real folder whose owner has approved that exact folder and those options. Moving a file out of a synced folder can delete the cloud copy.
+- `clean --apply` moves older originals to the backup folder and renames kept copies. For a reviewed `keep-all` group, it renames every numbered file in place. Run it only on throwaway folders, or on a real folder whose owner has approved that exact folder and those options. Moving a file out of a synced folder can delete the cloud copy.
 - `compare` is read-only by default. `compare --apply` moves the selected vault notes into the backup folder and installs their kept copies. Use the same approval precautions as for `clean --apply` and keep sync paused throughout recovery.
 - Tests build their folders in `tmp_path`; never point a test at a real folder.
 

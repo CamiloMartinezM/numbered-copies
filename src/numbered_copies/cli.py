@@ -26,7 +26,7 @@ from rich.prompt import Confirm
 from rich.table import Table
 from rich.text import Text
 
-from numbered_copies import __version__, fileops
+from numbered_copies import __version__, fileops, keep_all
 from numbered_copies.cleanup import (
     CleanupRefusedError,
     CleanupStoppedError,
@@ -59,6 +59,8 @@ from numbered_copies.rules import (
 if TYPE_CHECKING:
     from rich.console import JustifyMethod
 
+    from numbered_copies.rules import Review
+
 __all__ = ["app", "check", "clean", "compare", "main", "scan"]
 
 _console = Console(highlight=False)
@@ -89,6 +91,11 @@ _WORD = {
 _DIFF_LINES = 40
 # Most paths one list under the summary shows before it ends with "and N more".
 _PATH_LIST_LIMIT = 20
+_KEEP_ALL_RECOVERY = (
+    "Keep sync paused. For keep-all, check both names in the source folder for each "
+    "rename in manifest.json, even if journal.jsonl lacks the last change. Compare "
+    "with files/ before restoring anything."
+)
 
 _ExistingFolder = Annotated[
     Path, Parameter(validator=validators.Path(exists=True, file_okay=False, dir_okay=True))
@@ -155,9 +162,9 @@ def check(
         folder: Folder to check.
         exclude_dir: Folder name or glob pattern to skip with everything below it; repeat it
             for more.
-        accept: Accept file from --write-flagged with the entries of reviewed groups
-            uncommented; their red results for rules 2 to 7 count as yellow while their copies
-            are unchanged.
+        accept: Review file from --write-flagged. Uncomment entries to keep (max), or
+            use `keep-all <fingerprint>  <relative path>` for separate documents.
+            A stale or unsafe keep-all request blocks cleanup.
         trust_from: Independent local folder of intended versions. Accept content differences
             on a complete ladder when the same relative plain file matches the strictly
             newest kept copy by SHA-256.
@@ -184,6 +191,13 @@ def check(
     if outputs is None:
         return 2
     report = _check(root, exclude_dir, accepted, trust_from)
+    if report is None:
+        return 2
+    try:
+        keep_all.check_destinations(report.groups)
+    except OSError as error:
+        _console.print(Text(f"Cannot use keep-all: {error}"))
+        return 2
     _print_report(report, diff=diff, include_warned=False)
     if json_path is not None:
         try:
@@ -232,7 +246,7 @@ def clean(
     yes: bool = False,
     backup_dir: Path | None = None,
 ) -> int:
-    """Keep each group's highest-numbered copy under the plain name; a dry run unless --apply.
+    """Preview cleanup or apply it with --apply. By default keep the highest-numbered copy.
 
     If any folder could not be listed, a dry run shows a partial plan unless a flagged
     group blocks it. With --apply, an incomplete scan always stops cleanup before
@@ -257,8 +271,10 @@ def clean(
         folder: Folder to clean.
         exclude_dir: Folder name or glob pattern to skip with everything below it; repeat it
             for more.
-        accept: Accept file from --write-flagged with the entries of reviewed groups
-            uncommented; those groups are cleaned despite red results for rules 2 to 7.
+        accept: Review file from --write-flagged. Uncomment an entry to keep (max).
+            Use `keep-all <fingerprint>  <relative path>` to leave the plain file in
+            place and rename each numbered file, e.g. note (2).md to note - 2.md.
+            Pause sync. Stale decisions or unsafe names block keep-all cleanup.
         trust_from: Independent local folder of intended versions. Accept content differences
             on a complete ladder when the same relative plain file matches the strictly
             newest kept copy by SHA-256.
@@ -284,6 +300,8 @@ def clean(
     if accepted is None:
         return 2
     report = _check(root, exclude_dir, accepted, trust_from)
+    if report is None:
+        return 2
     _print_report(report, diff=False, include_warned=include_warned)
     incomplete = bool(report.scan.unreadable_dirs)
     if apply and incomplete:
@@ -329,6 +347,7 @@ def clean(
     if not yes and not _confirm(question):
         _console.print("Cancelled; nothing was changed.")
         return 1
+    has_keep_all = any(p.report.keep_all for p in planned)
     try:
         with Progress(console=_console, transient=True) as progress:
             task = progress.add_task("Cleaning", total=len(planned))
@@ -344,6 +363,8 @@ def clean(
     except CleanupStoppedError as error:
         _print_outcomes(error.outcomes, backup)
         _console.print(f"[bold red]Stopped:[/] {escape(str(error))}")
+        if has_keep_all:
+            _console.print(_KEEP_ALL_RECOVERY)
         return 3
     except KeyboardInterrupt as interrupt:
         # Caught here because cyclopts turns an interrupt into a bare exit 130, which would drop
@@ -352,12 +373,16 @@ def clean(
             "[bold red]Interrupted:[/] a group that was being cleaned may be half done. "
             f"Backups, originals and records: {escape(str(backup))}"
         )
+        if has_keep_all:
+            _console.print(_KEEP_ALL_RECOVERY)
         for note in getattr(interrupt, "__notes__", []):
             _console.print(escape(note))
         return 130
     _print_outcomes(outcomes, backup)
     statuses = {o.status for o in outcomes}
     if "stopped" in statuses:
+        if has_keep_all:
+            _console.print(_KEEP_ALL_RECOVERY)
         return 3
     if "skipped" in statuses:
         return 1
@@ -459,7 +484,7 @@ def _confirm(question: str) -> bool:
 
 def _check_inputs(
     folder: Path, accept: Path | None, trust_from: Path | None, backup_dir: Path | None = None
-) -> dict[str, str] | None:
+) -> dict[str, Review] | None:
     """Validate the independent tree and read any manual acceptances before scanning.
 
     Args:
@@ -469,7 +494,7 @@ def _check_inputs(
         backup_dir: User-specified backup path, if present.
 
     Returns:
-        dict[str, str] | None: Manual acceptances or None on refusal.
+        dict[str, Review] | None: Manual reviews or None on refusal.
     """
     if trust_from is not None:
         try:
@@ -652,8 +677,8 @@ def _write_report(
 
 
 def _check(
-    root: Path, exclude_dir: list[str] | None, accepted: dict[str, str], trust_from: Path | None
-) -> FolderReport:
+    root: Path, exclude_dir: list[str] | None, accepted: dict[str, Review], trust_from: Path | None
+) -> FolderReport | None:
     """Scan `root`, read every copy with a progress bar, and evaluate the rules.
 
     Accepted paths that match no group, accepted groups that fail rule 9 (which cannot be
@@ -662,21 +687,25 @@ def _check(
     Args:
         root: Absolute folder to check.
         exclude_dir: Folder-name patterns to skip.
-        accepted: Accepted groups, relative path mapped to the reviewed fingerprint.
+        accepted: Manual reviews by relative group path.
         trust_from: Optional independent local tree, separate from the scan.
 
     Returns:
-        FolderReport: The report.
+        FolderReport | None: The report, or None for an invalid keep-all request.
     """
     result = scan_folder(root, exclude_dirs=exclude_dir or ())
     with Progress(console=_console, transient=True) as progress:
         task = progress.add_task("Reading copies", total=len(result.groups))
-        report = check_folder(
-            result,
-            accepted=accepted,
-            opener=fileops.open_regular_file if trust_from else None,
-            on_group=lambda _report: progress.advance(task),
-        )
+        try:
+            report = check_folder(
+                result,
+                accepted=accepted,
+                opener=fileops.open_regular_file if trust_from else None,
+                on_group=lambda _report: progress.advance(task),
+            )
+        except ValueError as error:
+            _console.print(Text(f"Cannot use --accept: {error}"))
+            return None
     groups = {g.group.relative_to(root): g for g in report.groups}
     unknown = sorted(path for path in accepted if path not in groups)
     unacceptable = sorted(
@@ -838,12 +867,30 @@ def _print_report(report: FolderReport, *, diff: bool, include_warned: bool) -> 
         for group_report in flagged + warned:
             _print_diffs(group_report, root)
 
+    separate = [g for g in report.groups if g.keep_all]
+    for checked in separate:
+        name = checked.group.relative_to(root)
+        if needs_include_warned(checked) and not include_warned:
+            _console.print(Text(f"keep-all {name} (left alone without --include-warned)"))
+            continue
+        _console.print(Text(f"keep-all {name}"))
+        for copy in checked.group.copies.values():
+            source = copy.path.relative_to(root).as_posix()
+            target = copy.separate_path.relative_to(root).as_posix()
+            if copy.number:
+                _console.print(Text(f"  {source} -> {target}"))
+            else:
+                _console.print(Text(f"  {source} (unchanged)"))
+
     clear = len(report.groups) - len(flagged) - len(warned)
     counted = f"{len(flagged)} flagged, {len(warned)} warned, {clear} clear"
     if report.scan.unreadable_dirs:
         message = f"incomplete scan (rule 10). Cleanup is blocked. Found {counted}."
     elif report.verdict is Status.GREEN:
-        message = f"every rule passed; clean would keep (max) in all {clear} groups"
+        if separate:
+            message = f"every rule passed; clean honors {len(separate)} keep-all decision(s)"
+        else:
+            message = f"every rule passed; clean would keep (max) in all {clear} groups"
     elif report.verdict is Status.YELLOW:
         message = _yellow_message(report, f"{counted} groups", include_warned=include_warned)
     else:
@@ -911,13 +958,15 @@ def _group_table(title: str, reports: list[GroupReport], root: Path) -> Table:
             content = report.content_for(copy)
             text = content.text if content is not None else None
             chars = f", {len(text):,} chars" if text is not None else ""
-            copies.append(_copy_line(copy, group, extra=chars))
+            copies.append(_copy_line(copy, group, extra=chars, keep_all=report.keep_all))
         results = [
             f"{_MARK[r.status]} {r.rule}: {escape(r.detail)}"
             for r in report.results
             if r.status >= Status.YELLOW
         ]
-        name = escape(group.relative_to(root)) + (" [dim](accepted)[/]" if report.accepted else "")
+        name = escape(group.relative_to(root))
+        if report.accepted:
+            name += " [dim](keep-all)[/]" if report.keep_all else " [dim](accepted)[/]"
         table.add_row(name, "\n".join(copies), "\n".join(results))
     return table
 
@@ -961,9 +1010,16 @@ def _plan_summary(planned: list[PlannedGroup]) -> str:
     """Describe the same changes in the dry run and the confirmation question."""
     groups = len(planned)
     moves = sum(len(group.move) for group in planned)
+    separate = sum(len(p.rename) for p in planned if p.report.keep_all)
+    summary = f"For {groups} group{'s' if groups != 1 else ''}, back up every copy in files/"
+    if separate:
+        files = "file" if separate == 1 else "files"
+        summary += f" and rename {separate} numbered {files} in place (keep-all)"
+        if not moves:
+            return summary
+        summary += ". For the other groups"
     return (
-        f"For {groups} group{'s' if groups != 1 else ''}, back up every copy in files/, "
-        f"move {moves} older file{'s' if moves != 1 else ''} to originals/ "
+        f"{summary}, move {moves} older file{'s' if moves != 1 else ''} to originals/ "
         "and give each kept copy its plain name"
     )
 
@@ -1000,7 +1056,7 @@ def _print_plan(
     for plan in planned:
         table.add_row(
             escape(plan.report.group.relative_to(root)),
-            copy_label(plan.keep.number),
+            "keep-all" if plan.report.keep_all else copy_label(plan.report.group.max_number),
             ", ".join(copy_label(c.number) for c in plan.move),
         )
     _console.print(table)
@@ -1065,7 +1121,7 @@ def _report_json(report: FolderReport) -> dict[str, object]:
                 "verdict": g.verdict.name.lower(),
                 "accepted": g.accepted,
                 "acceptance": g.acceptance,
-                "kept": g.group.max_number,
+                "kept": None if g.keep_all else g.group.max_number,
                 "copies": [_copy_json(g, copy) for copy in g.group.all_copies],
                 "results": [
                     {"rule": r.rule, "status": r.status.name.lower(), "detail": r.detail}
@@ -1102,6 +1158,8 @@ def _copy_json(report: GroupReport, copy: CopyFile) -> dict[str, object]:
     }
     if copy.number in group.slot_collisions:
         data["collision"] = True
+    if report.keep_all:
+        data["target"] = copy.separate_path.name
     return data
 
 
@@ -1126,13 +1184,14 @@ def _newest_label(group: Group) -> str:
     )
 
 
-def _copy_line(copy: CopyFile, group: Group, *, extra: str = "") -> str:
+def _copy_line(copy: CopyFile, group: Group, *, extra: str = "", keep_all: bool = False) -> str:
     """Describe one copy on one line: label, size, modification time, and extras.
 
     Args:
         copy: The copy.
         group: The group, to distinguish a shared number from a unique kept copy.
         extra: Text appended after the time, such as a character count.
+        keep_all: Mark every file in a keep-all group as kept.
 
     Returns:
         str: Rich markup for the line.
@@ -1143,7 +1202,7 @@ def _copy_line(copy: CopyFile, group: Group, *, extra: str = "") -> str:
     line = f"{copy_label(copy.number)} {size}, {when}{extra}"
     if copy.number in group.slot_collisions:
         return f"{line}  {escape(copy.path.name)} (shared number)"
-    return f"[bold]{line}  <- kept[/]" if copy.number == group.max_number else line
+    return f"[bold]{line}  <- kept[/]" if keep_all or copy.number == group.max_number else line
 
 
 def main() -> None:

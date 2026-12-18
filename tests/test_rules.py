@@ -14,6 +14,7 @@ from numbered_copies.copies import FileContent, Group, read_content, scan_folder
 from numbered_copies.rules import (
     FolderReport,
     GroupReport,
+    Review,
     Status,
     check_folder,
     evaluate_group,
@@ -490,7 +491,7 @@ def test_group_that_changed_during_the_check_cannot_be_accepted(tmp_path: Path) 
     _ladder(tmp_path, "t.md", {0: ("one\n", 0), 1: ("one\ntwo\n", 10)})
     scan = scan_folder(tmp_path)
     _ladder(tmp_path, "t.md", {1: ("one\ntwo\nthree\n", 20)})
-    reviewed = {"t.md": fingerprint(check_folder(scan).groups[0].contents)}
+    reviewed = {"t.md": Review(fingerprint(check_folder(scan).groups[0].contents))}
 
     report = check_folder(scan, accepted=reviewed).groups[0]
 
@@ -717,7 +718,7 @@ def test_accept_file_round_trip(tmp_path: Path) -> None:
 
     bad = report.groups[1]
     assert bad.group.relative_to(tmp_path) == "sub/bad.md"
-    assert accepted == {"sub/bad.md": fingerprint(bad.contents)}
+    assert accepted == {"sub/bad.md": Review(fingerprint(bad.contents))}
     assert rechecked.verdict is Status.YELLOW
     assert next(g for g in rechecked.groups if g.group.plain_name == "bad.md").accepted
 
@@ -739,7 +740,7 @@ def test_write_flagged_writes_rule_9_groups_as_comments_only(tmp_path: Path) -> 
     assert "rule 9: (1) is empty" in text
     assert re.search(r"cannot be accepted.*e\.md", text)
     assert fingerprint(empty.contents) not in text
-    assert read_accept_file(flagged_file) == {"bad.md": fingerprint(bad.contents)}
+    assert read_accept_file(flagged_file) == {"bad.md": Review(fingerprint(bad.contents))}
 
 
 def test_a_line_end_in_a_file_name_cannot_smuggle_an_entry_into_the_flagged_file(
@@ -815,14 +816,14 @@ def test_write_flagged_writes_a_group_with_a_line_end_in_its_path_as_comments_on
     assert text.splitlines() == text.removesuffix("\n").split("\n")
     assert re.search(rf"cannot be accepted.*dir{re.escape(escape)}name/bad\.md", text)
     assert unedited == {}
-    assert read_accept_file(flagged_file) == {"bad.md": fingerprint(plain.contents)}
+    assert read_accept_file(flagged_file) == {"bad.md": Review(fingerprint(plain.contents))}
 
 
 def test_hand_written_entry_does_not_accept_a_group_that_fails_rule_9(tmp_path: Path) -> None:
     """An entry typed in for a group that fails rule 9 leaves it unaccepted, flagged, and named."""
     _ladder(tmp_path, "e.md", {0: ("", 0), 1: ("", 10)})
     first = check_folder(scan_folder(tmp_path))
-    entry = {"e.md": fingerprint(first.groups[0].contents)}
+    entry = {"e.md": Review(fingerprint(first.groups[0].contents))}
 
     rechecked = check_folder(scan_folder(tmp_path), accepted=entry)
 
@@ -846,7 +847,7 @@ def test_acceptance_is_tied_to_the_reviewed_copies(tmp_path: Path) -> None:
     """A group that changed after review (here a new copy) is no longer accepted."""
     _ladder(tmp_path, "a.md", {0: ("longer text", 0), 1: ("short", 10)})
     report = check_folder(scan_folder(tmp_path))
-    accepted = {"a.md": fingerprint(report.groups[0].contents)}
+    accepted = {"a.md": Review(fingerprint(report.groups[0].contents))}
     _ladder(tmp_path, "a.md", {2: ("x", 20)})
 
     rechecked = check_folder(scan_folder(tmp_path), accepted=accepted)
@@ -876,10 +877,10 @@ def test_accept_file_keeps_paths_exactly_as_written(tmp_path: Path) -> None:
     )
 
     assert read_accept_file(accept_file) == {
-        "docs/ends with space.md ": fp,
-        " lead.md": fp,
-        "docs/a.md": fp,
-        "sub/b.md": fp,
+        "docs/ends with space.md ": Review(fp),
+        " lead.md": Review(fp),
+        "docs/a.md": Review(fp),
+        "sub/b.md": Review(fp),
     }
 
 
@@ -889,10 +890,23 @@ def test_bare_terminal_cr_belongs_to_the_accepted_path(tmp_path: Path) -> None:
     accept_file = tmp_path / "accept.txt"
     accept_file.write_bytes(f"# comment\r\n{fp}  x.md\r".encode())
     entries = read_accept_file(accept_file)
-    assert entries == {"x.md\r": fp}
+    assert entries == {"x.md\r": Review(fp)}
     report = check_folder(scan_folder(tmp_path), accepted=entries)
     assert report.verdict is Status.RED
     assert not report.groups[0].accepted
+
+
+@posix_only
+def test_keep_all_cannot_be_redirected_by_a_literal_backslash(tmp_path: Path) -> None:
+    """Two equal fingerprints cannot make a reviewed literal name select a different group."""
+    _ladder(tmp_path, r"sub\a.md", FLAGGED)
+    _ladder(tmp_path / "sub", "a.md", FLAGGED)
+    scan = scan_folder(tmp_path)
+    review = tmp_path / "review.txt"
+    fp = fingerprint(check_folder(scan).groups[0].contents)
+    review.write_text(f"keep-all {fp}  sub\\a.md\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="keep-all"):
+        check_folder(scan, accepted=read_accept_file(review))
 
 
 def test_accept_file_reads_windows_line_ends(tmp_path: Path) -> None:
@@ -901,7 +915,7 @@ def test_accept_file_reads_windows_line_ends(tmp_path: Path) -> None:
     accept_file = tmp_path / "accept.txt"
     accept_file.write_bytes(f"# comment\r\n\r\n{fp}  docs/a.md\r\n{fp}  b.md \r\n".encode())
 
-    assert read_accept_file(accept_file) == {"docs/a.md": fp, "b.md ": fp}
+    assert read_accept_file(accept_file) == {"docs/a.md": Review(fp), "b.md ": Review(fp)}
 
 
 def test_accept_file_lines_end_only_at_a_line_feed(tmp_path: Path) -> None:
@@ -913,7 +927,7 @@ def test_accept_file_lines_end_only_at_a_line_feed(tmp_path: Path) -> None:
         f"# note{other_line_ends}{fp}  x.md\n{fp}  y.md\n# {other_line_ends}\n".encode()
     )
 
-    assert read_accept_file(accept_file) == {"y.md": fp}
+    assert read_accept_file(accept_file) == {"y.md": Review(fp)}
 
 
 @pytest.mark.parametrize(

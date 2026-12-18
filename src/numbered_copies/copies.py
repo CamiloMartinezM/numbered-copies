@@ -49,8 +49,9 @@ _COPY_STEM = re.compile(r"^(?P<stem>.+) \((?P<number>[1-9][0-9]*)\)$")
 # A name with " (N)" before one of the compound extensions browsers write it before, as in
 # "archive (1).tar.gz". Only these extensions count, so "v1.2 (1).txt" and "report (1).final.pdf"
 # are read as before.
+_ARCHIVE_SUFFIX = r"\.tar\.(?:gz|bz2|xz|zst)$"
 _COMPOUND_COPY = re.compile(
-    r"^(?P<stem>.+) \((?P<number>[1-9][0-9]*)\)(?P<extension>\.tar\.(?:gz|bz2|xz|zst))$",
+    rf"^(?P<stem>.+) \((?P<number>[1-9][0-9]*)\)(?P<extension>{_ARCHIVE_SUFFIX})",
     re.IGNORECASE,
 )
 
@@ -80,6 +81,19 @@ class CopyFile:
     number: int
     size: int | None
     mtime_ns: int | None
+
+    @property
+    def separate_path(self) -> Path:
+        """Return the keep-all name, preserving this copy's spelling and extension."""
+        if self.number == 0:
+            return self.path
+        parsed = parse_copy_name(self.path.name)
+        assert parsed is not None
+        plain, number = parsed
+        # Both archive.tar (1).gz and archive (1).tar.gz keep the full archive suffix.
+        archive = re.search(_ARCHIVE_SUFFIX, plain, re.IGNORECASE)
+        suffix = archive[0] if archive and archive.start() else PurePath(plain).suffix
+        return self.path.with_name(f"{plain.removesuffix(suffix)} - {number}{suffix}")
 
 
 @dataclass(frozen=True)
