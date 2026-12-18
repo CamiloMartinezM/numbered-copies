@@ -2259,12 +2259,12 @@ def test_folder_flush_ignores_only_unsupported_operations(
 ) -> None:
     """A disk failure propagates even on a volume that refuses directory flushes differently."""
 
-    def fail(_path: Path) -> None:
-        """Simulate a directory flush that failed."""
+    def fail(_path: Path, _flags: int) -> int:
+        """Simulate a volume that refuses to open the directory for flushing."""
         raise OSError(error, os.strerror(error))
 
-    monkeypatch.setattr(fileops, "fsync_file", fail)
     with monkeypatch.context() as posix:
+        posix.setattr(os, "open", fail)
         posix.setattr(os, "name", "posix")
         if error == errno.EIO:
             with pytest.raises(OSError, match=os.strerror(error)):
@@ -2370,21 +2370,23 @@ def test_a_backup_that_the_flush_damages_skips_its_group_before_any_move(
     """The backups are verified after they are flushed, so a flush cannot change one unnoticed."""
     paths = _ladder(root, "a.md", _growing(3))
     planned, _ = plan_cleanup(_check(root), skip_flagged=False)
-    real_flush = fileops.fsync_file
+    backup = tmp_path / "backup"
+    snapshot = backup / "files" / "a.md"
+    real_flush = os.fsync
 
-    def flush_and_cut_short(path: Path) -> None:
-        """Flush for real, then cut the file short, as a flush in text mode would.
+    def flush_and_cut_short(descriptor: int) -> None:
+        """Flush for real, then truncate only the plain file's snapshot.
 
         Args:
-            path: A backup file or a directory containing a newly created entry.
+            descriptor: The open file or directory being flushed.
         """
-        real_flush(path)
-        if path.is_file():
-            path.write_bytes(path.read_bytes()[:-1])
+        real_flush(descriptor)
+        if snapshot.exists() and os.path.samestat(snapshot.stat(), os.fstat(descriptor)):
+            os.ftruncate(descriptor, 0)
 
-    monkeypatch.setattr(fileops, "fsync_file", flush_and_cut_short)
+    monkeypatch.setattr(os, "fsync", flush_and_cut_short)
 
-    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
 
     assert outcome.status == "skipped"
     assert "differs; nothing moved" in outcome.detail

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `merge-folders` previews moving one numbered folder into its existing plain sibling. Applying requires an external `--backup-dir` for snapshots of both trees and a recovery manifest. Same-name files stay separate as numbered copies for review with `check`. The numbered-folder warning points to the preview. Windows can now flush snapshots of read-only files that stay in place (#57).
+
 - Review files now support `keep-all <fingerprint>  <relative path>` for distinct documents. Cleanup leaves the plain file in place, previews each new name, backs up every version and renames numbered files locally without replacement. Stale or unsafe requests and conflicting decisions block cleanup. The JSON report, manifest and journal describe the decisions and renames (#55).
 
 - Rule 8 now warns about differing binary or oversized copies even when size and time favor the kept copy. `check` and `clean` can accept content differences with `--trust-from FOLDER` when an independent local file matches the strictly newest kept copy. The JSON report and cleanup plan distinguish manual reviews from automatic matches and record the evidence path and SHA-256. Cleanup verifies the evidence again after backup (#54).

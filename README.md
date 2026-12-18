@@ -16,6 +16,7 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#usage">Usage</a> ·
+  <a href="#merging-a-numbered-folder">Merge a folder</a> ·
   <a href="#comparing-a-vault-with-a-mirror">Compare a vault</a> ·
   <a href="#rules">Rules</a> ·
   <a href="#using-a-trusted-local-copy">Trusted copies</a> ·
@@ -92,7 +93,7 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 
 For `scan`, `check` and `clean`, `--exclude-dir NAME` (repeatable, glob patterns such as `.git` or `.*`) skips folders with everything below them. Symlinked folders and Windows junctions are never followed.
 
-These three commands collect files and folders in one walk. The summary names numbered folders such as `Projects (1)` and folders that could not be listed. It shows up to 20 relative paths of each kind, followed by "and N more" for longer lists. `check --json` keeps the full lists in `numbered_dirs` and `unreadable_dirs`, with absolute paths as walked. Numbered folders are never renamed or merged.
+These three commands collect files and folders in one walk. The summary names numbered folders such as `Projects (1)` and folders that could not be listed. It shows up to 20 relative paths of each kind, followed by "and N more" for longer lists. `check --json` keeps the full lists in `numbered_dirs` and `unreadable_dirs`, with absolute paths as walked. These commands leave the folders themselves in place.
 
 `scan` exits 1 if it could not list a folder, because groups may be missing, and 0 otherwise. Numbered folders alone leave it at 0. An incomplete scan makes rule 10 yellow, so `check` exits 1 unless a red result or another error makes it exit 2.
 
@@ -101,6 +102,31 @@ If multiple files share a copy number, `scan` and `check` list each file and mar
 Before scanning, `check` validates both report paths. Their parent folders must exist. Use different files for `--json`, `--write-flagged` and `--accept`, even when multiple names refer to the same file. Each destination must be new, empty or an earlier report of the same kind. A flagged report is reusable only while all entries remain commented out. Save your review under a separate name before requesting another report.
 
 An invalid path or an unreadable accept file exits with code 2 before scanning. A write failure after the verdict also exits with code 2. The command identifies the affected option, path and reason. When both reports are requested, JSON is written first. A failed write stops the command and any completed report remains available.
+
+## Merging a numbered folder
+
+When `D.v1` and `D.v1 (1)` contain different documents, use `merge-folders` to bring them together for review. **Make both trees available locally, close editors and pause sync through recovery.** Moving files can cause cloud deletions when sync resumes. This command works only on local paths and cannot guarantee what a cloud service or vault sync client will do.
+
+```sh
+# Preview all moves and folder changes without writing
+numbered-copies merge-folders "D.v1 (1)"
+
+# After reviewing the plan, use a fresh backup folder on the same filesystem
+numbered-copies merge-folders "D.v1 (1)" --apply --backup-dir ../merge-backup
+
+# Inspect the resulting groups separately
+numbered-copies check "D.v1" --diff
+```
+
+Select one numbered folder by its exact name. Its plain sibling must already exist. The command combines matching subfolders recursively, preserves empty folders and leaves every existing destination file in place. Unique files keep their names. If both folders contain `notes.md`, the incoming file gets the first free copy number, even for identical bytes. If either tree already has `notes (1).md`, the new name starts at `notes (2).md`. **The number says nothing about which version to keep.** Review the files before running any cleanup.
+
+An incomplete listing, unreadable file, link, junction, special file, file/folder conflict or ambiguous name blocks the merge. Resolve conflicting spellings, collisions between already numbered files, duplicate copy numbers and nested groups manually. The backup folder must be empty or missing, outside both trees and on the same filesystem. Allow space for both trees. Applying asks for confirmation unless you pass `--yes`.
+
+Before any move, the command writes `manifest.json`, saves verified snapshots under `files/D.v1/` and `files/D.v1 (1)/`, and checks the plan again. Each move is atomic and refuses to replace an occupied name. The whole merge can stop partway through. Only empty source folders are removed.
+
+**If a merge stops**, keep sync paused. The manifest lists planned changes. Inspect both `path` and `to` for every file and compare their SHA-256 hashes with `sha256` and the snapshot at `backup`. Preserve late edits separately. To undo a move, recreate missing source folders from `remove` in reverse order and restore verified files only to vacant paths. Check the folders in `create` before removing any empty ones. There is no automatic rollback.
+
+`merge-folders` exits 0 for preview or success, 1 for cancellation, 2 for refusal, 3 for a stopped merge and 130 for Ctrl+C.
 
 ## Comparing a vault with a mirror
 
@@ -163,7 +189,7 @@ A group is **clear** with no yellow or red result, **warned** with yellow but no
 | 7 | The newest copy is the largest | red; when copies with different content share the newest time, red if every one of them is smaller than the largest copy, yellow otherwise |
 | 8 | No missing lines or differing binary or oversized content | yellow |
 | 9 | Safe to act on: every copy readable and unchanged during the check, `(max)` not empty, no nested copies (`a (1) (1).md`, or `a (2) (1).md` next to `a.md` even without `a (2).md`), no two files for one copy number (`a (1).md` and `A (1).md` on a case-sensitive file system) | red, never acceptable |
-| 10 | Every folder was listed and none is named like a numbered copy | yellow (numbered folders are reported and never renamed or merged, and each group inside one is warned) |
+| 10 | Every folder was listed and none is named like a numbered copy | yellow (`clean` leaves numbered folders in place and each group inside one is warned) |
 
 Rules 4 and 5 count Unicode code points in UTF-8 text up to 64 MiB. A NUL byte or invalid UTF-8 makes a file binary. A change between text and binary in either direction is red. Empty and oversized copies are left out of the character counts.
 

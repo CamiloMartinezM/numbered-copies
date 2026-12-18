@@ -90,7 +90,7 @@
     {
       "rule": 10,
       "status": "yellow",
-      "detail": "1 numbered folder, never renamed or merged"
+      "detail": "1 numbered folder left in place by clean"
     }
   ],
   "numbered_dirs": [
