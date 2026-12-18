@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Literal
 
-from numbered_copies.files import find_dirs, find_files
+from numbered_copies.files import walk_tree
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -293,42 +293,34 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
         """
         unreadable.add(Path(error.filename) if error.filename else root)
 
-    files = find_files(
-        root,
-        name_patterns="*",
-        followlinks=False,
-        as_path=True,
-        resolve=False,
-        exclude_dirs=exclude_dirs,
-        onerror=note_unreadable,
-    )
-    dirs = find_dirs(
-        root,
-        followlinks=False,
-        resolve=False,
-        exclude_dirs=exclude_dirs,
-        onerror=note_unreadable,
-    )
-
-    names_by_folder: dict[Path, set[str]] = defaultdict(set)
-    for file in files:
-        names_by_folder[file.parent].add(file.name)
-
+    files_scanned = 0
     groups: list[Group] = []
     lone_files: list[Path] = []
-    for folder, names in names_by_folder.items():
-        folder_groups, folder_lone_files = _groups_in_folder(folder, names)
+    numbered_dirs: list[Path] = []
+    walk = walk_tree(
+        root,
+        depth=None,
+        case_sensitive=False,
+        followlinks=False,
+        exclude_dirs=exclude_dirs,
+        onerror=note_unreadable,
+    )
+    for dirpath, dirnames, filenames in walk:
+        folder = Path(dirpath)
+        # A numbered folder is visible from its parent even if we cannot list it.
+        numbered_dirs.extend(folder / name for name in dirnames if is_numbered_folder_name(name))
+        files_scanned += len(filenames)
+        folder_groups, folder_lone_files = _groups_in_folder(folder, set(filenames))
         groups += folder_groups
         lone_files += folder_lone_files
 
     groups.sort(key=lambda group: group.relative_to(root))
     lone_files.sort(key=lambda path: path.relative_to(root).as_posix())
-    numbered_dirs = [d for d in dirs if is_numbered_folder_name(d.name)]
     return ScanResult(
         root=root,
-        files_scanned=len(files),
+        files_scanned=files_scanned,
         groups=groups,
-        numbered_dirs=numbered_dirs,
+        numbered_dirs=sorted(numbered_dirs),
         unreadable_dirs=sorted(unreadable),
         lone_files=lone_files,
     )

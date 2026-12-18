@@ -235,7 +235,11 @@ def test_unlistable_folders_are_named_and_make_scan_exit_1(
 
     assert _run(command, root) == 1
 
-    assert _section(capsys.readouterr().out, "Folders that could not be listed (1)") == ["locked"]
+    out = capsys.readouterr().out
+    assert _section(out, "Folders that could not be listed (1)") == ["locked"]
+    if command == "check":
+        assert "incomplete scan" in _verdict(out)
+        assert "clean acts on" not in _verdict(out)
 
 
 @pytest.mark.parametrize("command", ["scan", "check"])
@@ -864,6 +868,104 @@ def test_clean_dry_run_changes_nothing(root: Path, capsys: pytest.CaptureFixture
 
     assert all(p.exists() for p in paths)
     assert "Dry run" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("options", [(), ("--yes", "--skip-flagged", "--include-warned")])
+def test_clean_refuses_an_incomplete_scan_before_confirmation(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+    options: tuple[str, ...],
+) -> None:
+    """A missed sibling folder blocks cleanup before any prompt or change.
+
+    Args:
+        root: Scanned folder.
+        tmp_path: Parent of the proposed backup folder.
+        monkeypatch: Simulates the listing error and records confirmation prompts.
+        capsys: Captures the refusal and the name of the unreadable folder.
+        wide_console: Keeps the folder heading on one line.
+        options: Run with the defaults or bypass confirmation and include warned groups.
+    """
+    plain, copy = _ladder(root / "ok", "a.md", ["a\n", "a\nb\n"])
+    (root / "locked").mkdir()
+    _make_unlistable(monkeypatch, root / "locked")
+    questions = _record_confirmations(monkeypatch, answer=True)
+    backup = tmp_path / "backup"
+
+    code = _run("clean", root, "--apply", "--backup-dir", backup, *options)
+
+    assert code == 2
+    assert not questions
+    assert not backup.exists()
+    assert plain.read_bytes() == b"a\n"
+    assert copy.read_bytes() == b"a\nb\n"
+    out = capsys.readouterr().out
+    assert "Not cleaning:" in out
+    assert "incomplete scan" in out
+    assert _section(out, "Folders that could not be listed (1)") == ["locked"]
+
+
+def test_clean_incomplete_scan_with_no_groups(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unlistable root cannot establish that there is nothing to clean."""
+    _make_unlistable(monkeypatch, root)
+    backup = tmp_path / "backup"
+
+    assert _run("clean", root) == 1
+    assert _run("clean", root, "--apply", "--yes", "--backup-dir", backup) == 2
+
+    assert not backup.exists()
+    assert "Nothing to clean." not in capsys.readouterr().out
+
+
+def test_clean_dry_run_shows_a_partial_plan_unless_flagged_groups_block_it(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+) -> None:
+    """A red group still stops a dry run, and leaving it out still leaves an incomplete scan."""
+    _ladder(root, "clear.md", ["a\n", "a\nb\n"])
+    _ladder(root, "red.md", ["longer text", "short"])
+    _ladder(root, "warned.md", ["a\nb\n", "a\nc\nd\n"])
+    (root / "locked").mkdir()
+    _make_unlistable(monkeypatch, root / "locked")
+
+    assert _run("check", root) == 2
+    assert "incomplete scan" in _verdict(capsys.readouterr().out)
+    assert _run("clean", root) == 2
+    assert "Not cleaning:" in capsys.readouterr().out
+    assert _run("clean", root, "--skip-flagged") == 1
+
+    out = capsys.readouterr().out
+    assert _section(out, "Folders that could not be listed (1)") == ["locked"]
+    assert "incomplete scan" in out
+    assert "Partial plan" in out
+    assert "clear.md" in out
+    assert "Add --apply" not in out
+    assert "--include-warned" not in out
+
+
+def test_clean_can_apply_when_the_unlistable_folder_is_excluded(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An intentional exclusion leaves the scan complete."""
+    plain, copy = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    (root / "locked").mkdir()
+    _make_unlistable(monkeypatch, root / "locked")
+    backup = tmp_path / "backup"
+
+    code = _run(
+        "clean", root, "--exclude-dir", "locked", "--apply", "--yes", "--backup-dir", backup
+    )
+
+    assert code == 0
+    assert plain.read_bytes() == b"a\nb\n"
+    assert not copy.exists()
 
 
 def test_clean_leaves_warned_groups_unless_included(root: Path, tmp_path: Path) -> None:

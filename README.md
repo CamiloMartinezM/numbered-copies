@@ -89,7 +89,9 @@ Replace `~/Sync` with your folder; on Windows, for example, `"D:\Sync\Documents"
 
 `--exclude-dir NAME` (repeatable, glob patterns such as `.git` or `.*`) skips folders with everything below them. Symlinked folders and Windows junctions are never followed.
 
-`scan` and `check` name two kinds of folder under the summary, relative to the scanned folder, up to 20 of each followed by "and N more" (`check --json` keeps the full lists, as `numbered_dirs`, `unreadable_dirs` and `lone_files`, all with absolute paths as walked): numbered folders such as `Projects (1)`, which are never renamed or merged (the groups inside them are cleaned only with `--include-warned`), and folders that could not be listed, whose files are missing from the result. Exit codes of `scan`: 0, or 1 when a folder could not be listed, because groups may then be missing from its list; numbered folders alone leave it at 0.
+Each command collects files and folders in one walk. The summary names numbered folders such as `Projects (1)` and folders that could not be listed. It shows up to 20 relative paths of each kind, followed by "and N more" for longer lists. `check --json` keeps the full lists in `numbered_dirs` and `unreadable_dirs`, with absolute paths as walked. Numbered folders are never renamed or merged.
+
+`scan` exits 1 if it could not list a folder, because groups may be missing, and 0 otherwise. Numbered folders alone leave it at 0. An incomplete scan makes rule 10 yellow, so `check` exits 1 unless a red result or another error makes it exit 2.
 
 If multiple files share a copy number, `scan` and `check` list each file and mark the shared number. The JSON report marks every affected file with `"collision": true`. Only the first name in sorted order for each number is read. The other files have sizes and times, with `null` for content fields. Rule 9 keeps the group flagged and prevents cleanup.
 
@@ -135,7 +137,7 @@ A folder counts as numbered if its whole name ends in ` (N)` for a positive numb
 
 Rule 10 also gives each group inside a numbered folder below the scanned folder, at any depth, a yellow result that names that folder, so `clean` leaves such a group alone unless you pass `--include-warned`, even when you accepted it: an acceptance covers a group's red results, not the folder it lies in. The scanned folder itself does not count, even if its name looks numbered. Rule 10's counts add the folder's own result to one result for each such group.
 
-The verdict is red when any group is flagged, yellow when a group is warned or rule 1 or 10 fails, and green otherwise. A yellow verdict line suggests `--include-warned` only when warned groups exist that the cleanup would leave out; when only rule 1 or 10 is yellow, it says the warning is about the folder and names the rule.
+The verdict is red when any group is flagged, yellow when a group is warned or rule 1 or 10 fails, and green otherwise. An incomplete scan blocks cleanup regardless of the verdict. After a complete scan, a yellow verdict suggests `--include-warned` only when warned groups exist that cleanup would leave out. When only rule 1 or 10 is yellow, it names the folder rule.
 
 ## Reviewing flagged groups
 
@@ -148,6 +150,8 @@ A red result means "look before deleting". To clean a flagged group after you ha
 The kept copy is always `(max)`; to keep a different copy, handle that group by hand.
 
 ## Cleanup
+
+If even one folder could not be listed, `clean` shows a partial plan and exits 1 unless a flagged group blocks the plan (exit 2). **`clean --apply` refuses an incomplete scan with exit 2** before confirmation, backup or file changes, even with no groups to clean. The options `--yes`, `--skip-flagged` and `--include-warned` cannot override this check. Check access to the named folders and run the command again. Folders deliberately skipped with `--exclude-dir` are outside the scan.
 
 `clean` changes nothing without `--apply`, refuses while any group is flagged (unless accepted, or left out with `--skip-flagged`), and asks for confirmation unless `--yes` (end of input at the question counts as "no": it prints "Cancelled; nothing was changed." and exits 1). It cleans clear and accepted groups; warned groups, and accepted groups inside numbered folders, only with `--include-warned`. For each group it:
 
@@ -165,7 +169,13 @@ What "can be deleted and renamed" means depends on the system, and the group is 
 - Windows: none of the files the group will delete or rename, the kept copy included, is read-only, and every one of them can be opened with delete access, which fails for a file that another program holds open without sharing delete access. The tool probes this through the Windows API (`ctypes`); a file that another program opens after the check can still make its deletion fail, which skips the group when nothing was deleted yet and stops the run otherwise.
 - Linux and macOS: the group's folder has write and search permission. The permissions of the files themselves do not matter, so a read-only file in a writable folder is cleaned and a writable file in a read-only folder is not.
 
-Exit codes of `clean`: 0 done or dry run, 1 cancelled or a group skipped, 2 refused (a flagged group, an accept file that cannot be used, or a backup folder that cannot be used), 3 stopped part-way (also when the manifest or the journal could not be written after a group was started), 130 interrupted with Ctrl+C.
+| `clean` exit code | Meaning |
+|---|---|
+| 0 | Cleanup finished or a dry run completed with a full scan |
+| 1 | Partial dry run, cancellation or a skipped group |
+| 2 | Refused because of an incomplete scan with `--apply`, a flagged group, an unusable accept file or an unusable backup folder |
+| 3 | Stopped part-way, including a manifest or journal write failure after a group started |
+| 130 | Interrupted with Ctrl+C |
 
 ### What is recorded when
 

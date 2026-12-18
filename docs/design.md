@@ -79,6 +79,8 @@ A red group needs a person to look at it. `check --write-flagged FILE` lists the
 
 ## Cleanup
 
+If even one folder could not be listed, the scan may have missed groups. Rule 10 stays yellow and the verdict explains that cleanup is blocked. A dry run shows the partial plan and exits 1 unless a flagged group already prevents planning (exit 2). `clean --apply` checks the list of unreadable folders before planning and exits 2 if the list has any entries, even if there are no groups. This prevents confirmation, backups and changes to other groups. Neither accepting nor skipping groups can make a scan complete.
+
 `clean` runs the same check, prints the plan, and changes nothing without `--apply`. It cleans clear and accepted groups by default; warned groups need `--include-warned`, because a warning should be acknowledged, and so does an accepted group inside a numbered folder, because an acceptance covers a group's red results and not where the group lies. One function, `needs_include_warned`, decides this for both the plan and the yellow verdict line. A folder warning (rule 1 or 10) is no group to include, so the yellow verdict line suggests the option only when warned groups exist that the cleanup would leave out, and otherwise says the warning is about the folder. A flagged group stops the whole cleanup unless `--skip-flagged` leaves flagged groups out. When standard input is closed or empty, the confirmation question gets the answer "no" rather than a crash, so a script that forgets `--yes` changes nothing.
 
 For each group:
@@ -116,7 +118,9 @@ Deleting from the highest number down matters in synced folders. Desktop sync cl
 
 ## Walking the folder
 
-The walk never follows symlinks or Windows junctions, which Python's `os.walk` enters even when told not to follow links, and it uses paths exactly as walked rather than resolved. Both keep every deletion inside the scanned folder. Folders that cannot be listed are reported through rule 10 instead of silently missing from the report.
+The scan collects file names and subfolder names from the same directory listing. Separate walks could report a newly created folder without scanning its files. The scan records numbered folders from their parent's listing, so a numbered folder can also appear among the folders that could not be listed.
+
+The walk uses paths as given and prunes excluded folders, symlinked folders and Windows junctions before recording subfolder names or descending. Python's `os.walk` alone can still enter junctions with `followlinks=False`. Skipped subtrees are outside the scan and do not count as listing errors.
 
 ## Implementation
 
