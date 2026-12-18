@@ -1,5 +1,6 @@
 """Exercise comparison and recovery through the public command on disposable trees."""
 
+import ctypes
 import hashlib
 import io
 import json
@@ -10,7 +11,7 @@ from typing import BinaryIO
 
 import pytest
 
-from numbered_copies import cleanup, fileops
+from numbered_copies import cleanup, compare, fileops
 from numbered_copies.cli import app
 from tests.helpers import before_first_call, deny_path, make_folder_link
 
@@ -166,6 +167,78 @@ def test_both_roots_and_backup_must_be_separate_unlinked_folders(
     assert _compare(vault, backup) == 2
     assert not (mirror / "save").exists()
     assert not (vault / "save").exists()
+
+
+@pytest.mark.parametrize("side", [0, 1], ids=["vault", "mirror"])
+@pytest.mark.parametrize("child", ["", "Notes"], ids=["root", "ancestor"])
+@pytest.mark.parametrize("short_name", [False, True], ids=["literal", "short"])
+def test_compare_refuses_trash_before_offering_or_restoring_notes(
+    trees: tuple[Path, Path, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    side: int,
+    child: str,
+    *,
+    short_name: bool,
+) -> None:
+    """Neither spelling of a trash folder can make a note eligible for restore."""
+    vault, mirror, backup = trees
+    trash = tmp_path / ".trash"
+    target = trash / child
+    target.parent.mkdir(exist_ok=True)
+    roots = [vault, mirror]
+    roots[side].rename(target)
+    before = _contents(tmp_path)
+    roots[side] = _short_path(trash) / child if short_name else target
+    vault, mirror = roots
+
+    report = _compare(vault, mirror)
+    preview = _compare(vault, mirror, "--restore", "Note.md")
+    apply = _apply(vault, mirror, backup)
+    assert (report, preview, apply) == (2, 2, 2)
+    out = capsys.readouterr().out
+    assert "outside .trash" in out
+    assert "possible revert" not in out
+    assert not backup.exists()
+    assert _contents(tmp_path) == before
+
+
+@pytest.mark.parametrize("short_name", [False, True], ids=["literal", "short"])
+def test_restore_rechecks_trash_before_backup(
+    trees: tuple[Path, Path, Path], *, short_name: bool
+) -> None:
+    """Resolving a parent step must not erase a protected component after review."""
+    vault, mirror, backup = trees
+    trash = mirror / ".Trash"
+    trash.mkdir()
+    through_trash = (_short_path(trash) if short_name else trash) / ".."
+    before = _contents(vault), _contents(mirror)
+    findings = compare.compare_folders(vault, mirror)
+    plan = compare.plan_restore(findings, ["Note.md"], vault, mirror, None)
+
+    assert _compare(vault, through_trash) == 2
+    with pytest.raises(ValueError, match=r"outside \.trash"):
+        compare.plan_restore(findings, ["Note.md"], vault, through_trash, None)
+    with pytest.raises(ValueError, match=r"outside \.trash"):
+        compare.apply_restore(plan, vault, through_trash, backup)
+    assert not backup.exists()
+    assert (_contents(vault), _contents(mirror)) == before
+
+
+def test_short_name_of_live_folder_allows_restore(trees: tuple[Path, Path, Path]) -> None:
+    """An ordinary live folder stays eligible through its real short name."""
+    vault, mirror, backup = trees
+    live = vault.rename(vault.with_name("Live notes"))
+    alias = _short_path(live)
+    before = _contents(live), _contents(mirror)
+    assert _compare(alias, mirror) == 0
+    assert _compare(alias, mirror, "--restore", "Note.md") == 0
+    assert (_contents(live), _contents(mirror)) == before
+    assert not backup.exists()
+    assert _apply(alias, mirror, backup) == 0
+    assert _contents(live) == {"Note.md": b"old and new"}
+    assert _contents(backup / "originals") == {"Note.md": b"old"}
+    assert _contents(mirror) == before[1]
 
 
 @pytest.mark.parametrize("other", ["vault note", "mirror group", "mirror singleton"])
@@ -388,6 +461,33 @@ def test_stop_after_move_with_recovery_record_and_guidance(
         assert note.read_bytes() == b"keep me"
     else:
         assert not note.exists()
+
+
+def _short_path(folder: Path) -> Path:
+    """Use the short name Windows assigned, skipping volumes without one.
+
+    Args:
+        folder: Existing temporary directory.
+
+    Returns:
+        Path: The same directory with only its final component shortened.
+
+    Raises:
+        OSError: If Windows cannot look up the short path.
+    """
+    if sys.platform != "win32":
+        pytest.skip("NTFS short names require Windows")
+    short = ctypes.create_unicode_buffer(32768)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    length = kernel32.GetShortPathNameW(str(folder), short, len(short))
+    if not length:
+        raise ctypes.WinError(ctypes.get_last_error())
+    assert length < len(short)
+    alias = folder.with_name(Path(short.value).name)
+    if alias == folder:
+        pytest.skip("No NTFS short name on this volume")
+    assert alias.samefile(folder)
+    return alias
 
 
 def _write(path: Path, data: bytes, seconds: int) -> None:
