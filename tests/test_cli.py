@@ -807,6 +807,27 @@ def test_check_json_preserves_a_lone_surrogate_and_readable_unicode(
     assert json.loads(text)["lone_files"] == [str(lone)]
 
 
+def test_check_writes_json_before_refusing_an_unencodable_review(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A path escaped in JSON must not be written as a different path in the review."""
+    folder = root / "café-\udcff"
+    try:
+        folder.mkdir()
+    except OSError as error:
+        pytest.skip(f"this file system cannot store the test name: {error}")
+    console = io.StringIO()
+    monkeypatch.setattr(cli, "_console", Console(file=console, width=400))
+    report, review = tmp_path / "report.json", tmp_path / "review.txt"
+
+    assert _run("check", folder, "--write-flagged", review, "--json", report) == 2
+
+    assert json.loads(report.read_bytes())["folder"] == str(folder)
+    assert not review.exists()
+    output = console.getvalue()
+    assert output.index("Report written to") < output.index("Cannot write --write-flagged:")
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX byte names")
 def test_check_json_round_trips_non_utf8_filenames(root: Path, tmp_path: Path) -> None:
     """The lone path, relative group path and copy names recover their original bytes."""
