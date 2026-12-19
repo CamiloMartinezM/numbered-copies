@@ -64,7 +64,8 @@ def sync_plans(text: str) -> list[Plan]:
         text: A complete Export Sync Plans Markdown document.
 
     Returns:
-        list[Plan]: Only proposed deletions and pulls of Markdown notes.
+        list[Plan]: Proposed deletions and pulls of live Markdown notes, plus
+            dry proposals whose paths are for display only.
 
     Raises:
         ValueError: If any block, service, timestamp or relevant decision is unsafe.
@@ -103,10 +104,11 @@ def sync_plans(text: str) -> list[Plan]:
                 raise ValueError(f"Invalid sync plan decision: {path!r}")
             if decision not in _DECISIONS:
                 continue
-            check_name(path.split("/")[-1])
-            if not path.casefold().endswith(".md"):
-                continue
-            _check_note(path)
+            if trigger != "dry":
+                check_name(path.split("/")[-1])
+                if not path.casefold().endswith(".md"):
+                    continue
+                _check_note(path)
             if entry.get("change") is not True:
                 raise ValueError(f"Inconsistent sync plan entry: {path!r}")
             plans.append(Plan(time, path, trigger, decision))

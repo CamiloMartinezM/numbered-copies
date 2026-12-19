@@ -437,7 +437,8 @@ def _plan_lines(plans: list[Plan]) -> list[str]:
             deletions[plan.path] = plan.time
         elif plan.path in deletions and plan.time > deletions[plan.path]:
             detail = "later planned pull"
-        lines.append(f"  {plan.time} {plan.trigger}  {plan.path}  {detail}")
+        path = plan.path if plan.path.isprintable() else repr(plan.path)
+        lines.append(f"  {plan.time} {plan.trigger}  {path}  {detail}")
     return lines
 
 

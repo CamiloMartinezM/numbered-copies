@@ -197,27 +197,80 @@ def test_simultaneous_file_pull_blocks_recovery_unless_dry(
     _write(mirror / _NOTE)
     _write(vault / ".trash" / _NOTE)
 
-    def contents() -> dict[Path, bytes | None]:
-        """Record all filenames, bytes and directories in the two disposable trees."""
-        return {
-            p: p.read_bytes() if p.is_file() else None
-            for root in (vault, mirror)
-            for p in root.rglob("*")
-        }
-
-    plans = _plans(backup.parent, _plan(deletion), _plan(pull))
+    before = _contents(vault, mirror)
+    plans = _plans(backup.parent, _plan(deletion))
     args = ("--sync-plans", plans, option, name, "--sha256", _DIGEST)
-    before = contents()
+    assert _run(trees, *args) == 0
+    baseline = capsys.readouterr().out.splitlines()
+
+    notes = (_NOTE, "Other.md", ".obsidian/ignored.md", ".trash/ignored.md")
+    paths = (*notes, "Screen\u202fshot.png", "odd\nname.md")
+    dry = [_plan(pull, path=path, trigger="dry") for path in paths]
+    _plans(backup.parent, _plan(deletion), *dry)
+    assert _run(trees, *args) == 0
+    out = capsys.readouterr().out
+    for path in notes:
+        assert f"dry  {path}  planned pull (ignored)" in out
+    assert r"Screen\u202fshot.png" in out
+    assert r"odd\nname.md" in out
+    assert [line for line in out.splitlines() if not line.endswith("(ignored)")] == baseline
+    assert _contents(vault, mirror) == before
+    assert not backup.exists()
+
+    _plans(backup.parent, _plan(deletion), *dry, _plan(pull))
     assert _apply(trees, *args) == 2
     out = capsys.readouterr().out
     assert "different decisions at the same time" in out
     assert "later planned pull" not in out
-    assert contents() == before
+    assert _contents(vault, mirror) == before
     assert not backup.exists()
 
-    _plans(backup.parent, _plan(deletion), _plan(pull, trigger="dry"))
+    _plans(backup.parent, _plan(deletion), *dry)
     assert _apply(trees, *args) == 0
     assert f"dry  {_NOTE}  planned pull (ignored)" in capsys.readouterr().out
+
+
+def test_active_plans_validate_names_before_skipping_attachments(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Unsafe basenames and protected notes in active plans block even an unrelated restore."""
+    vault, mirror, backup = trees
+    _write(vault / ".trash" / _NOTE)
+    before = _contents(vault, mirror)
+    plans = _plans(backup.parent, _plan(_REMOTE), _plan(_PULL, path="Screen shot.png"))
+    args = ("--sync-plans", plans, "--restore", _NOTE, "--sha256", _DIGEST)
+    assert _run(trees, *args) == 0
+    assert "Screen shot.png" not in capsys.readouterr().out
+    assert _contents(vault, mirror) == before
+
+    for path, error in (
+        (".obsidian/ignored.md", "Expected a live note path"),
+        (".trash/ignored.md", "Expected a live note path"),
+        ("_debug_remotely_save/ignored.md", "Expected a live note path"),
+        ("Screen\u202fshot.png", "Unsafe name"),
+    ):
+        _plans(backup.parent, _plan(_REMOTE), _plan(_PULL, path=path))
+        assert _apply(trees, *args) == 2
+        assert error in capsys.readouterr().out
+        assert _contents(vault, mirror) == before
+        assert not backup.exists()
+
+
+@pytest.mark.parametrize("invalid", [{"key": "other.md"}, {"decision": ""}, {"change": False}])
+def test_malformed_dry_entry_still_blocks_review(
+    trees: tuple[Path, Path, Path], invalid: dict[str, object]
+) -> None:
+    """A dry trigger never excuses a malformed proposal in the export."""
+    vault, mirror, backup = trees
+    _write(mirror / _NOTE)
+    before = _contents(vault, mirror)
+    dry = _plan(_PULL, trigger="dry")
+    dry["photo.png"] = {"key": "photo.png", "decision": _PULL, "change": True, **invalid}
+    plans = _plans(backup.parent, _plan(_LOCAL), dry)
+    args = ("--sync-plans", plans, "--quarantine", f"mirror/{_NOTE}", "--sha256", _DIGEST)
+    assert _apply(trees, *args) == 2
+    assert _contents(vault, mirror) == before
+    assert not backup.exists()
 
 
 def test_local_evidence_without_history_is_uncertain(
@@ -785,6 +838,15 @@ def test_arrival_after_restore_preparation_keeps_both_versions(
     assert (vault / name).read_bytes() == b"arrival"
     assert (vault / ".trash" / name).read_bytes() == b"reviewed"
     assert (backup / "staged" / name).read_bytes() == b"reviewed"
+
+
+def _contents(vault: Path, mirror: Path) -> dict[Path, bytes | None]:
+    """Record all filenames, bytes and directories in the two disposable trees."""
+    return {
+        p: p.read_bytes() if p.is_file() else None
+        for root in (vault, mirror)
+        for p in root.rglob("*")
+    }
 
 
 def _write(path: Path, data: bytes = b"reviewed") -> None:
