@@ -51,6 +51,10 @@
 - `scan`, `check` and `clean` now find the highest copy number once per group when listing copies, showing diffs or planning cleanup. This speeds up long ladders (#125).
 
 - For Python callers, `plan_cleanup` now returns a `CleanupPlan` to pass to `apply_cleanup`. The plan records the absolute scan path, whether any folders were unreadable and which groups were selected or left out. Applying an incomplete plan or using a different root raises `CleanupRefusedError` before backup, even with no selected groups (#95).
+- Drop `opener=` from `check_folder` and `read_content`. Both now read only regular files and refuse symbolic links. Drop `follow_symlinks=` from `groups_in_folder`, which now records a symbolic link's own size and modification time (#103).
+- The separate `accept_trusted` call is gone. Validate the independent folder with `cleanup.check_trust_from(scan.root, trusted)`, then call `check_folder(scan, trust_from=trusted)`. If you construct `FolderReport` directly, it now requires `review_diagnostics` as the fourth argument, before `trust_from` (#116).
+- By default, `check_folder` now sets `FileContent.text` to `None` after checking each group. Use `check_folder(scan, diff=True)` to keep the checked text for warned and flagged groups whose kept copy was decoded (#122).
+- The set `trash_exports.FILE_PULLS` replaces `trash_exports.PULL`, which held the single decision string `"remote_is_created_then_pull"`. Use `decision in FILE_PULLS` to test for any of the four recognized file pulls (#108).
 
 - `compare --apply` rechecks every staged replacement and vault snapshot after preparation. Damage detected in a later selection now stops the restore before the first note moves. Changes during installation can still stop a restore partway through (#113).
 
