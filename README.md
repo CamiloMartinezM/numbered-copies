@@ -196,7 +196,9 @@ A number of 1000 or more may be a year. A plan for `Holiday.md` cannot authorize
 
 ### Optional exports
 
-`review-trash` lists dry sync plans separately and marks them `(ignored)`. Their paths and times do not affect findings or which files you can quarantine or restore.
+`review-trash` checks the structure of every sync plan. It lists dry deletions and pulls separately as `(ignored)`, including attachments and paths in excluded folders. Their paths and times do not affect findings or which files you can quarantine or restore.
+
+For non-dry deletions and pulls, an unsafe filename stops review even for an attachment. The command skips other non-Markdown files. Markdown paths must be relative to the vault and outside `.obsidian`, `.trash` and `_debug_remotely_save`, even if the notes no longer exist.
 
 In Remotely Save 0.5.25 use **Export Sync Plans** for the latest 1, 5 or all plans. Pass the [exported Markdown](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/src/debugMode.ts#L32-L69) from `_debug_remotely_save/sync_plans_hist_exported_on_<ts>.md` to `--sync-plans`. The plugin [saves plans before execution, including dry runs](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/pro/src/sync.ts#L2033-L2050). They prove neither execution nor human intent. An export contains `No sync plans history found` or one or more fenced blocks like this one.
 
