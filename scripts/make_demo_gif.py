@@ -16,6 +16,7 @@ drawn on Windows, with Consolas and Segoe UI.
 import functools
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -277,14 +278,18 @@ def run_command(folder: Path, *arguments: str | Path) -> str:
         env=environment,
     )
     expected = 2 if command == "check" else 0
+    reason = result.stderr.decode(errors="replace").replace("\r\n", "\n").strip()
     if result.returncode != expected:
-        reason = result.stderr.decode(errors="replace").strip()
         raise RuntimeError(f"{command} exited {result.returncode}, expected {expected}. {reason}")
     output = result.stdout.decode().replace("\r\n", "\n").strip("\n")
-    output = output.replace(str(folder.parent / "backups"), SHOWN_BACKUPS)
-    output = output.replace(str(folder), SHOWN_FOLDER)
+    # Rich can wrap before or inside a long resolved path, even replacing a space.
+    for path, shown in ((folder, SHOWN_FOLDER), (folder.parent / "backups", SHOWN_BACKUPS)):
+        wrapped = "".join(
+            r"\n?" + (r"[ \n]" if char == " " else re.escape(char)) for char in str(path)
+        )
+        output = re.sub(wrapped, shown, output)
     if f"Folder:\x1b[0m {SHOWN_FOLDER}" not in output:
-        raise RuntimeError(f"the output does not name the folder on one line:\n{output}")
+        raise RuntimeError(f"the output does not name the folder on one line:\n{reason or output}")
     return output
 
 
@@ -914,10 +919,17 @@ def _font(name: str, size: int) -> ImageFont.FreeTypeFont:
     raise FileNotFoundError(f"no font file for {name!r}; add one to FONT_FILES")
 
 
-def main() -> None:
-    """Run the commands on the demo folder and write the animation."""
+def run_demo() -> tuple[list[tuple[str, int, int]], str, str, list[tuple[str, int, int]]]:
+    """Run the demo commands in a disposable folder.
+
+    Returns:
+        The file list before cleanup, the check and clean output, and the final file list.
+
+    Raises:
+        RuntimeError: If a command fails or its report lacks the folder heading.
+    """
     with tempfile.TemporaryDirectory() as temporary:
-        folder = Path(temporary) / "Notes"
+        folder = Path(temporary).resolve() / "Notes"
         build_folder(folder)
         before = list_folder(folder)
         check_output = run_command(folder, "check")
@@ -925,14 +937,19 @@ def main() -> None:
         clean_output = run_command(
             folder, "clean", "--skip-flagged", "--apply", "--yes", "--backup-dir", backups
         )
-        after = list_folder(folder)
+        return before, check_output, clean_output, list_folder(folder)
+
+
+def main() -> None:
+    """Run the commands on the demo folder and write the animation."""
+    demo = run_demo()
     # The frames are drawn twice, first to pick the palette, so that only one is kept in memory
     # at a time before it is reduced to the palette.
-    shots = timeline(before, check_output, clean_output, after)
+    shots = timeline(*demo)
     palette = _palette([frame for frame, duration in render(shots) if duration >= 1000])
     frames: list[Image.Image] = []
     durations: list[int] = []
-    for frame, duration in render(timeline(before, check_output, clean_output, after)):
+    for frame, duration in render(timeline(*demo)):
         frames.append(frame.quantize(palette=palette, dither=Image.Dither.NONE))
         durations.append(duration)
     frames[0].save(OUTPUT, save_all=True, append_images=frames[1:], duration=durations, loop=0)

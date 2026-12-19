@@ -14,6 +14,8 @@
 
 - Documented the risk of running `clean --apply` on streamed Google Drive folders. A Windows trial found that a note could revert after sync resumed, even after successful local verification. The README includes recovery checks for existing backups (#56, #89, #90).
 
+- The README demo generator now works when its temporary folder is under a symlink or Windows junction. If the folder heading is missing, it shows the command's diagnostic (#159).
+
 - `scan`, `check` and `clean` refuse source paths that pass through a symlink or Windows junction. `clean` and `compare` also check `--backup-dir` before reading files. A path such as `link/../notes` can no longer hide a link and select a different folder (#96).
 
 - `review-trash` lists dry sync plans as ignored. Alternate spellings and nested copy names in those plans no longer create conflicts or block quarantine or restore (#109).
