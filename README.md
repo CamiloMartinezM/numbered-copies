@@ -289,6 +289,8 @@ A group is **clear** with no yellow or red result, **warned** with yellow but no
 
 Rules 4 and 5 count Unicode code points in UTF-8 text up to 64 MiB. A NUL byte or invalid UTF-8 makes a file binary. A change between text and binary in either direction is red. Empty and oversized copies are left out of the character counts.
 
+Rule 6 compares modification times in nanoseconds. If another copy is newer than the kept copy but both times look the same in the table, the explanation gives the exact difference, for example `plain is newer than (1) by 500,000,000 ns`.
+
 Rule 8 compares nonblank lines exactly, including repeated lines. An edited line counts as missing, a moved line is preserved, and two occurrences reduced to one count as one loss. If either file in a comparison with `(max)` is binary or exceeds 64 MiB, rule 8 warns when their SHA-256 hashes differ, even at the same size. Identical bytes add no warning. Rule 8 skips empty files. An empty kept copy still fails rule 9.
 
 A copy whose size or modification time differs from the scan's, or that changes while it is read (a sync client still downloading, an editor saving), *changed during the check*: rule 9 names it, rules 3 to 8 show n/a for that group, and the group cannot be accepted. Run `check` again once the files are stable.

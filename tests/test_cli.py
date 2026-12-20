@@ -338,6 +338,34 @@ def test_check_group_tables_show_the_full_time_of_each_copy(
     assert re.search(rf"\(1\) 6 B, {MINUTE_STAMP}:30, ", out)
 
 
+@pytest.mark.parametrize("difference_ns", [500_000_000, 100])
+def test_check_explains_rule6_when_displayed_times_match(
+    root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+    difference_ns: int,
+) -> None:
+    """Rule 6 shows the exact difference even when both copy rows show the same second."""
+    plain, kept = _ladder(root, "a.md", ["a", "a"])
+    kept_ns = T0 + 250_000_000
+    plain_ns = kept_ns + difference_ns
+    _set_mtime(plain, plain_ns)
+    _set_mtime(kept, kept_ns)
+    report = tmp_path / "report.json"
+
+    assert _run("check", root, "--json", report) == 2
+
+    out = capsys.readouterr().out
+    detail = f"plain is newer than (1) by {difference_ns:,} ns"
+    assert f"6: {detail}" in out
+    assert out.count(f"1 B, {format_time(kept_ns)},") == 2
+    (group,) = json.loads(report.read_bytes())["groups"]
+    assert group["verdict"] == "red"
+    assert [copy["mtime_ns"] for copy in group["copies"]] == [plain_ns, kept_ns]
+    assert {"rule": 6, "status": "red", "detail": detail} in group["results"]
+
+
 def test_scan_shows_a_time_before_1970_with_its_utc_marker(
     root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
 ) -> None:
