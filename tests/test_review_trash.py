@@ -439,6 +439,45 @@ def test_local_evidence_without_history_is_uncertain(
     assert _apply(trees, "--restore", _NOTE, "--sha256", _DIGEST) == 0
 
 
+@pytest.mark.parametrize(
+    ("note", "planned", "exit_code"),
+    [
+        ("Holiday (999).md", "Holiday.md", 0),
+        ("Holiday (1000).md", "Holiday.md", 2),
+        ("Holiday (1000).md", "Holiday (1000).md", 0),
+    ],
+)
+def test_quarantine_preview_at_copy_number_cutoff(
+    trees: tuple[Path, Path, Path],
+    note: str,
+    planned: str,
+    exit_code: int,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A plain-name plan covers copy 999, while 1000 requires its exact name."""
+    vault, mirror, backup = trees
+    _write(vault / "a.md", b"unrelated")
+    _write(mirror / note)
+    plans = _plans(backup.parent, _plan(_LOCAL, path=planned))
+    evidence = plans.read_bytes()
+    before = _contents(vault, mirror)
+
+    args = ("--sync-plans", plans, "--quarantine", f"mirror/{note}", "--sha256", _DIGEST)
+    assert _run(trees, *args, "--backup-dir", backup) == exit_code
+    if exit_code == 0:
+        expected = f"Quarantine mirror/{note} in originals/{note}"
+    else:
+        expected = (
+            "Refused: Quarantine needs an exact live path and a non-dry plan "
+            "where the local note was missing."
+        )
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if line.startswith(("Quarantine ", "Refused:"))] == [expected]
+    assert _contents(vault, mirror) == before
+    assert plans.read_bytes() == evidence
+    assert not backup.exists()
+
+
 def test_earlier_pull_and_wrong_number_cannot_explain_a_return(
     trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
