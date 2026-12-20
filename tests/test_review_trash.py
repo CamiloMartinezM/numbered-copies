@@ -192,6 +192,29 @@ def test_planned_local_removal_and_later_pull_preserve_local_trash(
     assert _run(trees, *args, "--restore", _NOTE) == 2
 
 
+def test_sync_plans_separate_live_notes_from_dry_labels_in_time_order() -> None:
+    """Keep the original dry labels and sort each list by time, then by spelling."""
+    text = _export(
+        _plan(_PULL, 3, trigger="auto"),
+        _plan(_LOCAL, 2, path="odd\nname.png", trigger="dry"),
+        _plan(_REMOTE, 2),
+        _plan(_PULL, 2, path=".trash/a.md", trigger="dry"),
+        _plan(_LOCAL, 2, path=_COPY),
+        _plan(_LOCAL, 1, trigger="dry"),
+    )
+    plans = trash_exports.sync_plans(text)
+    assert plans.active == [
+        trash_exports.Plan(1700000000002, _COPY, "manual", _LOCAL),
+        trash_exports.Plan(1700000000002, _NOTE, "manual", _REMOTE),
+        trash_exports.Plan(1700000000003, _NOTE, "auto", _PULL),
+    ]
+    assert plans.dry == [
+        trash_exports.Plan(1700000000001, _NOTE, "dry", _LOCAL),
+        trash_exports.Plan(1700000000002, ".trash/a.md", "dry", _PULL),
+        trash_exports.Plan(1700000000002, "odd\nname.png", "dry", _LOCAL),
+    ]
+
+
 @pytest.mark.parametrize("pull", _FILE_PULLS)
 @pytest.mark.parametrize(
     ("deletion", "finding"), [(_LOCAL, "possible return"), (_REMOTE, "possible loss")]
@@ -372,7 +395,8 @@ def test_folder_actions_and_unknown_decisions_are_ignored(trigger: str) -> None:
         ("Skipped/", "folder_to_skip", False),
     ):
         plan[key] = {"key": key, "decision": decision, "change": change}
-    assert trash_exports.sync_plans(_export(plan)) == []
+    plans = trash_exports.sync_plans(_export(plan))
+    assert plans.active == plans.dry == []
 
 
 @pytest.mark.parametrize(

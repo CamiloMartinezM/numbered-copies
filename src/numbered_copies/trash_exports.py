@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import PurePosixPath
 from typing import NoReturn
@@ -16,6 +16,7 @@ __all__ = [
     "SKIP_FOLDERS",
     "DriveFile",
     "Plan",
+    "SyncPlans",
     "check_name",
     "drive_files",
     "sync_plans",
@@ -46,6 +47,14 @@ class Plan:
     decision: str
 
 
+@dataclass
+class SyncPlans:
+    """Only active plans have validated note paths. Dry paths are display labels."""
+
+    active: list[Plan] = field(default_factory=list)
+    dry: list[Plan] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class DriveFile:
     """A trashed Drive item with an optional path supplied by the reviewer."""
@@ -57,26 +66,26 @@ class DriveFile:
     sha256: str | None
 
 
-def sync_plans(text: str) -> list[Plan]:
-    """Read every fenced plan, including dry runs, in chronological order.
+def sync_plans(text: str) -> SyncPlans:
+    """Read every fenced plan and separate live note evidence from dry runs.
 
     Args:
         text: A complete Export Sync Plans Markdown document.
 
     Returns:
-        list[Plan]: Proposed deletions and pulls of live Markdown notes, plus
-            dry proposals whose paths are for display only.
+        SyncPlans: Chronological lists of active proposals for live Markdown
+            notes and dry proposals whose paths are for display only.
 
     Raises:
         ValueError: If any block, service, timestamp or relevant decision is unsafe.
     """
+    plans = SyncPlans()
     text = text.strip()
     if text == "No sync plans history found":
-        return []
+        return plans
     if not text.startswith("Sync plans found:"):
         raise ValueError("Expected a Remotely Save sync plans export.")
     text = text.removeprefix("Sync plans found:").lstrip()
-    plans = []
     pos = 0
     while match := _BLOCK.match(text, pos):
         data = _object(match[1])
@@ -104,18 +113,23 @@ def sync_plans(text: str) -> list[Plan]:
                 continue
             if path.endswith("/"):
                 raise ValueError(f"File decision on a sync plan folder key: {path!r}")
-            if trigger != "dry":
+            if trigger == "dry":
+                proposals = plans.dry
+            else:
                 check_name(path.split("/")[-1])
                 if not path.casefold().endswith(".md"):
                     continue
                 _check_note(path)
+                proposals = plans.active
             if entry.get("change") is not True:
                 raise ValueError(f"Inconsistent sync plan entry: {path!r}")
-            plans.append(Plan(time, path, trigger, decision))
+            proposals.append(Plan(time, path, trigger, decision))
         pos = match.end()
     if not pos or pos != len(text):
         raise ValueError("Incomplete or malformed sync plans export.")
-    return sorted(plans)
+    plans.active.sort()
+    plans.dry.sort()
+    return plans
 
 
 def drive_files(text: str) -> list[DriveFile]:

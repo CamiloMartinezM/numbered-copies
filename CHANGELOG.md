@@ -28,6 +28,8 @@
 
 - `review-trash` now refuses sync plan exports that pair a recognized file deletion or pull with a folder key ending in `/`, even in dry runs. Folder entries also need a nonempty string decision (#185).
 
+- For Python callers, `trash_exports.sync_plans(text)` now returns `SyncPlans` instead of a single list. Use `.active` for validated note paths and `.dry` for display-only proposals. Both lists contain `Plan` objects in chronological order (#189).
+
 - `review-trash` now lists the exact missing vault paths in sorted order for each possible loss. A missing numbered copy no longer makes a live plain file appear missing (#174).
 
 - `review-trash VAULT MIRROR` reports possible returns, losses and uncertain or conflicting evidence from local Markdown notes, vault trash and optional Remotely Save and Drive exports. Preview one reviewed file by exact path and SHA-256. With `--apply` and an external backup, quarantine a possible return or restore a missing note from local trash or a verified download (#58).

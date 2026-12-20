@@ -115,13 +115,11 @@ def review(inputs: Inputs) -> Review:
             raise OSError(f"Export changed: {path}")
         text = data.decode("utf-8-sig")
         if path == inputs.sync_plans:
-            dry_plans = []
-            for plan in trash_exports.sync_plans(text):
-                if plan.trigger == "dry":
-                    dry_plans.append(plan)
-                else:
-                    result.groups[spelling_key(_plain(plan.path))].plans.append(plan)
-            result.lines.extend(_plan_lines(dry_plans))
+            plans = trash_exports.sync_plans(text)
+            for plan in plans.active:
+                result.groups[spelling_key(_plain(plan.path))].plans.append(plan)
+            for plan in plans.dry:
+                result.lines.append(_plan_line(plan, f"{_REASONS[plan.decision]} (ignored)"))
         else:
             for row in trash_exports.drive_files(text):
                 if row.path is None:
@@ -403,7 +401,7 @@ def _report(result: Review, group: _Evidence) -> None:
     result.lines.append(f"{title}  {', '.join(finding_paths)}")
     for (side, path), state in sorted(group.notes.items()):
         result.lines.append(f"  {side}/{path}  sha256 {state.sha256}")
-    result.lines.extend(_plan_lines(plans))
+    result.lines.extend(_active_plan_lines(plans))
     for row in group.drive:
         result.lines.append(f"  {row.path}  {_drive_line(row)}")
 
@@ -420,28 +418,31 @@ def _report(result: Review, group: _Evidence) -> None:
     result.restore.update({p: f for p, f in sources.items() if ("vault", p) not in live})
 
 
-def _plan_lines(plans: list[Plan]) -> list[str]:
+def _active_plan_lines(plans: list[Plan]) -> list[str]:
     """Distinguish a later planned pull at the exact same path from an earlier one.
 
     Args:
-        plans: Proposed changes in chronological order.
+        plans: Active proposals in chronological order.
 
     Returns:
-        list[str]: One line per proposal, with dry runs marked and ignored.
+        list[str]: One line per proposal for this group.
     """
     lines = []
     deletions: dict[str, int] = {}
     for plan in plans:
         detail = _REASONS[plan.decision]
-        if plan.trigger == "dry":
-            detail += " (ignored)"
-        elif plan.decision not in FILE_PULLS:
+        if plan.decision not in FILE_PULLS:
             deletions[plan.path] = plan.time
         elif plan.path in deletions and plan.time > deletions[plan.path]:
             detail = "later planned pull"
-        path = plan.path if plan.path.isprintable() else repr(plan.path)
-        lines.append(f"  {plan.time} {plan.trigger}  {path}  {detail}")
+        lines.append(_plan_line(plan, detail))
     return lines
+
+
+def _plan_line(plan: Plan, detail: str) -> str:
+    """Keep each proposal on one line even when a dry label contains line breaks."""
+    path = plan.path if plan.path.isprintable() else repr(plan.path)
+    return f"  {plan.time} {plan.trigger}  {path}  {detail}"
 
 
 def _drive_line(row: DriveFile) -> str:
