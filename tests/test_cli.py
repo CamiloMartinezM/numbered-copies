@@ -1299,7 +1299,17 @@ def test_check_refuses_shared_input_and_output_paths(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ignores trailing dots and spaces")
-@pytest.mark.parametrize("suffix", [".", " ", ". . "])
+@pytest.mark.parametrize(
+    ("alias_name", "verbatim"),
+    [
+        ("report.", False),
+        ("report ", False),
+        ("report. . ", False),
+        ("REPORT", False),
+        ("report.", True),
+        ("report ", True),
+    ],
+)
 @pytest.mark.parametrize(
     ("first", "second"), [("--json", "--write-flagged"), ("--write-flagged", "--json")]
 )
@@ -1311,11 +1321,29 @@ def test_check_refuses_new_windows_report_aliases_before_scanning(
     wide_console: None,
     first: str,
     second: str,
-    suffix: str,
+    alias_name: str,
+    *,
+    verbatim: bool,
 ) -> None:
-    """Neither report may create the file that the other option also names."""
+    """Reject two names for one missing file before scanning or writing either report.
+
+    Args:
+        root: Folder to scan.
+        tmp_path: Parent of both report paths.
+        monkeypatch: Tracks whether the scan starts.
+        capsys: Captures the refusal.
+        wide_console: Keeps the diagnostic on one line.
+        first: Report option that receives the plain filename.
+        second: Report option that receives its ordinary Windows alias.
+        alias_name: Spelling that differs by case, trailing dots or spaces.
+        verbatim: Whether the first path uses the verbatim Windows prefix.
+    """
+    if alias_name == "REPORT" and not root.with_name(root.name.upper()).is_dir():
+        pytest.skip("this folder is case-sensitive")
     path = tmp_path / "report"
-    alias = tmp_path / f"report{suffix}"
+    if verbatim:
+        path = Path("\\\\?\\" + str(path.resolve()))
+    alias = tmp_path / alias_name
     scan = Mock(wraps=scan_folder)
     monkeypatch.setattr(cli, "scan_folder", scan)
 
@@ -1326,6 +1354,38 @@ def test_check_refuses_new_windows_report_aliases_before_scanning(
     output = capsys.readouterr().out
     assert "Cannot use --write-flagged:" in output
     assert "names the same file as --json" in output
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows filename comparison")
+@pytest.mark.parametrize(
+    ("json_name", "flagged_name"), [("K", "\N{KELVIN SIGN}."), ("\N{KELVIN SIGN}.", "K")]
+)
+def test_check_allows_distinct_windows_report_names(
+    root: Path, tmp_path: Path, json_name: str, flagged_name: str
+) -> None:
+    """Create and refresh distinct reports whose names Python lowercases to the same letter.
+
+    Args:
+        root: Folder to scan.
+        tmp_path: Parent for the independent filesystem control and both reports.
+        json_name: K or the Kelvin sign followed by a dot.
+        flagged_name: The other spelling, used for the flagged report.
+    """
+    control = tmp_path / "control"
+    control.mkdir()
+    (control / json_name).touch(exist_ok=False)
+    (control / flagged_name).touch(exist_ok=False)
+    assert {path.name for path in control.iterdir()} == {"K", "\N{KELVIN SIGN}"}
+
+    report, flagged = tmp_path / json_name, tmp_path / flagged_name
+    args = ("check", root, "--json", report, "--write-flagged", flagged)
+    assert _run(*args) == 0
+    for missing in (None, report, flagged):
+        if missing is not None:
+            missing.unlink()
+        assert _run(*args) == 0
+        assert json.loads(report.read_bytes())["verdict"] == "green"
+        assert flagged.read_text(encoding="utf-8").startswith(rules.FLAGGED_HEADER)
 
 
 @pytest.mark.parametrize("suffix", [".", " "])

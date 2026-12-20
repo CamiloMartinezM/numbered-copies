@@ -10,6 +10,7 @@ check, prints what it would do, and changes files only with ``--apply``.
 
 from __future__ import annotations
 
+import ctypes
 import difflib
 import io
 import json
@@ -797,7 +798,7 @@ def _check_outputs(
                 # Windows paths, abspath() drops them just as file creation will.
                 comparison_path = Path(os.path.abspath(path))
             for other_option, other, other_exists in seen:
-                if comparison_path.resolve() == other.resolve() or (
+                if _same_report_path(comparison_path, other) or (
                     existing is not None and other_exists and os.path.samefile(path, other)
                 ):
                     raise ValueError(f"names the same file as {other_option}")
@@ -814,6 +815,43 @@ def _check_outputs(
             )
             ok = False
     return checked if ok else None
+
+
+def _same_report_path(path: Path, other: Path) -> bool:
+    """Compare report names even when one or both files do not exist.
+
+    Args:
+        path: First path with the filename that creation will use.
+        other: Second path with the same spelling rules applied.
+
+    Returns:
+        True if the paths name the same destination. The caller also checks
+        existing files for aliases such as hard links.
+
+    Raises:
+        OSError: If a parent or filename cannot be compared.
+        RuntimeError: If resolving a link loop fails on Python 3.12.
+    """
+    if sys.platform != "win32":
+        return path.resolve() == other.resolve()
+    # Ordinary and verbatim paths can reach the same folder under different prefixes.
+    if not path.parent.samefile(other.parent):
+        return False
+    # WindowsPath lowercases both K and the Kelvin sign to k. NTFS distinguishes them.
+    compare = ctypes.WinDLL("kernel32", use_last_error=True).CompareStringOrdinal
+    compare.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_int,
+        ctypes.c_wchar_p,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    compare.restype = ctypes.c_int
+    ignore_case = 1
+    result = int(compare(path.name, -1, other.name, -1, ignore_case))
+    if not result:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return result == 2  # CSTR_EQUAL
 
 
 def _check_previous_report(option: str, path: Path) -> None:
