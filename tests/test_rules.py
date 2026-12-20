@@ -23,7 +23,7 @@ from numbered_copies.rules import (
     format_time,
     read_accept_file,
 )
-from tests.helpers import before_first_call
+from tests.helpers import before_first_call, make_folder_link
 
 T0 = 1_700_000_000 * 10**9  # a fixed modification time in nanoseconds
 GROWING: dict[int, tuple[str | bytes, int]] = {0: ("a\n", 0), 1: ("a\nb\n", 10)}  # a clear group
@@ -1088,6 +1088,61 @@ def test_only_the_nested_group_has_a_review_entry(tmp_path: Path, prefix: str) -
     assert selected.report.group.relative_to(tmp_path) == "sub/a.md"
     assert selected.report.keep_all == bool(prefix)
     assert flagged.group.relative_to(tmp_path) == r"sub\a.md"
+
+
+@pytest.mark.parametrize("with_group", [False, True])
+def test_check_folder_refuses_overlapping_roots(tmp_path: Path, *, with_group: bool) -> None:
+    """Even matching bytes in a parent or child cannot supply independent evidence."""
+    root = tmp_path / "scanned"
+    child = root / "trusted"
+    child.mkdir(parents=True)
+    sibling = tmp_path / "other"
+    sibling.mkdir()
+    if with_group:
+        _ladder(root, "x.md", FLAGGED)
+        _ladder(child, "x.md", {0: FLAGGED[1]})
+        _ladder(tmp_path, "x.md", {0: FLAGGED[1]})
+    scan = scan_folder(root)
+
+    for trusted in (root, child, tmp_path, sibling / ".." / root.name):
+        with pytest.raises(fileops.TrustFromError, match="separate folders"):
+            check_folder(scan, trust_from=trusted)
+
+
+def test_check_folder_refuses_linked_roots(tmp_path: Path) -> None:
+    """Reject a symlink or junction in either root even when there are no groups."""
+    root, trusted = tmp_path / "scanned", tmp_path / "trusted"
+    root.mkdir()
+    trusted.mkdir()
+    alias = tmp_path / "alias"
+    make_folder_link(alias, root)
+
+    with pytest.raises(fileops.TrustFromError, match="without links"):
+        check_folder(scan_folder(alias), trust_from=trusted)
+    with pytest.raises(fileops.TrustFromError, match="without links"):
+        check_folder(scan_folder(trusted), trust_from=alias)
+
+
+def test_check_folder_accepts_independent_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A matching separate source can settle a flagged group and authorize cleanup."""
+    root, trusted = tmp_path / "scanned", tmp_path / "trusted"
+    _ladder(root, "x.md", FLAGGED)
+    _ladder(trusted, "x.md", {0: FLAGGED[1]})
+    scan = scan_folder(root)
+    assert check_folder(scan).verdict is Status.RED
+
+    monkeypatch.chdir(tmp_path)
+    report = check_folder(scan, trust_from=Path("trusted"))
+
+    (group,) = report.groups
+    assert group.accepted
+    assert group.trusted_path == trusted / "x.md"
+    plan = plan_cleanup(report, skip_flagged=False)
+    assert plan.trust_from == trusted
+    (selected,) = plan.selected
+    assert selected.report == group
 
 
 @posix_only
