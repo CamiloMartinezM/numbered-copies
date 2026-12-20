@@ -71,6 +71,8 @@ For Python callers, use `GroupReport.results` and `GroupReport.verdict` for the 
 
 `evaluate_group` judges rules 2 to 9 from the supplied `read_content` results. It never rereads files. When rules 3 to 8 run, every copy of kind `"text"` must still have its decoded string, even if that string is empty. A missing string raises `ValueError` because skipping that copy could turn a flagged group clear. Empty files, binary files and oversized files need no decoded string.
 
+With `root` supplied, `evaluate_group` also applies rule 10 to the group. It warns once for the outermost numbered folder below that root. `check_folder` passes the scanned folder and `compare` passes the mirror root.
+
 `is_numbered_folder_name` supplies both the folder list and rule 10. The whole-name check accepts a positive copy number without leading zeros at the very end, even after dots or an embedded line feed. A trailing line feed after the number disqualifies that suffix. The file parser also recognizes older forms such as `Report (1).pdf` and `archive (1).tar.gz`.
 
 Rule 10 judges the folder as a whole and also gives each group whose folder is a numbered folder below the scanned folder, or lies inside one, a yellow result naming the outermost such folder. The scanned folder itself never counts, even if its own name looks numbered. Those groups are warned, so `clean` leaves them out without `--include-warned`, accepted or not: a review of a group's files does not cover the folder it lies in. The rule's counts, in the rules table and in the `--json` report, add the folder's own result to one result for each such group.
