@@ -120,7 +120,16 @@ def test_restore_shows_warnings_only_for_selected_notes(
     *,
     apply: bool,
 ) -> None:
-    """Distinguish line loss from an added line inside nested numbered folders."""
+    """Show line loss and numbered-folder warnings only for selected restores.
+
+    Both preview and cancellation leave the vault and mirror unchanged and create no backup.
+
+    Args:
+        trees: The vault, mirror and proposed backup folder.
+        capsys: Captures warnings before the dry-run summary or confirmation prompt.
+        monkeypatch: Supplies a negative answer at confirmation.
+        apply: Request and decline the restore if true, or preview it if false.
+    """
     vault, mirror, backup = trees
     mirror = mirror.rename(mirror.with_name("mirror (1)"))
     nested = "Work/Ideas (2)/Drafts (3)/a.md"

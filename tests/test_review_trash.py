@@ -427,7 +427,19 @@ def test_file_decision_on_folder_key_blocks_recovery_before_confirmation(
     trigger: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An inconsistent proposal invalidates the whole export for either action."""
+    """Refuse the entire export when a folder key carries a file decision.
+
+    Refusal precedes confirmation, leaves both trees unchanged and creates no backup.
+
+    Args:
+        trees: The vault, mirror and proposed backup folder.
+        deletion: The valid plan's local deletion for quarantine or remote deletion for restore.
+        option: The requested quarantine or restore action.
+        name: The selected mirror path for quarantine or vault-relative path for restore.
+        decision: The file pull or deletion incorrectly attached to a folder key.
+        trigger: Whether the invalid proposal came from a manual run or a dry run.
+        capsys: Captures the refusal and any unexpected confirmation prompt.
+    """
     vault, mirror, backup = trees
     _write(mirror / _NOTE)
     _write(vault / ".trash" / _NOTE)
