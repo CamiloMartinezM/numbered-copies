@@ -33,6 +33,7 @@ __all__ = [
     "open_regular_file",
     "read_file",
     "require_separate",
+    "require_single_link",
     "windows_open",
     "write_new_file",
 ]
@@ -130,6 +131,22 @@ def require_separate(first: Path, second: Path) -> None:
                     raise ValueError(f"Choose separate folders: {first} and {second}")
             except FileNotFoundError:
                 continue
+
+
+def require_single_link(path: Path) -> None:
+    """Require a regular file with exactly one hard link across the filesystem.
+
+    Args:
+        path: A file about to move or just moved.
+
+    Raises:
+        OSError: If the file is special or the filesystem cannot confirm a single link.
+    """
+    info = path.lstat()
+    if not S_ISREG(info.st_mode):
+        raise OSError(f"Expected a regular file: {path}")
+    if info.st_nlink != 1:
+        raise OSError(f"Expected one hard link, found {info.st_nlink}: {path}")
 
 
 def check_trusted_tree(root: Path, trust_from: Path, backup_dir: Path | None = None) -> Path:

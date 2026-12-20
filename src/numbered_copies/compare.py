@@ -216,6 +216,8 @@ def apply_restore(plan: list[Restore], vault: Path, mirror: Path, backup: Path) 
     if current != plan:
         raise ValueError("The reviewed notes or mirror groups changed. Compare again.")
     for item, record in zip(plan, records, strict=True):
+        fileops.check_folders(item.note.path.parent)
+        fileops.require_single_link(item.note.path)
         _check_prepared_files(item, record)
     fileops.check_folders(backup)
     with fileops.open_regular_file(manifest) as saved:
@@ -370,6 +372,7 @@ def _check_prepared_files(item: Restore, record: dict[str, str]) -> None:
     fileops.check_folders(staged.parent)
     if not cleanup.matches(item.group.kept, record["source_sha256"], path=staged, bounded=True):
         raise OSError(f"Staged file changed: {staged}")
+    fileops.require_single_link(staged)
     fileops.check_folders(snapshot.parent)
     if not cleanup.matches(item.note, item.sha256, path=snapshot, bounded=True):
         raise OSError(f"Snapshot changed: {snapshot}")
@@ -395,6 +398,7 @@ def _install(item: Restore, record: dict[str, str]) -> None:
     fileops.check_folders(note.path.parent)
     if not cleanup.matches(note, item.sha256):
         raise OSError(f"Note changed: {note.path}")
+    fileops.require_single_link(note.path)
     cleanup.rename_without_replacing(note.path, original)
     fileops.fsync_folder(original.parent)
     fileops.fsync_folder(note.path.parent)
@@ -405,15 +409,19 @@ def _install(item: Restore, record: dict[str, str]) -> None:
     fileops.check_folders(staged.parent)
     if not cleanup.matches(note, item.sha256, path=original):
         raise OSError(f"Original changed during move: {original}")
+    fileops.require_single_link(original)
     if not cleanup.matches(source, record["source_sha256"], path=staged, bounded=True):
         raise OSError(f"Staged file changed: {staged}")
+    fileops.require_single_link(staged)
     cleanup.rename_without_replacing(staged, note.path)
     fileops.fsync_folder(note.path.parent)
     fileops.fsync_folder(staged.parent)
     if not cleanup.matches(source, record["source_sha256"], path=note.path):
         raise OSError(f"Installed file differs: {note.path}")
+    fileops.require_single_link(note.path)
     if not cleanup.matches(note, item.sha256, path=original):
         raise OSError(f"Original edited during installation: {original}")
+    fileops.require_single_link(original)
 
 
 def _check_group(item: Restore) -> None:

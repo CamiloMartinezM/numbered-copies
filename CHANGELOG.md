@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `clean --apply` skips a group if a file it would move or rename has another hard link. This includes reviewed `keep-all` renames. `compare --apply` checks all selected vault notes and staged replacements before moving any note. Read-only checks and previews still count each path separately (#184).
+
 - `clean --apply` now stops if the reserved backup folder or manifest changes. It refuses an occupied initial destination with exit 2. After cleanup starts, it exits 3 and warns when the backup path cannot be verified (#166).
 
 - `merge-folders` now moves files that keep their names before creating numbered copies in the same folder. This prevents a generated copy from taking another incoming name as its NTFS short name. If a new alias still blocks a later move, the command stops and explains how to check the folder listing before recovery (#110).
