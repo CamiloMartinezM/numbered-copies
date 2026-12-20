@@ -139,7 +139,9 @@ Collect evidence by relative plain path, including the folder. Preserve every ex
 
 Remotely Save 0.5.25 [exports proposed changes](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/src/debugMode.ts#L32-L69) and [records them before execution](https://github.com/CamiloMartinezM/remotely-save/blob/34db181af002f8d71ea0a87e7965abc57b294914/pro/src/sync.ts#L2033-L2050). Read the entire Google Drive plan export. Sort plans by integer `generateTime` in milliseconds.
 
-Check the export structure even for dry runs. A dry deletion or pull needs a matching entry key and `change: true`, but its path is only a display label. Escape nonprintable characters and list the proposal as ignored before grouping the evidence. A dry plan for `a (1) (2).md` would otherwise create a group named `a (1).md` and make a real copy of that name appear nested.
+Check the export structure even for dry runs. Read `/$@meta` separately. Every other entry must be an object with an exact key match and a nonempty string decision. A key ending in `/` identifies a folder. If it carries one of the two file deletions or four pulls below, refuse the entire export regardless of `change`. Dropping the entry could hide a conflict, and stripping the slash would guess which file was meant. Ignore folder operations and other unrecognized decisions without requiring `change`.
+
+A dry file deletion or pull needs `change: true`, but its path is only a display label. Escape nonprintable characters and list the proposal as ignored before grouping the evidence. A dry plan for `a (1) (2).md` would otherwise create a group named `a (1).md` and make a real copy of that name appear nested.
 
 Only non-dry plans contribute spellings, deletion directions and pull times to a finding. For these deletions and pulls, reject unsafe basenames before skipping non-Markdown files. Require literal, relative Markdown paths outside the protected folders. Silently dropping an invalid note path could hide conflicting evidence and allow an action.
 

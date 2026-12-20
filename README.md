@@ -196,7 +196,9 @@ A number of 1000 or more may be a year. A plan for `Holiday.md` cannot authorize
 
 ### Optional exports
 
-`review-trash` checks the structure of every sync plan. It lists dry deletions and pulls separately as `(ignored)`, including attachments and paths in excluded folders. Their paths and times do not affect findings or which files you can quarantine or restore.
+`review-trash` checks the structure of every sync plan. A key ending in `/` identifies a folder. The command ignores folder operations, but a recognized file deletion or pull on a folder key makes the whole export invalid, even in a dry run.
+
+The command lists valid dry deletions and pulls separately as `(ignored)`, including attachments and paths in excluded folders. Their paths and times do not affect findings or which files you can quarantine or restore.
 
 For non-dry deletions and pulls, an unsafe filename stops review even for an attachment. The command skips other non-Markdown files. Markdown paths must be relative to the vault and outside `.obsidian`, `.trash` and `_debug_remotely_save`, even if the notes no longer exist.
 
