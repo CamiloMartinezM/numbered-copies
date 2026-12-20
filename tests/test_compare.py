@@ -705,35 +705,42 @@ def test_damaged_second_restore_file_stops_before_any_move(
     assert not _contents(backup / "originals")
 
 
-@pytest.mark.parametrize("folder", ["staged", "files"])
+@pytest.mark.parametrize("folder", ["staged", "files", "vault"])
 def test_damage_after_first_install_stops_before_moving_second_note(
     trees: tuple[Path, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     folder: str,
 ) -> None:
-    """A later change leaves the first restore in place and the second note untouched."""
+    """Recheck the second live note and both saved versions after the first install."""
     vault, mirror, backup = trees
     _write(vault / "next.md", b"old", 0)
     _group(mirror, "next.md")
     sources = _contents(mirror)
+    changed_folder = vault if folder == "vault" else backup / folder
     rename = cleanup.rename_without_replacing
 
     def damage_after_install(source: Path, target: Path) -> None:
-        """Damage the next note's saved file once the first replacement is live."""
+        """Change one version of the second note once the first replacement is live."""
         rename(source, target)
         if target == vault / "Note.md":
-            (backup / folder / "next.md").write_bytes(b"edit")
+            # Match the live note's size and timestamp so only its digest reveals the edit.
+            _write(changed_folder / "next.md", b"bad", 0)
 
     monkeypatch.setattr(cleanup, "rename_without_replacing", damage_after_install)
     assert _apply(vault, mirror, backup, "--restore", "next.md") == 3
-    assert _contents(vault) == {"Note.md": b"old and new", "next.md": b"old"}
+    live = b"bad" if folder == "vault" else b"old"
+    assert _contents(vault) == {"Note.md": b"old and new", "next.md": live}
     assert _contents(mirror) == sources
     assert _contents(backup / "originals") == {"Note.md": b"old"}
     out = " ".join(capsys.readouterr().out.split())
+    if folder == "vault":
+        assert "Note changed" in out
+        assert _contents(backup / "files") == {"Note.md": b"old", "next.md": b"old"}
+        assert _contents(backup / "staged") == {"next.md": b"old and new"}
     assert "Keep sync paused" in out
-    assert "manifest.json" in out
-    assert "originals/" in out
+    for name in ("manifest.json", "originals/", "files/", "staged/"):
+        assert name in out
 
 
 @pytest.mark.parametrize("arrival", ["edit", "occupy"])
