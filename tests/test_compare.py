@@ -709,7 +709,9 @@ def test_late_edit_or_taken_original_is_never_overwritten(
         assert note.read_bytes() == b"old"
 
 
-@pytest.mark.parametrize("event", ["arrival", "interrupt", "changed source", "late write"])
+@pytest.mark.parametrize(
+    "event", ["arrival", "interrupt", "changed source", "mirror link", "late write"]
+)
 def test_stop_after_move_with_recovery_record_and_guidance(
     trees: tuple[Path, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -744,6 +746,8 @@ def test_stop_after_move_with_recovery_record_and_guidance(
                 raise KeyboardInterrupt
             if event == "arrival":
                 note.write_bytes(b"keep me")
+            elif event == "mirror link":
+                make_folder_link(mirror / "note (1) (1).md", backup / "files")
             else:
                 (mirror / "note (1).md").write_bytes(b"changed")
 

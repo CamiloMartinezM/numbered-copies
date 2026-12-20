@@ -426,7 +426,7 @@ def _check_group(item: Restore) -> None:
         OSError: If the group no longer matches the review.
     """
     group = item.group
-    if not group_unchanged(group) or any(
+    if not group_unchanged(group, include_related_junctions=True) or any(
         not cleanup.matches(file, item.hashes[n]) for n, file in group.copies.items()
     ):
         raise OSError(f"Mirror group changed: {group.plain_path}")

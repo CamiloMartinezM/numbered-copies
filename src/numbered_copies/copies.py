@@ -549,11 +549,14 @@ def groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[P
     return groups, [folder / name for name in lone_names if name not in grouped]
 
 
-def group_unchanged(group: Group) -> bool:
+def group_unchanged(group: Group, *, include_related_junctions: bool = False) -> bool:
     """Rebuild the ladder to catch new slots, collisions and nested groups before moving.
 
     Args:
         group: The group as checked.
+        include_related_junctions: Count junctions in parent and child groups as the
+            mirror comparison does. A junction at the group's own plain name or a copy
+            number always occupies that name.
 
     Returns:
         bool: Whether its membership, names and metadata are unchanged.
@@ -563,9 +566,11 @@ def group_unchanged(group: Group) -> bool:
     """
     fileops.check_folders(group.folder)
     names = set()
-    for name in _related_names(group.plain_name, os.listdir(group.folder)):
+    for name, member in _related_names(group.plain_name, os.listdir(group.folder)):
         path = group.folder / name
-        if not S_ISDIR(path.lstat().st_mode) or path.is_junction():
+        if not S_ISDIR(path.lstat().st_mode) or (
+            (member or include_related_junctions) and path.is_junction()
+        ):
             names.add(name)
     current, _ = groups_in_folder(group.folder, names)
     return group in current
@@ -587,12 +592,13 @@ def check_nesting(group: Group, names: Iterable[str]) -> None:
     original = {copy.path.name for copy in group.copies.values()}
     known = {group_key(name) for name in original} | {key}
     files = set()
-    for name in _related_names(group.plain_name, names):
+    for name, _ in _related_names(group.plain_name, names):
         if group_key(name) in known:
             continue
         path = group.folder / name
         try:
-            if not S_ISDIR(path.lstat().st_mode) or path.is_junction():
+            # lstat reports Windows junctions as directories. The scan prunes them.
+            if not S_ISDIR(path.lstat().st_mode):
                 files.add(name)
         except FileNotFoundError:
             continue
@@ -603,7 +609,7 @@ def check_nesting(group: Group, names: Iterable[str]) -> None:
         raise OSError(f"nested copies involving {group.plain_name} (rule 9)")
 
 
-def _related_names(plain_name: str, names: Iterable[str]) -> Iterator[str]:
+def _related_names(plain_name: str, names: Iterable[str]) -> Iterator[tuple[str, bool]]:
     """Select possible members of the group, its parent or its children before reading metadata.
 
     Args:
@@ -611,7 +617,8 @@ def _related_names(plain_name: str, names: Iterable[str]) -> Iterator[str]:
         names: A fresh folder listing, including directories.
 
     Yields:
-        Names that can affect membership or nesting, even without the intervening plain file.
+        Each name that can affect membership or nesting and whether it belongs directly
+        to the planned group.
     """
     key = group_key(plain_name)
     parent = parse_copy_name(plain_name)
@@ -625,18 +632,19 @@ def _related_names(plain_name: str, names: Iterable[str]) -> Iterator[str]:
         if not folded.startswith(prefix):
             continue
         if folded in keys:
-            yield name
+            yield name, folded == key
             continue
         parsed = parse_copy_name(name)
         if parsed is None:
             continue
-        if group_key(parsed[0]) in keys:
-            yield name
+        plain_key = group_key(parsed[0])
+        if plain_key in keys:
+            yield name, plain_key == key
             continue
         # A child's plain name is itself a copy of this group, as in x (2) (1).md.
         child = parse_copy_name(parsed[0])
         if child is not None and group_key(child[0]) == key:
-            yield name
+            yield name, False
 
 
 def _stat_copy(path: Path, number: int) -> CopyFile:

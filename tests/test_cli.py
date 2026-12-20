@@ -710,7 +710,7 @@ def test_trust_does_not_cover_numbered_folders_or_incomplete_scans(
     assert not kept.exists()
 
 
-@pytest.mark.parametrize("change", ["bytes", "alias", "nested"])
+@pytest.mark.parametrize("change", ["bytes", "alias", "nested", "numbered link"])
 def test_trust_rechecked_after_backup_before_any_move(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -728,11 +728,15 @@ def test_trust_rechecked_after_backup_before_any_move(
             source.hardlink_to(kept)
         elif change == "nested":
             (root / "a (1) (1).md").write_bytes(b"new")
+        elif change == "numbered link":
+            make_folder_link(root / "a (2).md", trusted)
         else:
             source.write_bytes(b"bad")
             _set_mtime(source, T0)
 
-    before_first_call(monkeypatch, cleanup, "_append_journal", invalidate)
+    # A new copy name can be taken even after the ordinary check for extra files.
+    hook = "trusted_match" if change == "numbered link" else "_append_journal"
+    before_first_call(monkeypatch, cleanup, hook, invalidate)
     assert (
         _run("clean", root, "--trust-from", trusted, "--apply", "--yes", "--backup-dir", backup)
         == 1
@@ -1681,7 +1685,9 @@ def test_bad_keep_all_refuses_whole_selection(
     assert copy.exists()
 
 
-@pytest.mark.parametrize("occupant", ["alias", "case", "directory", "link", "lone", "group"])
+@pytest.mark.parametrize(
+    "occupant", ["alias", "case", "directory", "link", "numbered link", "lone", "group"]
+)
 def test_keep_all_refuses_taken_names_before_cleanup(
     root: Path, tmp_path: Path, occupant: str
 ) -> None:
@@ -1698,6 +1704,10 @@ def test_keep_all_refuses_taken_names_before_cleanup(
         target.mkdir()
     elif occupant == "link":
         make_dangling_link(target, tmp_path)
+    elif occupant == "numbered link":
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        make_folder_link(root / "b (2).md", outside)
     elif occupant == "lone":
         (root / "B - 1 (2001).md").write_bytes(b"another")
     else:

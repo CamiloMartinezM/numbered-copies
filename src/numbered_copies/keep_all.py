@@ -68,11 +68,10 @@ def check_names(group: Group, *, renamed: int = 0) -> None:
     fileops.check_folders(group.folder)
     names = set(os.listdir(group.folder))
     expected: set[str] = set()
-    keys = {spelling_key(group.plain_name)}
+    reserved = {spelling_key(group.plain_name)}
     for number, copy in group.copies.items():
         target = copy.separate_path
-        keys.add(spelling_key(copy.path.name))
-        keys.add(spelling_key(target.name))
+        reserved.add(spelling_key(target.name))
         if number <= renamed:
             expected.add(target.name)
             continue
@@ -84,6 +83,7 @@ def check_names(group: Group, *, renamed: int = 0) -> None:
         raise FileExistsError(f"destination already taken: {target}")
     for name in expected - names:
         raise OSError(f"expected name missing: {group.folder / name}")
+    keys = reserved | {spelling_key(copy.path.name) for copy in group.copies.values()}
     for name in names - expected:
         parsed = parse_copy_name(name)
         path = group.folder / name
@@ -91,8 +91,11 @@ def check_names(group: Group, *, renamed: int = 0) -> None:
             raise FileExistsError(f"conflicting name: {path}")
         if parsed is None or spelling_key(parsed[0]) not in keys:
             continue
-        # A numbered folder cannot form a group. A link still occupies the name.
-        if not S_ISDIR(path.lstat().st_mode) or path.is_junction():
+        # A junction cannot nest a source copy, but it still occupies a numbered
+        # sibling of the plain file or a destination.
+        if not S_ISDIR(path.lstat().st_mode):
             raise FileExistsError(f"conflicting numbered file: {path}")
+        if spelling_key(parsed[0]) in reserved and path.is_junction():
+            raise FileExistsError(f"junction occupies a numbered name: {path}")
     if renamed:
         check_nesting(group, names)
