@@ -24,7 +24,7 @@ from numbered_copies.cli import app
 from numbered_copies.compare import compare_folders
 from numbered_copies.copies import ScanResult, scan_folder
 from numbered_copies.rules import check_folder, fingerprint, format_time
-from scripts.make_demo_gif import SHOWN_BACKUPS, run_command, run_demo
+from scripts import make_demo_gif as demo
 from tests.helpers import (
     T0,
     before_first_call,
@@ -3353,36 +3353,61 @@ def test_clean_help_names_the_default_backup_folder(
     assert "originals/" in help_text
 
 
-@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize(
+    ("linked", "spaces"),
+    [(False, ""), (False, " "), (True, "  "), (True, "\u00a0")],
+    ids=["unwrapped", "space", "linked-adjacent-spaces", "linked-nbsp"],
+)
 def test_demo_commands_in_temporary_folder(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, linked: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, linked: bool, spaces: str
 ) -> None:
-    """The demo checks and cleans its sample notes even through a linked temporary folder."""
-    temporary = tmp_path / "temporary folder"
+    """The demo checks and cleans its notes with unwrapped and wrapped temporary paths."""
+    monkeypatch.setattr(demo, "COLUMNS", 80 if spaces else 400)
+    # A full line of x's makes Rich drop the following spaces in both path reports.
+    prefix = f"temp {'x' * demo.COLUMNS}{spaces}" if spaces else "temporary  "
+    temporary = tmp_path / f"{prefix}demo-root"
     temporary.mkdir()
     if linked:
         make_folder_link(tmp_path / "link", temporary)
         temporary = tmp_path / "link"
     monkeypatch.setattr(tempfile, "tempdir", str(temporary))
 
-    before, check, clean, after = run_demo()
+    before, check, clean, after = demo.run_demo()
 
+    for output in (check, clean):
+        assert f"\x1b[1mFolder:\x1b[0m {demo.SHOWN_FOLDER}" in output.splitlines()
+        assert "demo-root" not in output
     assert "thesis.tex" in check
-    assert f"Backups, originals and records: {SHOWN_BACKUPS}" in clean
+    assert f"Backups, originals and records: {demo.SHOWN_BACKUPS}" in clean.splitlines()
     assert "meeting-notes (3).md" in {name for name, *_ in before}
     assert "meeting-notes (3).md" not in {name for name, *_ in after}
     assert not any(temporary.iterdir())
 
 
+def test_demo_rejects_a_different_unwrapped_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two spaces inside a line cannot be replaced with one."""
+    monkeypatch.setattr(demo, "COLUMNS", 400)
+    heading = f"\x1b[1mFolder:\x1b[0m {tmp_path / 'one space'}"
+    result = subprocess.CompletedProcess(["check"], 2, heading.encode(), b"")
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=result))
+
+    with pytest.raises(RuntimeError, match="does not name the folder") as stopped:
+        demo.run_command(tmp_path / "one  space", "check")
+    assert heading in str(stopped.value)
+
+
 def test_demo_stops_on_unexpected_exit_codes_and_includes_stderr(tmp_path: Path) -> None:
     """An empty demo or a failed cleanup cannot produce a misleading animation."""
     with pytest.raises(RuntimeError, match="check exited 0, expected 2"):
-        run_command(tmp_path, "check")
+        demo.run_command(tmp_path, "check")
     with pytest.raises(RuntimeError, match="clean exited") as stopped:
-        run_command(tmp_path, "clean", "--unknown")
+        demo.run_command(tmp_path, "clean", "--unknown")
     assert "--unknown" in str(stopped.value)
-    with pytest.raises(RuntimeError, match="--unknown"):
-        run_command(tmp_path, "check", "--unknown")
+    with pytest.raises(RuntimeError, match="does not name the folder") as stopped:
+        demo.run_command(tmp_path, "check", "--unknown")
+    assert "--unknown" in str(stopped.value)
 
 
 def test_folder_must_exist(tmp_path: Path) -> None:

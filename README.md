@@ -461,6 +461,6 @@ git config core.hooksPath .githooks   # once per clone: lint and type gate on co
 
 GitHub Actions runs the same checks on every pull request and every push to `main`, with the tests on Linux, macOS and Windows under Python 3.12, 3.13 and 3.14, and keeps the test and coverage badges above up to date. The test badge counts successful test runs across the matrix, excluding skips. A failure in any job turns it red.
 
-The animation at the top is drawn by `scripts/make_demo_gif.py`, which runs `check` and `clean` on a demo folder in a temporary folder and draws what they print. After a change to that output, draw it again with `uv run python scripts/make_demo_gif.py`.
+After changing what `check` or `clean` prints, redraw the animation at the top with `uv run python scripts/make_demo_gif.py`. The generator resolves its own temporary folder before running both commands there. It shows `~/Sync/Notes` and a sample backup path even when the real paths wrap across lines. The CLI still refuses paths through symlinks or Windows junctions.
 
 `docs/design.md` explains why the tool works the way it does; `AGENTS.md` and `CODING_STANDARDS.md` hold the working rules for contributors and coding agents.
