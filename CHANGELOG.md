@@ -64,6 +64,8 @@
 
 - `scan`, `check` and `clean` now count each path once in the file and byte totals, even when it belongs to two nested groups. Both groups still list the shared file (#114).
 
+- Corrected the README example for rule 9 to show why two groups can be nested even when they share no file (#180).
+
 - `check --diff` uses less memory for large rewrites. It still shows the first 40 lines of each diff and counts the rest without storing them (#123).
 - `check --diff` now distinguishes tabs from spaces on added and removed lines. A hint explains `\t` and `\\` on lines marked `[escaped]` (#177).
 
