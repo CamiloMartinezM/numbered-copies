@@ -244,15 +244,11 @@ def format_size_bytes(
     size_bytes_int = max(0, int(size_bytes))
 
     if style == "detailed":
-        if size_bytes_int == 0:
-            return "0.0000 MB (0.0000 GB)"
         mb = size_bytes_int / (1024**2)
         gb = size_bytes_int / (1024**3)
         return f"{mb:,.4f} MB ({gb:,.4f} GB)"
 
     if style == "bytes_and_gib":
-        if size_bytes_int == 0:
-            return "0 bytes (0.0000 GiB)"
         gib = float(size_bytes_int) / (1024.0**3)
         return f"{size_bytes_int} bytes ({gib:.4f} GiB)"
 
