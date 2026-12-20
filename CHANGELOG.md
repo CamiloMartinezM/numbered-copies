@@ -49,6 +49,8 @@
 
 - `compare --restore` now shows rule 10 in the preview and before confirmation when a selected note's mirror group is inside a numbered folder. The warning names the outermost numbered folder below the mirror root (#175).
 
+- `compare` keeps each finding and restore preview on one line so you can copy long printable paths into `--restore`. Nonprinting characters appear as escapes (#176).
+
 - `compare --restore` now stops at the first extra byte if a vault snapshot or staged replacement grows during verification. Each check uses the reviewed size of the corresponding note or kept copy (#186).
 
 - `check` and `clean` release decoded text after checking each group, keeping character counts and hashes. `check --diff` retains the checked text for previews of warned and flagged groups (#122).

@@ -463,7 +463,7 @@ def compare(
         findings = compare_folders(vault, mirror)
         for finding in findings:
             detail = f" ({finding.detail})" if finding.detail else ""
-            _console.print(Text(f"{finding.status}  {finding.path}{detail}"))
+            _print_line(f"{finding.status}  {finding.path}{detail}")
         if not restore:
             _console.print(f"Read-only comparison. {len(findings)} result(s).")
             return int(any(f.incomplete for f in findings))
@@ -474,7 +474,7 @@ def compare(
     for item in plan:
         name = item.note.path.relative_to(vault).as_posix()
         source = item.group.kept.path.relative_to(mirror).as_posix()
-        _console.print(Text(f"Restore {name} from {source}"))
+        _print_line(f"Restore {name} from {source}")
         for warning in item.warnings:
             _print_line(f"  Warning for {name} (rule {warning.rule}): {warning.detail}")
     if not apply:

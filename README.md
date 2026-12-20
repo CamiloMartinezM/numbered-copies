@@ -172,6 +172,8 @@ numbered-copies compare ~/Vault ~/Mirror --restore "Ideas/Travel.md" --restore N
 
 Only a possible revert in an unflagged group is eligible. Specify the **exact vault spelling** of each relative path, once per `--restore`. An invalid selection or incomplete scan blocks the whole request. Each invocation checks the current files afresh.
 
+`compare` writes each finding and restore preview on one line. You can copy a printable vault path into `--restore` with its case and repeated spaces intact. Nonprinting characters appear as escapes.
+
 Review the warnings for each selected note in the preview and before confirmation. If the mirror group is inside a numbered folder, rule 10 names the outermost such folder below the mirror root. The root itself does not count. Warnings leave the note eligible, so check the actual files before proceeding.
 
 With `--apply`, the command asks for confirmation unless you pass `--yes`. The backup folder must be empty or missing, outside both trees and on the vault's filesystem. The mirror stays unchanged.

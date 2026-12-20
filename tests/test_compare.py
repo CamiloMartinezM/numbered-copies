@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import BinaryIO
 
 import pytest
+from rich.console import Console
 
-from numbered_copies import cleanup, compare, fileops
+from numbered_copies import cleanup, cli, compare, fileops
 from tests import manifests
 from tests.helpers import before_first_call, deny_path, make_folder_link, make_hard_link, run_cli
 
@@ -64,6 +65,45 @@ def test_read_only_comparison_prioritizes_hashes_then_strict_time(
     assert "Dry run" in capsys.readouterr().out
     assert before == (_contents(vault), _contents(mirror))
     assert not backup.exists()
+
+
+def test_long_compare_path_can_be_copied_into_restore(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the exact vault spelling and both preview paths intact at 80 columns."""
+    monkeypatch.setattr(cli, "_console", Console(width=80, highlight=False))
+    vault, mirror = tmp_path / "vault", tmp_path / "mirror"
+    title = "[red] Travel  Plans for the Summer Conference and Research Workshop"
+    name = f"Ideas (1)/2026/{title}.md"
+    _write(vault / name, b"old", 0)
+    _group(mirror, f"ideas (1)/2026/{title}.md", kept=b"old\nnew")
+    before = _contents(vault), _contents(mirror)
+
+    assert _compare(vault, mirror) == 0
+    finding = capsys.readouterr().out.splitlines()[0]
+    selection = finding.removeprefix("possible revert  ").partition(" (matches ")[0]
+    assert selection == name
+    assert finding.endswith(f"kept {title} (1).md)")
+    assert _compare(vault, mirror, "--restore", selection) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert f"Restore {name} from ideas (1)/2026/{title} (1).md" in lines
+    assert f"  Warning for {name} (rule 10): inside the numbered folder ideas (1)" in lines
+    assert before == (_contents(vault), _contents(mirror))
+
+
+def test_compare_escapes_nonprinting_names(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Make an invisible character visible in both the finding and the restore preview."""
+    vault, mirror, _ = trees
+    name = "Draft\u200b.md"
+    _write(vault / name, b"old", 0)
+    _group(mirror, name)
+    assert _compare(vault, mirror, "--restore", name) == 0
+    out = capsys.readouterr().out
+    assert "\u200b" not in out
+    assert r"possible revert  Draft\u200b.md" in out
+    assert r"Restore Draft\u200b.md from Draft\u200b (1).md" in out
 
 
 @pytest.mark.parametrize("apply", [False, True])
