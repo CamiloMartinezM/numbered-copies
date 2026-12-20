@@ -1478,6 +1478,63 @@ def test_nesting_after_planning_skips_the_group_like_a_fresh_check(
     assert not list((backup / "originals").iterdir())
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires a Windows directory junction")
+@pytest.mark.parametrize("decision", ["ordinary", "trust-from", "keep-all"])
+def test_junction_named_like_a_nested_copy_is_pruned_throughout_cleanup(
+    root: Path, tmp_path: Path, decision: str
+) -> None:
+    """A junction beside copy 1 cannot make a second group with it.
+
+    Args:
+        root: Source folder containing the real files and the junction.
+        tmp_path: Parent of the junction target, backup and any trusted folder.
+        decision: How the group qualified for cleanup.
+    """
+    contents = _growing(3) if decision == "ordinary" else ["longer", "one", "two"]
+    plain, first, kept = _ladder(root, "x.md", contents)
+    target = tmp_path / "outside"
+    untouched = _ladder(target, "other.md", ["old", "new"])
+    junction = root / "x (1) (1).md"
+    make_folder_link(junction, target)
+    assert junction.is_junction()
+
+    scan = scan_folder(root)
+    assert scan.files_scanned == 3
+    assert scan.numbered_dirs == []
+    (group,) = scan.groups
+    assert not group.nested
+    report = check_folder(scan)
+    assert report.rule_counts()[9] == {Status.GREEN: 1}
+    if decision == "trust-from":
+        trusted = tmp_path / "trusted"
+        _ladder(trusted, "x.md", [contents[2]])
+        report = check_folder(scan, trust_from=trusted)
+        assert report.groups[0].trusted_path == trusted / "x.md"
+    elif decision == "keep-all":
+        review = Review(fingerprint(report.groups[0].contents), keep_all=True)
+        report = _check(root, {"x.md": review})
+    else:
+        assert report.verdict is Status.GREEN
+    planned = plan_cleanup(report, skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "done"
+    assert junction.is_junction()
+    assert [p.read_bytes() for p in untouched] == [b"old", b"new"]
+    assert not first.exists()
+    assert not kept.exists()
+    if decision == "keep-all":
+        assert plain.read_bytes() == b"longer"
+        assert (root / "x - 1.md").read_bytes() == b"one"
+        assert (root / "x - 2.md").read_bytes() == b"two"
+    else:
+        assert plain.read_bytes() == contents[2].encode()
+        assert (backup / "originals" / first.name).read_bytes() == contents[1].encode()
+        assert (backup / "originals" / plain.name).read_bytes() == contents[0].encode()
+
+
 @pytest.mark.parametrize(
     ("name", "lone"),
     [

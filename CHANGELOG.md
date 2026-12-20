@@ -94,6 +94,7 @@
 - Cleanup flushes newly created backup parents where supported and reports disk errors. It rechecks the group after flushing the journal, catches extra hard links and directory links, and refuses broken backup paths before confirmation (#64–#67, #71).
 - `clean --apply` rechecks for nested groups under rule 9 after flushing the journal and as files move. New nesting skips the group before its first move or stops the run after a move or rename. If the folder cannot be listed before the final rename, the kept copy stays numbered (#99).
 - `clean --apply` now checks which names can affect the group before reading metadata for rule 9. A permission error on an unrelated entry such as `xylograph.png` no longer skips or stops cleanup of `x.md` (#171).
+- On Windows, `clean` now ignores junctions named like nested copies when rechecking rule 9, including for `--trust-from` and `keep-all`. A junction at a destination still blocks the move or rename (#172).
 - When locating the kept copy, `clean --apply` now searches other copy numbers only if neither the expected name nor the plain name holds the right content. This saves work in large folders while keeping every fresh folder check (#124).
 - The manifest and journal preserve filesystem names that cannot be encoded directly as UTF-8. Recovery instructions explain how to distinguish recorded moves from verified backups, including in skipped groups (#69, #70).
 

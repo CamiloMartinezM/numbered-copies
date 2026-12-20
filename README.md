@@ -378,9 +378,11 @@ Every group goes through steps 1 to 3. Ordinary cleanup then follows steps 4 and
 
 1. Check size, modification time and SHA-256 for each copy. Check for obstacles such as locks or an occupied plain name. Windows checks for read-only files and for programs that deny delete access. Linux and macOS require write and search permission on the group's folder.
 2. Save every copy, including the kept copy, under `files/`. Create each snapshot exclusively, flush it, verify its hash and record the verified backups in the journal.
-3. After the journal flush, check all copies again and list the folder. For an automatic acceptance, recheck the trusted file and rebuild the ladder before the first move. A change, lost match or extra file skips the group. Links count even if they point to directories or missing targets. A numbered folder alone does not count.
+3. After the journal flush, check all copies again and list the folder. For an automatic acceptance, recheck the trusted file and rebuild the ladder before the first move. A change, lost match or extra file skips the group. A link at the plain name or a copy number counts as occupied even if its target is missing. A numbered folder alone does not count.
 4. Move the other files into `originals/` from the highest number down to the plain file. Check each file immediately before the move, record the move, then verify the moved file. A mismatch stops the run before the next change. Keep both versions for comparison.
 5. Find the kept copy by hash, even if a sync client has renumbered it, and give it the plain name. Record the rename and verify that the plain file holds the kept copy's contents and no other file in the group remains.
+
+On Windows, a junction named `x (1) (1).md` beside `x.md` and `x (1).md` stays outside the scan and the rule 9 nesting checks. Cleanup leaves the junction and its contents alone. A junction at a move or rename destination still blocks that operation.
 
 For `keep-all`, cleanup rechecks the group and destinations after the snapshots and journal are flushed. It renames each numbered file in place, records each rename and verifies all final names and contents, including the unchanged plain file. No original from this group moves to `originals/`.
 
