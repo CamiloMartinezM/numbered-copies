@@ -3254,6 +3254,62 @@ def test_record_failure_after_several_groups_reports_what_survived(
         assert not (backup / "files" / "d.md").exists()
 
 
+@pytest.mark.parametrize("decision", ["ordinary", "trust-from", "keep-all"])
+def test_progress_includes_the_rename_when_both_records_fail(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    """The callback and exception still report the rename missing from both records.
+
+    Args:
+        root: Source folder.
+        tmp_path: Parent of the backup and any trusted folder.
+        monkeypatch: Blocks both records after a real rename.
+        decision: How the group qualified for cleanup.
+    """
+    contents = _growing(2) if decision == "ordinary" else ["longer", "new"]
+    plain, kept = _ladder(root, "a.md", contents)
+    target = root / "a - 1.md" if decision == "keep-all" else plain
+    if decision == "trust-from":
+        trusted = tmp_path / "trusted"
+        _ladder(trusted, "a.md", ["new"])
+        report = check_folder(scan_folder(root), trust_from=trusted)
+        assert report.groups[0].trusted_path == trusted / "a.md"
+    else:
+        report = _check(root)
+    if decision == "keep-all":
+        review = Review(fingerprint(report.groups[0].contents), keep_all=True)
+        report = _check(root, {"a.md": review})
+    planned = plan_cleanup(report, skip_flagged=False)
+    backup = tmp_path / "backup"
+    progress: list[cleanup.GroupOutcome] = []
+
+    def block_records() -> None:
+        """Preserve the journal so far and prevent the manifest update."""
+        (backup / "journal.jsonl").rename(backup / "saved.jsonl")
+        (backup / "manifest.json.tmp").mkdir()
+
+    _after_moving(monkeypatch, kept, block_records)
+    with pytest.raises(CleanupStoppedError, match="earlier snapshot") as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup, on_group=progress.append)
+
+    assert "journal.jsonl may be missing" in str(stopped.value)
+    assert progress == stopped.value.outcomes
+    (outcome,) = progress
+    assert (outcome.group, outcome.status) == ("a.md", "stopped")
+    assert target.read_bytes() == contents[1].encode()
+    assert outcome.actions[-1] == {
+        "action": "rename",
+        "from": str(kept),
+        "to": str(target),
+        "sha256": _sha(target),
+    }
+    assert _manifest(backup)["groups"] == []
+    saved = (backup / "saved.jsonl").read_bytes().splitlines()
+    assert [json.loads(row) for row in saved] == [
+        {"group": "a.md", **action} for action in outcome.actions[:-1]
+    ]
+
+
 def test_failed_manifest_after_a_skip_points_to_earlier_backups(
     root: Path, tmp_path: Path
 ) -> None:
