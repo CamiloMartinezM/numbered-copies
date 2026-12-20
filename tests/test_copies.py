@@ -290,16 +290,25 @@ def test_scan_groups_names_that_differ_in_case(tmp_path: Path) -> None:
     assert group.slot_collisions == {}
 
 
-def test_grouping_folds_case_without_normalizing_unicode(tmp_path: Path) -> None:
-    """Only the copy with the same accent encoding belongs to the plain file."""
-    names = {"CAFÉ.md", "café (1).md", "cafe\u0301 (2).md"}
+@pytest.mark.parametrize(
+    ("plain", "copy_name", "lone_name"),
+    [
+        ("CAFÉ.md", "café (1).md", "cafe\u0301 (2).md"),
+        ("Fußbälle (5).md", "FUSSBÄLLE (5) (1).md", "FUSSBA\u0308LLE (5).md"),
+    ],
+)
+def test_grouping_folds_case_without_normalizing_unicode(
+    tmp_path: Path, plain: str, copy_name: str, lone_name: str
+) -> None:
+    """Only the decomposed spelling stays lone, even when the plain file is numbered."""
+    names = {plain, copy_name, lone_name}
     for name in names:
         _write(tmp_path / name)
 
     (group,), lone = copies.groups_in_folder(tmp_path, names)
 
-    assert [copy.path.name for copy in group.all_copies] == ["CAFÉ.md", "café (1).md"]
-    assert [path.name for path in lone] == ["cafe\u0301 (2).md"]
+    assert [copy.path.name for copy in group.all_copies] == [plain, copy_name]
+    assert [path.name for path in lone] == [lone_name]
 
 
 def test_scan_finds_a_plain_file_spelled_differently(tmp_path: Path) -> None:
