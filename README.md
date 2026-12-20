@@ -106,7 +106,9 @@ If the scan root or any of its ancestors is a symlink or Windows junction, the c
 
 If multiple files share a copy number, `scan` and `check` list each file and mark the shared number. The JSON report marks every affected file with `"collision": true`. Only the first name in sorted order for each number is read. The other files have sizes and times, with `null` for content fields. Rule 9 keeps the group flagged and prevents cleanup.
 
-Before scanning, `check` validates both report paths. Their parent folders must exist. Use different files for `--json`, `--write-flagged` and `--accept`, even when multiple names refer to the same file. Each destination must be new, empty or an earlier report of the same kind. A flagged report is reusable only while all entries remain commented out. Save your review under a separate name before requesting another report.
+Before scanning, `check` validates both report paths. Their parent folders must exist. Use different files for `--json`, `--write-flagged` and `--accept`, even when multiple names refer to the same file. Windows ignores trailing dots and spaces in ordinary paths, so `report` and `report.` conflict even before the file exists. Linux and macOS keep those characters as part of the filename.
+
+Each destination must be new, empty or an earlier report of the same kind. A flagged report is reusable only while all entries remain commented out. Save your review under a separate name before requesting another report.
 
 `check --json` recognizes an earlier report by its versioned tool name and the structure of its records, including rule counts, results, paths, groups and copies. This cannot prove who wrote the file. A file that matches the format can be overwritten, including any extra fields you added. Keep annotations in a separate file.
 
