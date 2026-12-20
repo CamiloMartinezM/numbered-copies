@@ -139,8 +139,8 @@ class GroupOutcome:
             or ``"stopped"`` for a problem after a move. A journal failure ends the run
             even when the group was skipped.
         detail: A short explanation.
-        actions: Backups, moves and renames performed, including any verified backups
-            of a skipped group.
+        actions: Backups, moves and renames performed. Backup records describe the
+            snapshots when first verified, even if a later check skips the group.
     """
 
     group: str
@@ -460,9 +460,9 @@ def apply_cleanup(
 ) -> list[GroupOutcome]:
     """Clean the planned groups one by one, backing up every copy before moving any.
 
-    Recheck the group and the paths to its snapshots and originals after flushing the
-    backups and their journal entries. Check for nesting again as files move or change
-    names. These checks do not lock out concurrent writers.
+    After flushing the backup journal entries, verify every snapshot against its
+    reviewed size and hash before rechecking the live group and destinations. Check for
+    nesting again as files move or change names. These checks do not lock out concurrent writers.
     For keep-all, rename each numbered file in place. Otherwise move older originals
     from the highest number down, verifying each before and after the move. Find the
     kept copy by hash and give it the plain name. Every move and
@@ -747,7 +747,7 @@ def _recovery_guidance(
 ) -> str:
     """Say what the backup folder holds when a record could not be written, by cause.
 
-    Every nonempty action list starts with a verified backup, even for a skipped group.
+    A recorded backup can be missing or changed by the time the group is skipped.
 
     Args:
         journal: Journal and reservation for this run.
@@ -777,8 +777,8 @@ def _recovery_guidance(
         return text + "Verify this run's journal.jsonl and the files for later actions."
     if any(outcome.actions for outcome in outcomes):
         text += (
-            "Look in files/ for verified backups, originals/ for moved files and the "
-            "source folder for renames. "
+            "Look in files/ for snapshots, originals/ for moved files and the "
+            "source folder for renames. Verify each snapshot against the plan's SHA-256. "
         )
     if manifest_written:
         text += "manifest.json holds the plan and what was done, this group included. "
@@ -983,8 +983,7 @@ def _clean_group(
     if group.folder.stat().st_dev != journal.backup.directory.st_dev:
         return GroupOutcome(name, "skipped", "backup is on a different filesystem", actions)
 
-    # 2. Back up every copy, the kept one first, flush each backup to disk, and verify it after the
-    # flush, so that nothing done to the file can change a backup unnoticed.
+    # 2. Back up every copy, the kept one first, and verify each backup after flushing it.
     files, originals = _backup_folders(backup_dir, root, group.folder)
     fileops.check_folders(files, create=True)
     fileops.check_folders(originals, create=True)
@@ -1012,20 +1011,32 @@ def _clean_group(
             }
         )
 
-    # Finish all preparatory I/O before the final group check. A sync client can edit a
-    # copy or add a new one while the directories and the journal are being flushed.
+    # Record the backups before rechecking them, even if the group ends up skipped.
     _check_group_folders(folders)
     _flush_backup_folders(backup_dir, files, originals)
     _append_journal(journal, name, actions)
 
-    # 3. Every copy, the kept one too, must still be what the check saw, now that it is backed up,
-    # and the folder must hold no other file of the group's name, such as a newer copy that a sync
-    # client added since the check.
+    # 3. Finish reading all snapshots before checking any live copy. A sync client can
+    # edit a copy or add a new one during the flushes or these reads.
+    for number, copy in group.copies.items():
+        fileops.check_folders(files)
+        snapshot = files / copy.path.name
+        try:
+            verified = copy.size is not None and fileops.digest_matches(
+                snapshot, copy.size, hashes[number]
+            )
+        except FileNotFoundError:
+            detail = f"backup of {copy.path.name} is missing; nothing moved"
+            return GroupOutcome(name, "skipped", detail, actions)
+        except OSError as error:
+            detail = f"cannot verify backup {snapshot}: {error.strerror or error}; nothing moved"
+            return GroupOutcome(name, "skipped", detail, actions)
+        if not verified:
+            detail = f"backup of {copy.path.name} changed after verification; nothing moved"
+            return GroupOutcome(name, "skipped", detail, actions)
+
     _check_group_folders(folders)
     for number, copy in group.copies.items():
-        snapshot = files / copy.path.name
-        if not S_ISREG(snapshot.lstat().st_mode):
-            raise OSError(f"Expected a regular backup file: {snapshot}")
         if not matches(copy, hashes[number]):
             detail = f"{copy.path.name} changed after its backup; nothing moved"
             return GroupOutcome(name, "skipped", detail, actions)

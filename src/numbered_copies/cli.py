@@ -106,7 +106,7 @@ _PATH_LIST_LIMIT = 20
 _KEEP_ALL_RECOVERY = (
     "Keep sync paused. For keep-all, check both names in the source folder for each "
     "rename in this run's verified manifest.json, even if journal.jsonl lacks the last "
-    "change. Compare with verified backups in files/ before restoring anything."
+    "change. Verify the snapshots in files/ against the plan before restoring anything."
 )
 
 

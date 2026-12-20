@@ -1637,6 +1637,131 @@ def test_a_change_during_the_backup_journal_flush_skips_the_group(
     assert [row["action"] for row in _journal(backup)] == ["backup", "backup"]
 
 
+@pytest.mark.parametrize("decision", ["ordinary", "keep-all"])
+@pytest.mark.parametrize("change", ["missing", "changed"])
+def test_damaged_snapshot_after_journal_flush_skips_only_its_group(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str, change: str
+) -> None:
+    """Keep the live group and the original backup records even if a snapshot is lost.
+
+    Args:
+        root: Source with a second group to clean.
+        tmp_path: Parent of the backup.
+        monkeypatch: Changes a snapshot after the real journal flush.
+        decision: Move older originals or rename the copies in place.
+        change: Remove the plain snapshot or edit the kept one without changing size or time.
+    """
+    plain, kept = _ladder(root, "x.md", _growing(2))
+    before = {p: p.read_bytes() for p in (plain, kept)}
+    _ladder(root, "y.md", _growing(2))
+    report = _check(root)
+    if decision == "keep-all":
+        review = Review(fingerprint(report.groups[0].contents), keep_all=True)
+        report = _check(root, {"x.md": review})
+        assert report.groups[0].keep_all
+    planned = plan_cleanup(report, skip_flagged=False)
+    backup = tmp_path / "backup"
+    snapshot = backup / "files" / (plain if change == "missing" else kept).name
+
+    def damage() -> None:
+        """Change only the snapshot, leaving the reviewed bytes in the source."""
+        if change == "missing":
+            snapshot.unlink()
+        else:
+            info = snapshot.stat()
+            snapshot.write_bytes(b"!" * info.st_size)
+            os.utime(snapshot, ns=(info.st_atime_ns, info.st_mtime_ns))
+            assert snapshot.stat().st_mtime_ns == info.st_mtime_ns
+
+    _after_journal(monkeypatch, "backup", damage)
+    skipped, later = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert skipped.status == "skipped"
+    assert f"backup of {snapshot.name}" in skipped.detail
+    assert change in skipped.detail
+    assert "nothing moved" in skipped.detail
+    assert {p: p.read_bytes() for p in before} == before
+    assert not (root / "x - 1.md").exists()
+    assert not (backup / "originals" / plain.name).exists()
+    assert later.status == "done"
+    record = _manifest(backup)["groups"][0]
+    assert (record["status"], record["detail"]) == ("skipped", skipped.detail)
+    rows = [row for row in _journal(backup) if row["group"] == "x.md"]
+    assert [row["action"] for row in rows] == ["backup", "backup"]
+    assert rows == [{"group": "x.md", **a} for a in record["actions"]]
+    assert {row["path"]: row["sha256"] for row in rows} == {str(p): _sha(p) for p in before}
+
+
+@pytest.mark.parametrize("decision", ["ordinary", "keep-all"])
+@pytest.mark.parametrize("grow", [False, True], ids=["unchanged", "growth"])
+def test_snapshot_reads_after_journal_flush_precede_live_checks(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str, *, grow: bool
+) -> None:
+    """Read each valid snapshot once more and stop at the first extra byte.
+
+    Args:
+        root: Source folder.
+        tmp_path: Parent of the backup.
+        monkeypatch: Counts bytes returned by real snapshot reads after journaling.
+        decision: Ordinary cleanup or reviewed separate names.
+        grow: Extend the kept snapshot after opening it.
+    """
+    plain, kept = _ladder(root, "x.md", _growing(2))
+    report = _check(root)
+    if decision == "keep-all":
+        review = Review(fingerprint(report.groups[0].contents), keep_all=True)
+        report = _check(root, {"x.md": review})
+    planned = plan_cleanup(report, skip_flagged=False)
+    backup = tmp_path / "backup"
+    expected = {p.name: p.stat().st_size for p in (plain, kept)}
+    reads: dict[str, int] = {}
+    real_open = fileops.open_regular_file
+
+    def observe(path: Path) -> BinaryIO:
+        """Count snapshot bytes and check that all reads precede live verification.
+
+        Args:
+            path: File opened after the journal flush.
+
+        Returns:
+            The real open file.
+        """
+        if path.parent == root:
+            assert reads == expected
+        handle = real_open(path)
+        if path.parent != backup / "files":
+            return handle
+        if grow and path.name == kept.name:
+            with path.open("ab") as writer:
+                writer.write(b"more")
+        read = handle.read
+
+        def count(size: int = -1) -> bytes:
+            """Count only bytes delivered to the verifier."""
+            data = read(size)
+            reads[path.name] = reads.get(path.name, 0) + len(data)
+            return data
+
+        monkeypatch.setattr(handle, "read", count)
+        return handle
+
+    _after_journal(
+        monkeypatch, "backup", lambda: monkeypatch.setattr(fileops, "open_regular_file", observe)
+    )
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    if grow:
+        assert outcome.status == "skipped"
+        assert reads[kept.name] == expected[kept.name] + 1
+        assert plain.exists()
+        assert kept.exists()
+    else:
+        assert outcome.status == "done"
+        assert reads == expected
+        assert not kept.exists()
+        assert (root / "x - 1.md").exists() == (decision == "keep-all")
+
+
 @pytest.mark.parametrize("decision", ["ordinary", "trust-from", "keep-all"])
 def test_nesting_during_the_backup_journal_flush_skips_before_any_move(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str
@@ -3066,7 +3191,8 @@ def test_failed_manifest_after_a_skip_points_to_earlier_backups(
     assert (first.status, last.status) == ("done", "skipped")
     assert (backup / "files" / "a.md").is_file()
     assert not last.actions
-    assert "files/ for verified backups" in str(stopped.value)
+    assert "files/ for snapshots" in str(stopped.value)
+    assert "Verify each snapshot against the plan's SHA-256" in str(stopped.value)
     assert "Cleanup skipped this group before moving any file" in str(stopped.value)
 
 
@@ -3752,7 +3878,7 @@ def test_failed_manifest_after_a_skip_does_not_imply_a_move(
         assert not (backup / "journal.jsonl").exists()
     assert "this one included" not in message
     assert "Cleanup skipped this group before moving any file" in message
-    assert ("files/ for verified backups" in message) is backups_made
+    assert ("files/ for snapshots" in message) is backups_made
     assert all(path.exists() for path in [*paths, *b_paths])
 
 
