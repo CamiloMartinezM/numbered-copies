@@ -73,6 +73,8 @@ _AT_FDCWD = -100  # Linux: paths are relative to the current folder
 _RENAME_NOREPLACE = 1  # Linux: `renameat2` flag, fail with EEXIST instead of replacing
 _RENAME_EXCL = 0x4  # macOS: `renamex_np` flag, fail with EEXIST instead of replacing
 
+_GroupStatus = Literal["done", "skipped", "stopped"]
+
 
 @dataclass(frozen=True)
 class PlannedGroup:
@@ -144,7 +146,7 @@ class GroupOutcome:
     """
 
     group: str
-    status: Literal["done", "skipped", "stopped"]
+    status: _GroupStatus
     detail: str
     actions: list[dict[str, object]] = field(default_factory=list)
 
@@ -246,6 +248,42 @@ class _Journal:
                     f"the journal was replaced or linked: {self.path}. "
                     "Do not rely on that file for recovery"
                 )
+
+
+@dataclass
+class _GroupProgress:
+    """One group's actions, shared by its journal entries and its eventual outcome."""
+
+    name: str
+    journal: _Journal
+    actions: list[dict[str, object]] = field(default_factory=list)
+
+    @property
+    def failure_status(self) -> Literal["skipped", "stopped"]:
+        """A failure stops the group once a source has moved or changed names."""
+        if self.actions and self.actions[-1]["action"] != "backup":
+            return "stopped"
+        return "skipped"
+
+    def record_backups(self) -> None:
+        """Journal all verified backups together before the first move or rename."""
+        _append_journal(self.journal, self.name, self.actions)
+
+    def record_change(self, action: dict[str, object]) -> None:
+        """Remember a completed move or rename even if the journal append fails.
+
+        Args:
+            action: The change just made to the group.
+
+        Raises:
+            _RecordError: If the journal cannot be written or flushed.
+        """
+        self.actions.append(action)
+        _append_journal(self.journal, self.name, [action])
+
+    def outcome(self, status: _GroupStatus, detail: str) -> GroupOutcome:
+        """Include all completed actions, even when cleanup ended early."""
+        return GroupOutcome(self.name, status, detail, self.actions)
 
 
 def plan_cleanup(
@@ -570,25 +608,20 @@ def _apply_groups(
         ) from error
     outcomes = []
     for planned in plan.selected:
-        name = planned.report.group.relative_to(root)
-        actions: list[dict[str, object]] = []
+        progress = _GroupProgress(planned.report.group.relative_to(root), journal)
         record_failed = False
         try:
             backup.check()
             outcome = _clean_group(
-                planned,
-                root=root,
-                trust_from=plan.trust_from,
-                journal=journal,
-                actions=actions,
+                planned, root=root, trust_from=plan.trust_from, progress=progress
             )
         except (_RecordError, OSError) as error:
             # A lost reservation or journal ends the run even when the group was skipped.
             record_failed = isinstance(error, _RecordError)
             detail = str(error) if record_failed else f"{type(error).__name__}: {error}"
-            outcome = GroupOutcome(name, _failure_status(actions), detail, actions)
+            outcome = progress.outcome(progress.failure_status, detail)
         except BaseException as interrupt:
-            recorded.append(asdict(GroupOutcome(name, "stopped", "interrupted", actions)))
+            recorded.append(asdict(progress.outcome("stopped", "interrupted")))
             _save_interrupted_run(journal, manifest, interrupt)
             raise
         outcomes.append(outcome)
@@ -625,7 +658,7 @@ def _apply_groups(
                 raise
         if problem is not None:
             raise CleanupStoppedError(
-                f"At {name}, {problem}. No later group was touched. "
+                f"At {progress.name}, {problem}. No later group was touched. "
                 + _recovery_guidance(
                     journal,
                     outcomes,
@@ -934,8 +967,7 @@ def _clean_group(
     *,
     root: Path,
     trust_from: Path | None,
-    journal: _Journal,
-    actions: list[dict[str, object]],
+    progress: _GroupProgress,
 ) -> GroupOutcome:
     """Back up, move, rename, and verify one group.
 
@@ -943,8 +975,7 @@ def _clean_group(
         planned: The group's plan.
         root: The scanned folder.
         trust_from: Independent tree for rechecking automatic acceptances.
-        journal: The journal in the reserved backup folder.
-        actions: List the performed actions are appended to, so they survive an exception.
+        progress: This group's actions and the run journal, retained by the caller.
 
     Returns:
         GroupOutcome: ``"done"``; ``"skipped"`` when a problem is found before the first
@@ -958,9 +989,9 @@ def _clean_group(
         _RecordError: If the reservation or journal fails. The caller ends the run with the group
             ``"skipped"`` before the first move and ``"stopped"`` after it.
     """
+    journal = progress.journal
     backup_dir = journal.backup.folder
     group = planned.report.group
-    name = group.relative_to(root)
     hashes = {number: planned.report.contents[number].sha256 for number in group.copies}
     kept_sha = hashes[group.max_number]
 
@@ -970,18 +1001,18 @@ def _clean_group(
     for number, copy in group.copies.items():
         if not matches(copy, hashes[number]):
             label = "plain file" if number == 0 else f"({number})"
-            return GroupOutcome(name, "skipped", f"{label} changed after the check; untouched")
+            return progress.outcome("skipped", f"{label} changed after the check; untouched")
     renaming = [copy.path for copy, _ in planned.rename]
     blocker = move_blocker(group.folder, renaming + [copy.path for copy in planned.move])
     if not blocker and not planned.report.keep_all:
         blocker = _plain_name_holder(planned)
     if blocker is not None:
-        return GroupOutcome(name, "skipped", f"{blocker}; untouched")
+        return progress.outcome("skipped", f"{blocker}; untouched")
 
     # A group can be on a mount below the scanned root.
     journal.backup.check()
     if group.folder.stat().st_dev != journal.backup.directory.st_dev:
-        return GroupOutcome(name, "skipped", "backup is on a different filesystem", actions)
+        return progress.outcome("skipped", "backup is on a different filesystem")
 
     # 2. Back up every copy, the kept one first, and verify each backup after flushing it.
     files, originals = _backup_folders(backup_dir, root, group.folder)
@@ -996,11 +1027,11 @@ def _clean_group(
             verified = copy_verified(copy.path, backup, hashes[copy.number])
         except FileExistsError:
             detail = f"backup name already taken: {backup}; nothing moved"
-            return GroupOutcome(name, "skipped", detail, actions)
+            return progress.outcome("skipped", detail)
         if not verified:
             detail = f"backup of {copy.path.name} differs; nothing moved"
-            return GroupOutcome(name, "skipped", detail, actions)
-        actions.append(
+            return progress.outcome("skipped", detail)
+        progress.actions.append(
             {
                 "action": "backup",
                 "path": str(copy.path),
@@ -1014,7 +1045,7 @@ def _clean_group(
     # Record the backups before rechecking them, even if the group ends up skipped.
     _check_group_folders(folders)
     _flush_backup_folders(backup_dir, files, originals)
-    _append_journal(journal, name, actions)
+    progress.record_backups()
 
     # 3. Finish reading all snapshots before checking any live copy. A sync client can
     # edit a copy or add a new one during the flushes or these reads.
@@ -1027,21 +1058,21 @@ def _clean_group(
             )
         except FileNotFoundError:
             detail = f"backup of {copy.path.name} is missing; nothing moved"
-            return GroupOutcome(name, "skipped", detail, actions)
+            return progress.outcome("skipped", detail)
         except OSError as error:
             detail = f"cannot verify backup {snapshot}: {error.strerror or error}; nothing moved"
-            return GroupOutcome(name, "skipped", detail, actions)
+            return progress.outcome("skipped", detail)
         if not verified:
             detail = f"backup of {copy.path.name} changed after verification; nothing moved"
-            return GroupOutcome(name, "skipped", detail, actions)
+            return progress.outcome("skipped", detail)
 
     _check_group_folders(folders)
     for number, copy in group.copies.items():
         if not matches(copy, hashes[number]):
             detail = f"{copy.path.name} changed after its backup; nothing moved"
-            return GroupOutcome(name, "skipped", detail, actions)
+            return progress.outcome("skipped", detail)
     if planned.report.keep_all:
-        return _keep_all(planned, name, journal, actions)
+        return _keep_all(planned, progress)
     # Check every destination before the first move. The rename still refuses late arrivals.
     for copy in planned.move:
         original = originals / copy.path.name
@@ -1050,20 +1081,18 @@ def _clean_group(
     unseen = _other_group_files(planned, {copy.path.name for copy in group.copies.values()})
     if unseen:
         detail = f"{', '.join(unseen)} appeared after the check; nothing moved"
-        return GroupOutcome(name, "skipped", detail, actions)
+        return progress.outcome("skipped", detail)
     # An NTFS short name can take the plain name without appearing in the listing.
     blocker = _plain_name_holder(planned)
     if blocker is not None:
-        return GroupOutcome(name, "skipped", f"{blocker}; nothing moved", actions)
+        return progress.outcome("skipped", f"{blocker}; nothing moved")
     trusted = planned.report.trusted_path
     if trusted is not None and (
         trust_from is None
         or not trusted_match(trust_from, trusted, planned.report)
         or not group_unchanged(group)
     ):
-        return GroupOutcome(
-            name, "skipped", "trusted file or group changed; nothing moved", actions
-        )
+        return progress.outcome("skipped", "trusted file or group changed; nothing moved")
 
     # A rename preserves any other hard links. Check the kept copy too, before moving
     # even the first original, then check each actual source as it moves.
@@ -1075,10 +1104,10 @@ def _clean_group(
         original = originals / copy.path.name
         if not matches(copy, hashes[copy.number]):
             detail = f"{copy.path.name} changed before its move"
-            status = _failure_status(actions)
+            status = progress.failure_status
             if status == "skipped":
                 detail += "; nothing moved"
-            return GroupOutcome(name, status, detail, actions)
+            return progress.outcome(status, detail)
         _check_group_folders(folders)
         journal.check()
         fileops.require_single_link(copy.path)
@@ -1090,12 +1119,7 @@ def _clean_group(
             raise OSError(
                 errno.EXDEV, "Choose a backup folder on the same filesystem", str(copy.path)
             ) from error
-        _record(
-            journal,
-            name,
-            actions,
-            {"action": "move", "from": str(copy.path), "to": str(original)},
-        )
+        progress.record_change({"action": "move", "from": str(copy.path), "to": str(original)})
         _flush_changed_folders(originals, group.folder)
         _check_group_folders(folders)
         if not matches(copy, hashes[copy.number], path=original):
@@ -1103,19 +1127,19 @@ def _clean_group(
                 f"{copy.path.name} changed during the move. Compare {original} with the verified "
                 f"backup at {files / copy.path.name} before restoring."
             )
-            return GroupOutcome(name, "stopped", detail, actions)
+            return progress.outcome("stopped", detail)
         fileops.require_single_link(original)
         # A client may have renumbered the kept copy into the vacated slot.
         if (
             _exists(copy.path, follow_links=False)
             and _find_by_hash(planned, kept_sha) != copy.path
         ):
-            return GroupOutcome(name, "stopped", f"{copy.path.name} reappeared", actions)
+            return progress.outcome("stopped", f"{copy.path.name} reappeared")
         # The search for the kept copy checks the listing after the last move.
         if copy != planned.move[-1]:
             check_nesting(group, os.listdir(group.folder))
 
-    return _finish_group(planned, name, kept_sha, journal, actions, folders)
+    return _finish_group(planned, kept_sha, progress, folders)
 
 
 def _check_group_folders(folders: tuple[Path, ...]) -> None:
@@ -1131,16 +1155,12 @@ def _flush_changed_folders(*folders: Path) -> None:
         fileops.fsync_folder(folder)
 
 
-def _keep_all(
-    planned: PlannedGroup, name: str, journal: _Journal, actions: list[dict[str, object]]
-) -> GroupOutcome:
+def _keep_all(planned: PlannedGroup, progress: _GroupProgress) -> GroupOutcome:
     """Rename reviewed copies in place and verify the whole group under its new names.
 
     Args:
         planned: A keep-all group with verified backups.
-        name: Relative group path for the journal.
-        journal: This run's journal.
-        actions: Backups and each completed rename, even if a later step fails.
+        progress: Backups and each completed rename, even if a later step fails.
 
     Returns:
         GroupOutcome: Done after all files have been verified.
@@ -1159,14 +1179,11 @@ def _keep_all(
         digest = planned.report.contents[copy.number].sha256
         if not matches(copy, digest):
             raise OSError(f"{copy.path.name} changed before its rename")
-        journal.check()
+        progress.journal.check()
         fileops.require_single_link(copy.path)
         rename_without_replacing(copy.path, target)
-        _record(
-            journal,
-            name,
-            actions,
-            {"action": "rename", "from": str(copy.path), "to": str(target), "sha256": digest},
+        progress.record_change(
+            {"action": "rename", "from": str(copy.path), "to": str(target), "sha256": digest}
         )
         fileops.fsync_folder(group.folder)
         keep_all.check_names(group, renamed=copy.number)
@@ -1177,25 +1194,21 @@ def _keep_all(
     for number, copy in group.copies.items():
         if not matches(copy, planned.report.contents[number].sha256, path=copy.separate_path):
             raise OSError(f"{copy.separate_path.name} changed during cleanup")
-    return GroupOutcome(name, "done", "keep-all", actions)
+    return progress.outcome("done", "keep-all")
 
 
 def _finish_group(
     planned: PlannedGroup,
-    name: str,
     kept_sha: str | None,
-    journal: _Journal,
-    actions: list[dict[str, object]],
+    progress: _GroupProgress,
     folders: tuple[Path, ...],
 ) -> GroupOutcome:
     """Find the kept copy, give it the plain name and verify the final group.
 
     Args:
         planned: The group whose older originals have all moved.
-        name: Group path relative to the scanned folder.
         kept_sha: Hash of the kept copy at check time.
-        journal: This run's journal.
-        actions: Completed actions, including any rename recorded here.
+        progress: Completed actions, including any rename recorded here.
         folders: Source, snapshot and original folders for this group.
 
     Returns:
@@ -1210,7 +1223,7 @@ def _finish_group(
     found = _find_by_hash(planned, kept_sha)
     _check_group_folders(folders)
     if found is None:
-        return GroupOutcome(name, "stopped", "the kept copy is no longer found", actions)
+        return progress.outcome("stopped", "the kept copy is no longer found")
     if found == target:
         source = kept.path
         action = "renamed by sync client"
@@ -1219,65 +1232,38 @@ def _finish_group(
         # A link counts as taken, even one whose target is gone. The rename itself refuses a name
         # that is taken in the meantime, because `os.rename` would replace it on Linux and macOS.
         if _exists(target, follow_links=False):
-            return GroupOutcome(name, "stopped", "another file took the plain name", actions)
-        journal.check()
+            return progress.outcome("stopped", "another file took the plain name")
+        progress.journal.check()
         try:
             fileops.require_single_link(found)
             rename_without_replacing(found, target)
             action = "rename"
         except FileExistsError:
-            return GroupOutcome(name, "stopped", "another file took the plain name", actions)
+            return progress.outcome("stopped", "another file took the plain name")
         except OSError as error:
             # The sync client may have moved the kept copy itself in the meantime.
             _check_group_folders(folders)
             if _find_by_hash(planned, kept_sha) != target:
                 if _exists(target, follow_links=False):
-                    return GroupOutcome(
-                        name, "stopped", "another file took the plain name", actions
-                    )
-                return GroupOutcome(
-                    name, "stopped", f"renaming failed: {type(error).__name__}: {error}", actions
+                    return progress.outcome("stopped", "another file took the plain name")
+                return progress.outcome(
+                    "stopped", f"renaming failed: {type(error).__name__}: {error}"
                 )
             action = "renamed by sync client"
-    _record(
-        journal,
-        name,
-        actions,
-        {"action": action, "from": str(source), "to": str(target), "sha256": kept_sha},
+    progress.record_change(
+        {"action": action, "from": str(source), "to": str(target), "sha256": kept_sha}
     )
     _flush_changed_folders(target.parent)
     _check_group_folders(folders)
 
     if _sha256(target) != kept_sha:
-        return GroupOutcome(
-            name, "stopped", "the plain file does not match the kept copy", actions
-        )
+        return progress.outcome("stopped", "the plain file does not match the kept copy")
     arrived = _other_group_files(planned, {target.name})
     if arrived:
         detail = f"{', '.join(arrived)} appeared during the cleanup"
-        return GroupOutcome(name, "stopped", detail, actions)
+        return progress.outcome("stopped", detail)
     fileops.require_single_link(target)
-    return GroupOutcome(name, "done", f"kept ({kept.number})", actions)
-
-
-def _record(
-    journal: _Journal, group: str, actions: list[dict[str, object]], action: dict[str, object]
-) -> None:
-    """Add a performed action to the group's actions and, at once, to the journal.
-
-    The action is in the group's actions even when the journal write fails, because it happened.
-
-    Args:
-        journal: This run's journal.
-        group: The group's relative path.
-        actions: The group's actions so far.
-        action: The action that was just performed.
-
-    Raises:
-        _RecordError: If the journal cannot be written.
-    """
-    actions.append(action)
-    _append_journal(journal, group, [action])
+    return progress.outcome("done", f"kept ({kept.number})")
 
 
 def _append_journal(journal: _Journal, group: str, actions: list[dict[str, object]]) -> None:
@@ -1367,20 +1353,6 @@ def _copy_backup(source: Path, backup: Path) -> None:
         destination.flush()
         shutil.copystat(source, backup)
         os.fsync(destination.fileno())
-
-
-def _failure_status(actions: list[dict[str, object]]) -> Literal["skipped", "stopped"]:
-    """Classify a failure by whether a source file has moved or changed names.
-
-    Args:
-        actions: The group's verified backups followed by any moves and renames.
-
-    Returns:
-        "skipped" before the first move or rename and "stopped" after it.
-    """
-    if actions and actions[-1]["action"] != "backup":
-        return "stopped"
-    return "skipped"
 
 
 def matches(
