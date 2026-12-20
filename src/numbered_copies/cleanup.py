@@ -577,21 +577,26 @@ def _apply_groups(
     return outcomes
 
 
-def copy_verified(source: Path, backup: Path, sha256: str | None) -> bool:
+def copy_verified(
+    source: Path, backup: Path, sha256: str | None, *, expected_size: int | None = None
+) -> bool:
     """Create an exclusive snapshot and check its contents after flushing it.
 
     Args:
         source: The regular file to copy.
         backup: Where to save it, in an existing folder.
         sha256: The expected hash.
+        expected_size: If supplied, verify exactly this many saved bytes and check for EOF.
 
     Returns:
-        bool: Whether the saved bytes match the expected hash.
+        bool: Whether the saved bytes match the expected hash and any supplied size.
 
     Raises:
         OSError: If the name is taken or copying, flushing or reading fails.
     """
     _copy_backup(source, backup)
+    if expected_size is not None:
+        return fileops.digest_matches(backup, expected_size, sha256)
     return _sha256(backup) == sha256
 
 
@@ -1272,13 +1277,16 @@ def _failure_status(actions: list[dict[str, object]]) -> Literal["skipped", "sto
     return "skipped"
 
 
-def matches(copy: CopyFile, sha256: str | None, *, path: Path | None = None) -> bool:
+def matches(
+    copy: CopyFile, sha256: str | None, *, path: Path | None = None, bounded: bool = False
+) -> bool:
     """Return True if the copy's file has the size, modification time, and hash the check recorded.
 
     Args:
         copy: The copy as scanned: its path, size, and modification time.
         sha256: The hash recorded by the check.
-        path: The retained original after a move. Defaults to the scanned path.
+        path: Alternate location of the file. Defaults to the scanned path.
+        bounded: Limit the read to the scanned size plus one byte to detect growth.
 
     Returns:
         bool: False for a missing or non-regular file or a difference in any of the three.
@@ -1289,12 +1297,16 @@ def matches(copy: CopyFile, sha256: str | None, *, path: Path | None = None) -> 
     path = path or copy.path
     try:
         info = path.lstat()
-        return (
-            S_ISREG(info.st_mode)
-            and info.st_size == copy.size
-            and info.st_mtime_ns == copy.mtime_ns
-            and _sha256(path) == sha256
-        )
+        if (
+            not S_ISREG(info.st_mode)
+            or copy.size is None
+            or info.st_size != copy.size
+            or info.st_mtime_ns != copy.mtime_ns
+        ):
+            return False
+        if bounded:
+            return fileops.digest_matches(path, copy.size, sha256)
+        return _sha256(path) == sha256
     except FileNotFoundError:
         return False
 

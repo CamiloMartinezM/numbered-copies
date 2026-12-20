@@ -100,10 +100,12 @@ def observe_writes(monkeypatch: pytest.MonkeyPatch, backup: Path) -> list[bytes 
             events.append(folder)
         flush(folder)
 
-    def snapshot(source: Path, target: Path, sha256: str | None) -> bool:
+    def snapshot(
+        source: Path, target: Path, sha256: str | None, *, expected_size: int | None = None
+    ) -> bool:
         """Record the destination before copying for real."""
         events.append(target)
-        return copy(source, target, sha256)
+        return copy(source, target, sha256, expected_size=expected_size)
 
     monkeypatch.setattr(os, "fsync", sync_file)
     monkeypatch.setattr(fileops, "fsync_folder", flush_folder)

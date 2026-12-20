@@ -204,7 +204,9 @@ def apply_restore(plan: list[Restore], vault: Path, mirror: Path, backup: Path) 
         ):
             fileops.check_folders(file.path.parent)
             fileops.check_folders(target.parent, create=True)
-            if not cleanup.copy_verified(file.path, target, digest):
+            if file.size is None or not cleanup.copy_verified(
+                file.path, target, digest, expected_size=file.size
+            ):
                 raise OSError(f"Verification failed: {target}")
             fileops.fsync_folder(target.parent)
 
@@ -366,10 +368,10 @@ def _check_prepared_files(item: Restore, record: dict[str, str]) -> None:
     staged = Path(record["staged"])
     snapshot = Path(record["backup"])
     fileops.check_folders(staged.parent)
-    if not cleanup.matches(item.group.kept, record["source_sha256"], path=staged):
+    if not cleanup.matches(item.group.kept, record["source_sha256"], path=staged, bounded=True):
         raise OSError(f"Staged file changed: {staged}")
     fileops.check_folders(snapshot.parent)
-    if not cleanup.matches(item.note, item.sha256, path=snapshot):
+    if not cleanup.matches(item.note, item.sha256, path=snapshot, bounded=True):
         raise OSError(f"Snapshot changed: {snapshot}")
 
 
@@ -403,7 +405,7 @@ def _install(item: Restore, record: dict[str, str]) -> None:
     fileops.check_folders(staged.parent)
     if not cleanup.matches(note, item.sha256, path=original):
         raise OSError(f"Original changed during move: {original}")
-    if not cleanup.matches(source, record["source_sha256"], path=staged):
+    if not cleanup.matches(source, record["source_sha256"], path=staged, bounded=True):
         raise OSError(f"Staged file changed: {staged}")
     cleanup.rename_without_replacing(staged, note.path)
     fileops.fsync_folder(note.path.parent)

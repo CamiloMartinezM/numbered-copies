@@ -508,9 +508,11 @@ def test_changes_during_preparation_stop_before_the_first_move(
     }[change]
     real_copy = cleanup.copy_verified
 
-    def change_after_staging(source: Path, dest: Path, sha256: str | None) -> bool:
+    def change_after_staging(
+        source: Path, dest: Path, sha256: str | None, *, expected_size: int
+    ) -> bool:
         """Save both files for real and inject a concurrent edit after verification."""
-        verified = real_copy(source, dest, sha256)
+        verified = real_copy(source, dest, sha256, expected_size=expected_size)
         if source.parent == mirror:
             target.write_bytes(b"edit")
         return verified
@@ -520,6 +522,105 @@ def test_changes_during_preparation_stop_before_the_first_move(
     assert target.read_bytes() == b"edit"
     assert (vault / "Note.md").read_bytes() == (b"edit" if change == "vault" else b"old")
     assert not (backup / "originals" / "Note.md").exists()
+
+
+@pytest.mark.parametrize("size", [0, fileops._HASH_CHUNK + 3])
+def test_saved_file_requires_exact_length_even_with_matching_digest(
+    tmp_path: Path, size: int
+) -> None:
+    """Verify an empty or multi-chunk file and reject early EOF and extra bytes."""
+    saved = tmp_path / "saved.md"
+    data = b"x" * size
+    saved.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    assert fileops.digest_matches(saved, size, digest)
+    assert not fileops.digest_matches(saved, size + 1, digest)
+    saved.write_bytes(data + b"!")
+    assert not fileops.digest_matches(saved, size, digest)
+
+
+@pytest.mark.parametrize(
+    ("folder", "verification"),
+    [
+        ("files", 1),
+        ("staged", 1),
+        ("files", 2),
+        ("staged", 2),
+        ("files", 3),
+        ("staged", 3),
+        ("staged", 4),
+    ],
+)
+def test_growth_during_each_restore_verification(
+    trees: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: str,
+    verification: int,
+) -> None:
+    """Grow a saved file after opening it and count bytes returned on each pass.
+
+    Args:
+        trees: Two disposable trees and a proposed backup folder.
+        monkeypatch: Fixture for observing real file reads.
+        capsys: Capture the recovery guidance.
+        folder: Vault snapshots or staged replacements.
+        verification: Change the file after copying (1), during the batch check (2),
+            before moving its original (3) or just before installation (4).
+    """
+    vault, mirror, backup = trees
+    _write(vault / "next.md", b"old", 0)
+    _group(mirror, "next.md")
+    sources = _contents(mirror)
+    target = backup / folder / "next.md"
+    size = len(b"old" if folder == "files" else b"old and new")
+    reads: list[int] = []
+    real_open = fileops.open_regular_file
+
+    def observe(path: Path) -> BinaryIO:
+        """Append after the metadata check, then measure the real file reads.
+
+        Args:
+            path: File being opened for reading.
+
+        Returns:
+            The open file, with a byte counter for the selected file.
+        """
+        handle = real_open(path)
+        if path != target:
+            return handle
+        reads.append(0)
+        if len(reads) == verification:
+            with path.open("ab") as writer:
+                writer.write(b"more")
+        read = handle.read
+
+        def count(size: int = -1) -> bytes:
+            """Count only bytes delivered to the verifier."""
+            data = read(size)
+            reads[-1] += len(data)
+            return data
+
+        monkeypatch.setattr(handle, "read", count)
+        return handle
+
+    monkeypatch.setattr(fileops, "open_regular_file", observe)
+    assert _apply(vault, mirror, backup, "--restore", "next.md") == 3
+    assert reads == [size] * (verification - 1) + [size + 1]
+    assert _contents(mirror) == sources
+    live = {"Note.md": b"old", "next.md": b"old"}
+    originals = {}
+    if verification >= 3:
+        live["Note.md"] = b"old and new"
+        originals["Note.md"] = b"old"
+    if verification == 4:
+        originals["next.md"] = live.pop("next.md")
+    assert _contents(vault) == live
+    assert _contents(backup / "originals") == originals
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Keep sync paused" in out
+    for name in ("manifest.json", "originals/", "files/", "staged/"):
+        assert name in out
 
 
 @pytest.mark.parametrize(
@@ -540,9 +641,11 @@ def test_damaged_second_restore_file_stops_before_any_move(
     target = backup / folder / "next.md"
     real_copy = cleanup.copy_verified
 
-    def damage_after_staging(source: Path, dest: Path, sha256: str | None) -> bool:
+    def damage_after_staging(
+        source: Path, dest: Path, sha256: str | None, *, expected_size: int
+    ) -> bool:
         """Corrupt one saved file after the last replacement passed verification."""
-        verified = real_copy(source, dest, sha256)
+        verified = real_copy(source, dest, sha256, expected_size=expected_size)
         if dest == backup / "staged" / "next.md":
             _write(target, damage, seconds)
         return verified

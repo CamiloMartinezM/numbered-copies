@@ -37,6 +37,8 @@
 
 - `compare --restore` shows each selected note's rule warnings in the preview and before confirmation, including how many lines from earlier copies are missing from the kept copy. Warned notes remain eligible for restore (#112).
 
+- `compare --restore` now stops at the first extra byte if a vault snapshot or staged replacement grows during verification. Each check uses the reviewed size of the corresponding note or kept copy (#186).
+
 - `check` and `clean` release decoded text after checking each group, keeping character counts and hashes. `check --diff` retains the checked text for previews of warned and flagged groups (#122).
 
 - `check` and `clean` now read only regular files in each group. Rule 9 blocks approval if a plain file or numbered copy is a symbolic link or special file, or if it is replaced during opening or reading. Neither command waits for a writer on a named pipe (#103).
