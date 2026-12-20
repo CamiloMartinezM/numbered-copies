@@ -1,5 +1,6 @@
 """Helpers for running the CLI and building or changing temporary file trees."""
 
+import ctypes
 import os
 import sys
 from collections.abc import Callable
@@ -117,6 +118,33 @@ def deny_path(
         return real_method(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, method, denied)
+
+
+def ntfs_short_path(path: Path) -> Path:
+    """Use the short name Windows assigned, skipping volumes without one.
+
+    Args:
+        path: Existing temporary file or folder.
+
+    Returns:
+        Path: The same file or folder with only its final component shortened.
+
+    Raises:
+        OSError: If Windows cannot look up the short path.
+    """
+    if sys.platform != "win32":
+        pytest.skip("NTFS short names require Windows")
+    short = ctypes.create_unicode_buffer(32768)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    length = kernel32.GetShortPathNameW(str(path), short, len(short))
+    if not length:
+        raise ctypes.WinError(ctypes.get_last_error())
+    assert length < len(short)
+    alias = path.with_name(Path(short.value).name)
+    if alias == path:
+        pytest.skip("No NTFS short name on this volume")
+    assert alias.samefile(path)
+    return alias
 
 
 def make_hard_link(link: Path, target: Path) -> None:

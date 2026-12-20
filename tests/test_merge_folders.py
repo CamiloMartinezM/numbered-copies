@@ -1,6 +1,5 @@
 """Exercise a single explicit folder merge through the command line."""
 
-import ctypes
 import hashlib
 import io
 import json
@@ -14,7 +13,7 @@ import pytest
 
 from numbered_copies import cleanup
 from tests import manifests
-from tests.helpers import before_first_call, deny_path, make_folder_link
+from tests.helpers import before_first_call, deny_path, make_folder_link, ntfs_short_path
 from tests.helpers import run_cli as _run
 
 _GROUP_CONFLICTS = [
@@ -681,14 +680,7 @@ def _short_name(tmp_path: Path, existing: str, incoming: str) -> str:
     (probe / existing).touch()
     target = probe / incoming
     target.touch()
-    buffer = ctypes.create_unicode_buffer(32768)
-    length = ctypes.windll.kernel32.GetShortPathNameW(str(target), buffer, len(buffer))
-    assert 0 < length < len(buffer)
-    name = Path(buffer.value).name
-    if name == incoming:
-        pytest.skip("No NTFS short name on this volume")
-    assert (probe / name).samefile(target)
-    return name
+    return ntfs_short_path(target).name
 
 
 def _contents(root: Path) -> dict[str, bytes | None]:
