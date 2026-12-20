@@ -385,7 +385,7 @@ Each move and rename requires an atomic operation that refuses an occupied desti
 | 0 | Cleanup finished or a dry run completed with a full scan |
 | 1 | Partial dry run, cancellation or a skipped group |
 | 2 | Refused because of a failed Windows volume check or incomplete scan with `--apply`, a flagged group, an unusable accept file, an invalid trusted tree or an unusable backup folder |
-| 3 | Stopped part-way, including a manifest or journal write failure after a group started |
+| 3 | Stopped part-way, including a changed backup folder, manifest or journal after a group started |
 | 130 | Interrupted with Ctrl+C |
 
 ### What is recorded when
@@ -395,7 +395,7 @@ Each group in `check --json` and each `plan` entry in `manifest.json` has an `ac
 - `manifest.json` starts with the entire `plan` before cleanup touches any group. Each copy has a source `path`, a snapshot `backup`, size, modification time (`mtime_ns`) and SHA-256. The ordered `move` list pairs each older file's `from` path with its `to` path under `originals/`. Ordinary groups list the kept copy and its new plain name (`target`). For `keep-all`, `move` is empty and `rename` lists the `from` and `to` paths of every numbered file. Cleanup saves the first outcome immediately and all outcomes in `groups` when the run finishes or stops.
 - `journal.jsonl` records one group action per line. The `backup` lines identify verified snapshots with their paths, sizes, times and hashes. Cleanup flushes them together before moving any file in the group. Each successful `move` gets its own `from` and `to` record immediately, even if verification then fails. Each `rename` or `renamed by sync client` line gives the old and new names and expected hash.
 
-If `manifest.json.tmp` already exists when cleanup tries to save the manifest, cleanup stops and leaves that entry alone. It may belong to another program. For recovery, use the last saved `manifest.json` and check the run's `journal.jsonl` for later actions. If the initial plan could not be saved, no copies have changed.
+Cleanup checks that the backup folder and `manifest.json` still belong to this run before writing more backups or moving files. It replaces only the empty claim or the manifest it last published. It leaves an occupied `manifest.json.tmp` alone. A failed initial save leaves all copies untouched. These checks do not lock the folder. Another program can still change a path after a check.
 
 Cleanup creates `journal.jsonl` exclusively when it first records backups. If the name is taken or the journal later disappears, changes identity or gains another hard link, cleanup stops with exit 3. If this happens, use the manifest and the files themselves to check what changed. The file now named `journal.jsonl` may belong to another program.
 
@@ -403,12 +403,14 @@ Cleanup also flushes the affected directories where supported. Windows and some 
 
 ### Recovering after an interruption
 
+**If cleanup reports an unverified backup path**, keep sync paused. The folder or records there may belong to someone else. Locate the original backup folder and verify that the plan, journal and snapshots match this run before using them. Preserve any displaced records.
+
 1. Pause syncing and close editors. Read the plan and the last saved outcomes in `manifest.json`. Check `journal.jsonl` for later actions, even for groups missing from `groups`. Ignore an incomplete final line. A skipped group can have verified backups. A hard exit can occur between a move and its journal entry.
 2. For each planned move or rename, inspect both `from` and `to`, even if the journal has no corresponding entry. A `keep-all` group may have some files under their old names and others under their new names, all in the source folder. A sync client can reuse a name or rename identical files. Avoid following links or opening special files.
 3. Match `from` to the copy's `path`. Verify its `backup` under `files/` against the plan's SHA-256 with `Get-FileHash` in PowerShell, `sha256sum` on Linux or `shasum -a 256` on macOS. Compare it with the original under `originals/` and any current file. A different original may contain your newest work, even after a successful cleanup.
 4. Preserve differing versions under fresh names for review. Restore the version you want without overwriting an existing entry. Keep the backup folder until you have checked the result.
 
-If a record write fails, the command names the backup folder and reports which records were saved. A failed journal write can leave the last move only in the manifest. A failed manifest update can leave several groups only in the journal. Ctrl+C attempts to save completed and partial outcomes and reports any failure to save them.
+If the backup folder and manifest still check out, a failed journal write can leave the last move only in the manifest. A failed manifest update can leave several groups only in the journal. Ctrl+C attempts to save completed and partial outcomes and reports any failure to save them.
 
 ### Synced folders
 

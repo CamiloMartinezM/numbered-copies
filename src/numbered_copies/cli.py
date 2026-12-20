@@ -103,8 +103,8 @@ _DIFF_LINES = 40
 _PATH_LIST_LIMIT = 20
 _KEEP_ALL_RECOVERY = (
     "Keep sync paused. For keep-all, check both names in the source folder for each "
-    "rename in manifest.json, even if journal.jsonl lacks the last change. Compare "
-    "with files/ before restoring anything."
+    "rename in this run's verified manifest.json, even if journal.jsonl lacks the last "
+    "change. Compare with verified backups in files/ before restoring anything."
 )
 
 
@@ -389,7 +389,7 @@ def clean(
         _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
         return 2
     except CleanupStoppedError as error:
-        _print_outcomes(error.outcomes, backup)
+        _print_outcomes(error.outcomes)
         _console.print(f"[bold red]Stopped:[/] {escape(str(error))}")
         if has_keep_all:
             _console.print(_KEEP_ALL_RECOVERY)
@@ -399,14 +399,15 @@ def clean(
         # the notes that `apply_cleanup` attached, such as a manifest that could not be rewritten.
         _console.print(
             "[bold red]Interrupted:[/] a group that was being cleaned may be half done. "
-            f"Backups, originals and records: {escape(str(backup))}"
+            f"Requested backup folder: {escape(str(backup))}"
         )
         if has_keep_all:
             _console.print(_KEEP_ALL_RECOVERY)
         for note in getattr(interrupt, "__notes__", []):
             _console.print(escape(note))
         return 130
-    _print_outcomes(outcomes, backup)
+    _print_outcomes(outcomes)
+    _console.print(f"Backups, originals and records: {escape(str(backup))}")
     statuses = {o.status for o in outcomes}
     if "stopped" in statuses:
         if has_keep_all:
@@ -1322,12 +1323,11 @@ def _print_plan(plan: CleanupPlan) -> None:
     _console.print(table)
 
 
-def _print_outcomes(outcomes: list[GroupOutcome], backup: Path) -> None:
-    """Print how the cleanup went and where the backups are.
+def _print_outcomes(outcomes: list[GroupOutcome]) -> None:
+    """Print how the cleanup went.
 
     Args:
         outcomes: One outcome per handled group.
-        backup: The backup folder.
     """
     done = [o for o in outcomes if o.status == "done"]
     others = [o for o in outcomes if o.status != "done"]
@@ -1340,7 +1340,6 @@ def _print_outcomes(outcomes: list[GroupOutcome], backup: Path) -> None:
         for outcome in others:
             table.add_row(escape(outcome.group), outcome.status, escape(outcome.detail))
         _console.print(table)
-    _console.print(f"Backups, originals and records: {escape(str(backup))}")
 
 
 def _report_json(report: FolderReport) -> dict[str, object]:
