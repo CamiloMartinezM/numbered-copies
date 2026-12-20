@@ -41,6 +41,8 @@
 
 - On Linux and macOS, `check` and `clean` reject active ordinary and `keep-all` review paths containing a backslash to prevent approval of a different group. Generate a fresh review with `check --write-flagged` and use `/` between folders. Literal backslashes in names get a comment only. Windows still accepts both slash styles (#101).
 
+- Rule 6 now shows the exact difference in nanoseconds when a newer file and the kept copy have identical displayed times (#178).
+
 - Rule 8 now warns about differing binary or oversized copies even when size and time favor the kept copy. `check` and `clean` can accept content differences with `--trust-from FOLDER` when an independent local file matches the strictly newest kept copy. The JSON report and cleanup plan distinguish manual reviews from automatic matches and record the evidence path and SHA-256. Cleanup verifies the evidence again after backup (#54).
 
 - `compare --restore` shows each selected note's rule warnings in the preview and before confirmation, including how many lines from earlier copies are missing from the kept copy. Warned notes remain eligible for restore (#112).

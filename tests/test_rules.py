@@ -124,21 +124,32 @@ def test_rule6_older_kept_copy_red(tmp_path: Path) -> None:
     """Another copy newer than the kept copy is red."""
     _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 30), 2: ("abc", 20)})
 
-    assert _status(_evaluate(_group(tmp_path)), 6) is Status.RED
+    report = _evaluate(_group(tmp_path))
+
+    assert _status(report, 6) is Status.RED
+    assert _detail(report, 6) == (
+        f"(1) is newer ({format_time(T0 + 30 * 10**9)}) than (2) ({format_time(T0 + 20 * 10**9)})"
+    )
 
 
 def test_rule6_tie_with_different_content_yellow(tmp_path: Path) -> None:
     """Sharing the newest time with a different copy is ambiguous, so yellow."""
     _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("ab", 20), 2: ("abc", 20)})
 
-    assert _status(_evaluate(_group(tmp_path)), 6) is Status.YELLOW
+    report = _evaluate(_group(tmp_path))
+
+    assert _status(report, 6) is Status.YELLOW
+    assert _detail(report, 6) == "(2) shares its time with (1), whose content differs"
 
 
 def test_rule6_tie_with_identical_content_green(tmp_path: Path) -> None:
     """Sharing the newest time with an identical copy is fine."""
     _ladder(tmp_path, "a.md", {0: ("a", 0), 1: ("abc", 20), 2: ("abc", 20)})
 
-    assert _status(_evaluate(_group(tmp_path)), 6) is Status.GREEN
+    report = _evaluate(_group(tmp_path))
+
+    assert _status(report, 6) is Status.GREEN
+    assert _detail(report, 6) == f"(2) is the newest ({format_time(T0 + 20 * 10**9)})"
 
 
 def test_rule7_newest_not_largest_red(tmp_path: Path) -> None:

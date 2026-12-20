@@ -836,12 +836,14 @@ def _newest_rule(kept: int, mtimes: dict[int, int], hashes: dict[int, str | None
     newer = [n for n in mtimes if mtimes[n] > mtimes[kept]]
     if newer:
         newest = max(newer, key=lambda n: (mtimes[n], n))
-        return RuleResult(
-            6,
-            Status.RED,
-            f"{copy_label(newest)} is newer ({format_time(mtimes[newest])}) than ({kept}) "
-            f"({format_time(mtimes[kept])})",
-        )
+        newest_time = format_time(mtimes[newest])
+        kept_time = format_time(mtimes[kept])
+        if newest_time == kept_time:
+            difference_ns = mtimes[newest] - mtimes[kept]
+            detail = f"{copy_label(newest)} is newer than ({kept}) by {difference_ns:,} ns"
+        else:
+            detail = f"{copy_label(newest)} is newer ({newest_time}) than ({kept}) ({kept_time})"
+        return RuleResult(6, Status.RED, detail)
     ties = [n for n in mtimes if n != kept and mtimes[n] == mtimes[kept]]
     differing = [n for n in ties if hashes[n] != hashes[kept]]
     if differing:

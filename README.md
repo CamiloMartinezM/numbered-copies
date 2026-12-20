@@ -295,6 +295,8 @@ A group is **clear** with no yellow or red result, **warned** with yellow but no
 
 Rules 4 and 5 count Unicode code points in UTF-8 text up to 64 MiB. A NUL byte or invalid UTF-8 makes a file binary. A change between text and binary in either direction is red. Empty and oversized copies are left out of the character counts.
 
+Rule 6 compares modification times in nanoseconds. If another copy is newer than the kept copy but both times look the same in the table, the explanation gives the exact difference, for example `plain is newer than (1) by 500,000,000 ns`.
+
 Rule 8 compares nonblank lines exactly, including repeated lines. An edited line counts as missing, a moved line is preserved, and two occurrences reduced to one count as one loss. If either file in a comparison with `(max)` is binary or exceeds 64 MiB, rule 8 warns when their SHA-256 hashes differ, even at the same size. Identical bytes add no warning. Rule 8 skips empty files. An empty kept copy still fails rule 9.
 
 `check --diff` shows up to 40 lines per comparison. When an added or removed line contains a tab, the preview puts `[escaped]` before the `+` or `-` sign. On those lines, `\t` means a tab and `\\` means one backslash. For example, `[escaped] -\tChecklist` shows a tab before `Checklist`, while `-\tChecklist` shows a literal backslash and the letter `t`.
