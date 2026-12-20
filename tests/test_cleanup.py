@@ -42,6 +42,7 @@ from numbered_copies.rules import (
 from tests.helpers import (
     T0,
     before_first_call,
+    capitalized_root_and_backup,
     deny_path,
     make_dangling_link,
     make_folder_link,
@@ -567,11 +568,7 @@ def test_backup_dir_inside_folder_is_refused(root: Path) -> None:
 @pytest.mark.parametrize("kind", ["root", "empty", "missing"])
 def test_backup_under_another_spelling_of_the_root(root: Path, kind: str) -> None:
     """Even an empty plan must keep its manifest outside the scan, including through aliases."""
-    alternate = root.with_name("Synced")
-    alternate.mkdir(exist_ok=True)
-    backup = alternate if kind == "root" else alternate / "backup"
-    if kind == "empty":
-        backup.mkdir()
+    alternate, backup = capitalized_root_and_backup(root, kind)
     planned = plan_cleanup(_check(root), skip_flagged=False)
 
     if alternate.samefile(root):

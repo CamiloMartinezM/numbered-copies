@@ -28,6 +28,7 @@ from scripts import make_demo_gif as demo
 from tests.helpers import (
     T0,
     before_first_call,
+    capitalized_root_and_backup,
     deny_path,
     make_dangling_link,
     make_folder_link,
@@ -3035,11 +3036,7 @@ def test_clean_checks_the_backup_folder_identity_before_asking(
 ) -> None:
     """Only a genuinely separate folder can reach the confirmation prompt."""
     paths = _ladder(root, "a.md", ["a\n", "a\nb\n"])
-    alternate = root.with_name("Synced")
-    alternate.mkdir(exist_ok=True)
-    backup = alternate if kind == "root" else alternate / "backup"
-    if kind == "empty":
-        backup.mkdir()
+    alternate, backup = capitalized_root_and_backup(root, kind)
     questions = _record_confirmations(monkeypatch, answer=False)
 
     code = _run("clean", root, "--apply", "--backup-dir", backup)
