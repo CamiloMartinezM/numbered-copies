@@ -530,7 +530,8 @@ def _require_free(path: Path) -> None:
     Raises:
         OSError: If another entry occupies the name or the lookup fails.
     """
-    if any(spelling_key(name) == spelling_key(path.name) for name in os.listdir(path.parent)):
+    target_key = spelling_key(path.name)
+    if any(spelling_key(name) == target_key for name in os.listdir(path.parent)):
         raise FileExistsError(f"Expected a free path: {path}")
     try:
         path.lstat()

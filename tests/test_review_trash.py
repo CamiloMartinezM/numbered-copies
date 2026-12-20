@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from numbered_copies import cleanup, trash_exports
+from numbered_copies import cleanup, review_trash, trash_exports
 from tests import manifests
 from tests.helpers import before_first_call, deny_path, make_folder_link, run_cli
 
@@ -878,6 +878,24 @@ def test_restore_checks_spelling_conflicts_and_preserves_the_trash_path(
         assert "conflicting evidence  ambiguous path spellings" in out
     else:
         assert f"Restore vault/{note} from {trash}" in out
+
+
+@pytest.mark.parametrize("arrival", ["Cafe\u0301.md", "CAFE\u0301.md", "Café.md"])
+def test_restore_rechecks_the_target_after_review(
+    trees: tuple[Path, Path, Path], arrival: str
+) -> None:
+    """An exact or equivalent name appearing after review blocks restore selection."""
+    vault, mirror, backup = trees
+    note = "Cafe\u0301.md"
+    _write(vault / "Cafe.md")
+    _write(vault / ".trash" / note)
+    plans = _plans(backup.parent, _plan(_REMOTE, path=note))
+    result = review_trash.review(review_trash.Inputs(vault, mirror, plans, None, None))
+    assert note in result.restore
+
+    _write(vault / arrival, b"arrival")
+    with pytest.raises(FileExistsError, match="Expected a free path"):
+        review_trash.select(result, None, note, _DIGEST, backup)
 
 
 def test_refuse_occupied_or_aliased_vault_name(
