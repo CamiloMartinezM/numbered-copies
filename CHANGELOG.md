@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `clean --apply` now reads back each flushed manifest before publishing it. If the bytes differ, cleanup stops and leaves the empty claim or last valid manifest in place (#236).
+
 - `clean --apply` spends less time matching copy names in folders with many unrelated files. It still lists the folder again after each change (#196).
 
 - For Python callers, `flagged_report(report)` now returns a `FlaggedReport`. Read `.text`, `.count` and `.rule_9` for the previous three tuple values. `.path_omissions` counts other omitted entries by reason in the order they first occur (#188).

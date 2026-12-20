@@ -3193,6 +3193,96 @@ def test_clean_rechecks_the_destination_when_publishing_the_manifest(
 
 
 @pytest.mark.parametrize(
+    ("stage", "group_count", "exit_code"),
+    [("initial", 0, 2), ("progress", 1, 3), ("final", 2, 3), ("interrupted", 1, 130)],
+)
+@pytest.mark.parametrize("change", ["grow", "truncate", "edit"])
+def test_clean_rejects_changed_temporary_manifest_after_flush(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stage: str,
+    group_count: int,
+    exit_code: int,
+    change: str,
+) -> None:
+    """Keep the previous manifest and journal when the new bytes change in place.
+
+    Args:
+        root: Source for two clear groups.
+        tmp_path: Parent of the backup folder.
+        monkeypatch: Changes the temporary file after a real fsync.
+        capsys: Captures the recovery instructions.
+        stage: Which save to damage.
+        group_count: Number of outcomes in that save.
+        exit_code: Expected command result for this stage.
+        change: Append, truncate or edit without changing the length.
+    """
+    first = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    second = _ladder(root, "b.md", ["b\n", "b\nc\n"])
+    live = {path: path.read_bytes() for path in first + second}
+    backup = tmp_path / "bk"
+    manifest = backup / "manifest.json"
+    journal = backup / "journal.jsonl"
+    temporary = backup / "manifest.json.tmp"
+    previous: dict[Path, bytes] = {}
+    flush = os.fsync
+
+    def damage_after_flush(descriptor: int) -> None:
+        """Change the selected version in place just after flushing it.
+
+        Args:
+            descriptor: The file to flush for real.
+        """
+        flush(descriptor)
+        if not temporary.exists() or not os.path.samestat(os.fstat(descriptor), temporary.stat()):
+            return
+        data = temporary.read_bytes()
+        if len(json.loads(data)["groups"]) != group_count:
+            return
+        previous[manifest] = manifest.read_bytes()
+        if journal.exists():
+            previous[journal] = journal.read_bytes()
+        if change == "grow":
+            temporary.write_bytes(data + b"extra")
+        elif change == "truncate":
+            temporary.write_bytes(data[:-1])
+        else:
+            temporary.write_bytes(data.replace(b"a.md", b"x.md", 1))
+
+    monkeypatch.setattr(os, "fsync", damage_after_flush)
+    if stage == "interrupted":
+        monkeypatch.setattr(
+            cleanup, "rename_without_replacing", Mock(side_effect=KeyboardInterrupt)
+        )
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
+
+    output = " ".join(capsys.readouterr().out.split())
+    assert code == exit_code
+    assert manifest.read_bytes() == previous[manifest]
+    if stage == "initial":
+        assert previous[manifest] == b""
+        assert not journal.exists()
+        assert not (backup / "files").exists()
+        assert {path: path.read_bytes() for path in root.iterdir()} == live
+        return
+    assert journal.read_bytes() == previous[journal]
+    saved = json.loads(previous[manifest])
+    assert [g["group"] for g in saved["groups"]] == (["a.md"] if stage == "final" else [])
+    if stage != "final":
+        assert all(path.read_bytes() == live[path] for path in second)
+        assert not (backup / "files" / "b.md").exists()
+    if stage == "interrupted":
+        assert "could not be rewritten" in output
+        assert "Verify this run's journal.jsonl" in output
+    else:
+        assert "earlier snapshot" in output
+        assert "journal.jsonl lists" in output
+
+
+@pytest.mark.parametrize(
     ("owner", "function", "broken", "named"),
     [
         (cleanup, "rename_without_replacing", "manifest.json.tmp", "manifest"),

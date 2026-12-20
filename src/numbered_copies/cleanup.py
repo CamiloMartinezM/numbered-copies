@@ -1687,8 +1687,9 @@ def _check_manifest_entry(path: Path, expected: os.stat_result) -> None:
 def _write_manifest(backup: _Reservation, manifest: dict[str, object]) -> None:
     """Write `manifest.json` in the backup folder, replacing the previous version.
 
-    Create a fresh temporary file for each version. Flush it and recheck its identity
-    before replacing the previous snapshot. Leave an occupied name untouched.
+    Create a fresh temporary file for each version. Read back the flushed bytes on
+    the same handle and recheck the file's identity before replacing the previous
+    snapshot. Leave an occupied name untouched.
 
     Args:
         backup: Folder and manifest reserved by this run.
@@ -1697,7 +1698,7 @@ def _write_manifest(backup: _Reservation, manifest: dict[str, object]) -> None:
     Raises:
         _RecordError: If the reservation can no longer be verified.
         OSError: If the temporary name is taken or changes, or the manifest cannot be
-            encoded, written, flushed or installed.
+            encoded, written, flushed, verified or installed.
     """
     path = backup.folder / _MANIFEST
     temporary = path.with_suffix(".json.tmp")
@@ -1706,11 +1707,14 @@ def _write_manifest(backup: _Reservation, manifest: dict[str, object]) -> None:
     except (TypeError, ValueError, OverflowError) as error:
         raise OSError(f"cannot encode the manifest: {error}") from error
     backup.check()
-    with temporary.open("xb") as handle:
+    with temporary.open("x+b") as handle:
         handle.write(contents)
         handle.flush()
         os.fsync(handle.fileno())
         written = _record_identity(handle.fileno(), backup.run)
+        handle.seek(0)
+        if handle.read(len(contents) + 1) != contents:
+            raise OSError(f"Temporary manifest contents changed: {temporary}")
     backup.check(contents=True)
     _check_manifest_entry(temporary, written)
     os.replace(temporary, path)
