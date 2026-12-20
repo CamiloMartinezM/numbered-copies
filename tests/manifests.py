@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from numbered_copies import cleanup, fileops
-from tests.helpers import before_first_call
+from tests.helpers import before_first_call, tree_contents
 
 FAILURES = ["occupied", "write", "flush", "fsync", "folder"]
 
@@ -37,14 +37,6 @@ def check_failure(
     backup.mkdir()
     manifest = backup / "manifest.json"
     real_open = Path.open
-
-    def contents() -> dict[Path, bytes | None]:
-        """Capture names, empty folders and file bytes on both sides."""
-        return {
-            p: p.read_bytes() if p.is_file() else None
-            for root in (first, second)
-            for p in root.rglob("*")
-        }
 
     def fail() -> None:
         """Simulate a disk error."""
@@ -76,7 +68,7 @@ def check_failure(
         before_first_call(monkeypatch, handle, failure, fail)
         return handle
 
-    before = contents()
+    before = tree_contents(first, second)
     with monkeypatch.context() as patch:
         if failure == "folder":
             before_first_call(patch, fileops, "fsync_folder", fail)
@@ -85,7 +77,7 @@ def check_failure(
         else:
             patch.setattr(Path, "open", open_file)
         assert apply() == 3
-    assert contents() == before
+    assert tree_contents(first, second) == before
     assert list(backup.iterdir()) == [manifest]
     if failure == "occupied":
         assert manifest.read_bytes() == b"other run"

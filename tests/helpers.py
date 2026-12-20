@@ -31,6 +31,15 @@ def run_cli(*tokens: str | Path) -> int:
     return result
 
 
+def tree_contents(first: Path, second: Path) -> dict[Path, bytes | None]:
+    """Map each descendant path in both trees to its file bytes or None for a directory."""
+    return {
+        p: p.read_bytes() if p.is_file() else None
+        for root in (first, second)
+        for p in root.rglob("*")
+    }
+
+
 def text_ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
     """Create a plain text file and its copies ten seconds apart.
 
