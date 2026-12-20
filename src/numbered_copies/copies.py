@@ -546,14 +546,9 @@ def groups_in_folder(folder: Path, names: set[str]) -> tuple[list[Group], list[P
                 collisions,
             )
         )
-    # A file that is also the plain file of a group is accounted for there.
-    grouped = {
-        name
-        for members in numbered.values()
-        for slot_names in members.values()
-        for name in slot_names
-    }
-    return groups, [folder / name for name in lone_names if name not in grouped]
+    # A lone candidate lost its only numbered slot. It can still appear in slot 0,
+    # which includes every file whose full name folds to the group's key.
+    return groups, [folder / name for name in lone_names if group_key(name) not in numbered]
 
 
 def group_unchanged(group: Group, *, include_related_junctions: bool = False) -> bool:
