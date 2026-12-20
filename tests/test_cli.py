@@ -1216,6 +1216,63 @@ def test_check_refuses_shared_input_and_output_paths(
     assert not path.exists() or path.read_bytes() == b""
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows ignores trailing dots and spaces")
+@pytest.mark.parametrize("suffix", [".", " ", ". . "])
+@pytest.mark.parametrize(
+    ("first", "second"), [("--json", "--write-flagged"), ("--write-flagged", "--json")]
+)
+def test_check_refuses_new_windows_report_aliases_before_scanning(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_console: None,
+    first: str,
+    second: str,
+    suffix: str,
+) -> None:
+    """Neither report may create the file that the other option also names."""
+    path = tmp_path / "report"
+    alias = tmp_path / f"report{suffix}"
+    scan = Mock(wraps=scan_folder)
+    monkeypatch.setattr(cli, "scan_folder", scan)
+
+    assert _run("check", root, first, path, second, alias) == 2
+
+    scan.assert_not_called()
+    assert list(tmp_path.iterdir()) == [root]
+    output = capsys.readouterr().out
+    assert "Cannot use --write-flagged:" in output
+    assert "names the same file as --json" in output
+
+
+@pytest.mark.parametrize("suffix", [".", " "])
+def test_check_allows_new_reports_in_different_folders(
+    root: Path, tmp_path: Path, suffix: str
+) -> None:
+    """A trailing dot or space is harmless when the reports have different parents."""
+    report = tmp_path / "report"
+    flagged = tmp_path / "reviews" / f"report{suffix}"
+    flagged.parent.mkdir()
+
+    assert _run("check", root, "--json", report, "--write-flagged", flagged) == 0
+    assert report.is_file()
+    assert flagged.is_file()
+
+
+@pytest.mark.parametrize("suffix", [".", " "])
+def test_check_preserves_literal_report_suffixes(root: Path, tmp_path: Path, suffix: str) -> None:
+    """POSIX and verbatim Windows paths can name distinct files with trailing dots or spaces."""
+    if os.name == "nt":
+        tmp_path = Path("\\\\?\\" + str(tmp_path.resolve()))
+    with tempfile.TemporaryDirectory(dir=tmp_path) as folder:
+        report = Path(folder) / "report"
+        flagged = Path(folder) / f"report{suffix}"
+        assert _run("check", root, "--json", report, "--write-flagged", flagged) == 0
+        assert json.loads(report.read_bytes())["verdict"] == "green"
+        assert flagged.read_text(encoding="utf-8").startswith(rules.FLAGGED_HEADER)
+
+
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("option", ["--json", "--write-flagged"])
 def test_a_note_written_during_the_scan_survives(

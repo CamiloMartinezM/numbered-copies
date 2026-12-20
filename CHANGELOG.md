@@ -84,6 +84,7 @@
 - `check` protects existing files and reviewed acceptances from report writes. Only empty files and earlier reports of the requested kind can be reused. Aliased paths and permission failures are reported before scanning. The Python helper `flagged_report` returns the report text and counts so that both outputs use the same write checks (#41, #68).
 - `check --json` now checks both the versioned tool name and the report fields before replacing a nonempty file. This protects unrelated JSON files that name `numbered-copies` or a similarly named tool (#98).
 - `check --json` now refuses malformed rule counts, results, paths, groups and copies before scanning or writing either report. This protects unrelated JSON files that mimic the outer report fields (#165).
+- On Windows, `check` now exits 2 before scanning or writing either report when trailing dots or spaces make `--json` and `--write-flagged` refer to the same new file (#173).
 - `check --json` now preserves filenames containing non-UTF-8 bytes on POSIX. The report escapes those bytes and keeps ordinary Unicode readable (#115).
 - A carriage return at the end of an accept file is no longer silently stripped from a path unless a line feed follows it (#72).
 

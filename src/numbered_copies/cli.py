@@ -790,8 +790,13 @@ def _check_outputs(
                 if path.is_symlink() or path.is_junction():
                     raise ValueError("the destination is a broken link") from None
                 existing = None
+            comparison_path = path
+            if existing is None and os.name == "nt" and not path.drive.startswith("\\\\?\\"):
+                # resolve() keeps trailing dots and spaces in a missing name. For ordinary
+                # Windows paths, abspath() drops them just as file creation will.
+                comparison_path = Path(os.path.abspath(path))
             for other_option, other, other_exists in seen:
-                if path.resolve() == other.resolve() or (
+                if comparison_path.resolve() == other.resolve() or (
                     existing is not None and other_exists and os.path.samefile(path, other)
                 ):
                     raise ValueError(f"names the same file as {other_option}")
@@ -801,7 +806,7 @@ def _check_outputs(
                 if existing.st_size:
                     _check_previous_report(option, path)
             checked.append(_ReportOutput(option, path, existing, trust_from))
-            seen.append((option, path, existing is not None))
+            seen.append((option, comparison_path, existing is not None))
         except (OSError, ValueError, RuntimeError) as error:
             _console.print(
                 f"[bold red]Cannot use {option}:[/] {escape(str(path))} {escape(str(error))}"
