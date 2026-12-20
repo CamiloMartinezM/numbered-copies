@@ -161,7 +161,7 @@ numbered-copies compare ~/Vault ~/Mirror --restore "Ideas/Travel.md" --restore N
     --apply --backup-dir ~/vault-recovery
 ```
 
-`compare` pairs each Markdown note (`.md`, ignoring case) with the mirror **group** at the same relative path, ignoring case in folder and file names. A single mirror file supplies no group. The report names vault notes with no mirror group and mirror groups with no vault note. When a scan is incomplete, a missing match on that side is marked uncertain. The command skips `.trash` in both trees. Ambiguous paths, unreadable files, links, junctions and special files cannot supply a match.
+`compare` pairs each Markdown note (`.md`, ignoring case) with the mirror **group** at the same relative path, ignoring case in folder and file names. A single mirror file supplies no group. The report names vault notes with no mirror group and mirror groups with no vault note. When a scan is incomplete, a missing match on that side is marked uncertain. The command skips `.trash` in both trees. Ambiguous paths, unreadable files, symlinks, junctions and special files cannot supply a match.
 
 | Result | Evidence, in order |
 |---|---|
@@ -173,6 +173,8 @@ numbered-copies compare ~/Vault ~/Mirror --restore "Ideas/Travel.md" --restore N
 Only a possible revert in an unflagged group is eligible. Review any warnings and check the actual files. Specify the **exact vault spelling** of each relative path, once per `--restore`. An invalid selection or incomplete scan blocks the whole request. Each invocation checks the current files afresh. With `--apply`, the command asks for confirmation unless you pass `--yes`. The backup folder must be empty or missing, outside both trees and on the vault's filesystem. The mirror stays unchanged.
 
 Before moving any note, the command writes `manifest.json` with the planned paths and SHA-256 hashes, saves vault snapshots under `files/` and stages the kept copies under `staged/`. Once all files are ready, it rechecks the whole selection and verifies every snapshot and staged file against the recorded hashes. It checks each pair again just before moving that vault original to `originals/` and installing the staged file. Neither move can replace an occupied name.
+
+If the check finds another [hard link](#hard-links) to any selected vault note or staged replacement, the whole restore stops before the first move. The mirror is read-only. A kept copy with another hard link can still supply the bytes for an independent replacement.
 
 **If a restore stops**, keep sync paused. Earlier notes may already be restored and a vault path may be empty. The manifest is a plan. Check which paths exist and compare their hashes with the record. Look for late edits in `originals/` and at the vault path. Preserve them separately before copying a verified snapshot from `files/` back to an empty vault path. A file left in `staged/` may still be awaiting installation. Verify the vault before cleanup or resuming sync.
 
@@ -369,6 +371,16 @@ journal.jsonl
 ```
 
 The scanned folder now has copy 2 under `notes/a.md`. A program with an older file still open can keep writing to it under `originals/`. Those writes leave the snapshot in `files/` intact.
+
+### Hard links
+
+Two hard links are names for one file. Moving one name preserves the link, so editing a retained original could also change a live file. `scan` and `check` count each path separately. Dry runs and read-only comparisons remain available.
+
+After saving snapshots, `clean --apply` skips the whole group if an older original or the kept copy has another hard link, even outside the scanned folder. Other groups can still be cleaned. For `keep-all`, this check covers only the numbered files being renamed. An existing plain file stays in place.
+
+Both cleanup and restore require the filesystem to report exactly one link for each file they move. Some filesystems cannot report link counts reliably. These checks cannot prevent another program from creating a link later. A problem detected after a move stops the run.
+
+**Inspect a retained original without editing it.** Pause sync and close editors. From the backup folder, list other names with `fsutil hardlink list "originals\notes\a.md"` on NTFS or read the link count in the second column of `ls -l originals/notes/a.md` on Linux or macOS. Compare the original's hash with the verified snapshot under `files/` and the manifest. Equal hashes alone cannot tell you whether files share edits. To review or edit the contents, copy the bytes to a fresh file outside the synced trees and backup folder.
 
 ### How cleanup works
 

@@ -39,7 +39,14 @@ from numbered_copies.rules import (
     check_folder,
     fingerprint,
 )
-from tests.helpers import T0, before_first_call, deny_path, make_dangling_link, make_folder_link
+from tests.helpers import (
+    T0,
+    before_first_call,
+    deny_path,
+    make_dangling_link,
+    make_folder_link,
+    make_hard_link,
+)
 from tests.helpers import text_ladder as _ladder
 
 if sys.platform == "win32":
@@ -326,6 +333,58 @@ def test_apply_keeps_max_under_plain_name_and_backs_up_every_copy(
     assert {a["backup"] for a in group["actions"] if a["action"] == "backup"} == {
         str(backup / "files" / "sub" / name) for name in ("a.md", "a (1).md", "a (2).md")
     }
+
+
+@pytest.mark.parametrize("linked", [0, 2], ids=["plain", "kept"])
+def test_link_outside_the_group_blocks_even_the_first_move(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: int
+) -> None:
+    """A link added during backup to a later source must leave the entire group intact."""
+    paths = _ladder(root, "a.md", _growing(3))
+    before = {path: path.read_bytes() for path in paths}
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup = tmp_path / "backup"
+    alias = tmp_path / "outside"
+    _after_journal(monkeypatch, "backup", lambda: make_hard_link(alias, paths[linked]))
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "skipped"
+    assert "hard link" in outcome.detail
+    assert alias.samefile(paths[linked])
+    assert {path: path.read_bytes() for path in paths} == before
+    assert [row["action"] for row in _journal(backup)] == ["backup"] * 3
+    snapshot = backup / "files" / paths[linked].name
+    assert not snapshot.samefile(alias)
+    assert snapshot.read_bytes() == alias.read_bytes()
+
+
+@pytest.mark.parametrize("linked", [0, 2], ids=["unchanged plain file", "last rename"])
+def test_keep_all_checks_hard_links_only_for_the_files_being_renamed(
+    root: Path, tmp_path: Path, linked: int
+) -> None:
+    """An untouched plain file may have another name, but every rename must be safe."""
+    paths = _ladder(root, "a.md", ["longer", "one", "two"])
+    alias = tmp_path / "outside"
+    make_hard_link(alias, paths[linked])
+    review = Review(fingerprint(_check(root).groups[0].contents), keep_all=True)
+    planned = plan_cleanup(_check(root, {"a.md": review}), skip_flagged=False)
+    backup = tmp_path / "backup"
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert alias.samefile(paths[linked])
+    assert paths[0].read_bytes() == b"longer"
+    if linked == 0:
+        assert outcome.status == "done"
+        assert (root / "a - 1.md").read_bytes() == b"one"
+        assert (root / "a - 2.md").read_bytes() == b"two"
+        assert not (backup / "files/a.md").samefile(alias)
+    else:
+        assert outcome.status == "skipped"
+        assert "hard link" in outcome.detail
+        assert [p.read_bytes() for p in paths[1:]] == [b"one", b"two"]
+        assert set(root.iterdir()) == set(paths)
 
 
 @pytest.mark.parametrize(
@@ -2517,6 +2576,32 @@ def test_search_skips_a_candidate_that_fails_while_it_is_read(
     assert sorted(p.name for p in root.iterdir()) == ["a.md"]
     assert _sha(plain) == kept_sha
     assert outcome.actions[-1]["action"] == "renamed by sync client"
+
+
+def test_cleanup_stops_before_renaming_a_renumbered_copy_with_a_new_hard_link(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The actual source found by hash must still have only one name."""
+    plain, kept = _ladder(root, "a.md", _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    renumbered = root / "a (3).md"
+    alias = tmp_path / "outside"
+    backup = tmp_path / "backup"
+
+    def renumber_and_link() -> None:
+        """Change the kept copy's names after the original moves."""
+        kept.rename(renumbered)
+        make_hard_link(alias, renumbered)
+
+    _after_moving(monkeypatch, plain, renumber_and_link)
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "stopped"
+    assert "hard link" in outcome.detail
+    assert not plain.exists()
+    assert renumbered.samefile(alias)
+    assert alias.read_bytes() == (backup / "files" / kept.name).read_bytes()
+    assert [row["action"] for row in _journal(backup)] == ["backup", "backup", "move"]
 
 
 def test_group_stops_when_no_candidate_holds_the_kept_copy(

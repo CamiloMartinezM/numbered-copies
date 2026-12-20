@@ -119,6 +119,16 @@ def deny_path(
     monkeypatch.setattr(Path, method, denied)
 
 
+def make_hard_link(link: Path, target: Path) -> None:
+    """Create a second name for a real file or skip on volumes without hard links."""
+    try:
+        link.hardlink_to(target)
+    except (FileNotFoundError, FileExistsError):
+        raise
+    except OSError as error:
+        pytest.skip(f"cannot create a hard link here: {error}")
+
+
 def make_folder_link(link: Path, target: Path) -> None:
     """Create a directory link at `link` pointing to `target`, or skip the test.
 

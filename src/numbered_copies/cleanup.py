@@ -1065,6 +1065,11 @@ def _clean_group(
             name, "skipped", "trusted file or group changed; nothing moved", actions
         )
 
+    # A rename preserves any other hard links. Check the kept copy too, before moving
+    # even the first original, then check each actual source as it moves.
+    for copy in group.copies.values():
+        fileops.require_single_link(copy.path)
+
     # 4. Move the actual originals, even when they match. An editor may still hold one open.
     for copy in planned.move:
         original = originals / copy.path.name
@@ -1076,6 +1081,7 @@ def _clean_group(
             return GroupOutcome(name, status, detail, actions)
         _check_group_folders(folders)
         journal.check()
+        fileops.require_single_link(copy.path)
         try:
             rename_without_replacing(copy.path, original)
         except OSError as error:
@@ -1098,6 +1104,7 @@ def _clean_group(
                 f"backup at {files / copy.path.name} before restoring."
             )
             return GroupOutcome(name, "stopped", detail, actions)
+        fileops.require_single_link(original)
         # A client may have renumbered the kept copy into the vacated slot.
         if (
             _exists(copy.path, follow_links=False)
@@ -1146,11 +1153,14 @@ def _keep_all(
     if not group_unchanged(group):
         raise OSError("group changed after backup")
     keep_all.check_names(group)
+    for copy, _ in planned.rename:
+        fileops.require_single_link(copy.path)
     for copy, target in planned.rename:
         digest = planned.report.contents[copy.number].sha256
         if not matches(copy, digest):
             raise OSError(f"{copy.path.name} changed before its rename")
         journal.check()
+        fileops.require_single_link(copy.path)
         rename_without_replacing(copy.path, target)
         _record(
             journal,
@@ -1162,6 +1172,7 @@ def _keep_all(
         keep_all.check_names(group, renamed=copy.number)
         if not matches(copy, digest, path=target):
             raise OSError(f"{target.name} changed during its rename")
+        fileops.require_single_link(target)
     # A writer may have edited the plain file or an earlier rename during a later one.
     for number, copy in group.copies.items():
         if not matches(copy, planned.report.contents[number].sha256, path=copy.separate_path):
@@ -1211,6 +1222,7 @@ def _finish_group(
             return GroupOutcome(name, "stopped", "another file took the plain name", actions)
         journal.check()
         try:
+            fileops.require_single_link(found)
             rename_without_replacing(found, target)
             action = "rename"
         except FileExistsError:
@@ -1244,6 +1256,7 @@ def _finish_group(
     if arrived:
         detail = f"{', '.join(arrived)} appeared during the cleanup"
         return GroupOutcome(name, "stopped", detail, actions)
+    fileops.require_single_link(target)
     return GroupOutcome(name, "done", f"kept ({kept.number})", actions)
 
 

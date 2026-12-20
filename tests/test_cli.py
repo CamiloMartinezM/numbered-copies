@@ -25,7 +25,14 @@ from numbered_copies.compare import compare_folders
 from numbered_copies.copies import ScanResult, scan_folder
 from numbered_copies.rules import check_folder, fingerprint, format_time
 from scripts.make_demo_gif import SHOWN_BACKUPS, run_command, run_demo
-from tests.helpers import T0, before_first_call, deny_path, make_dangling_link, make_folder_link
+from tests.helpers import (
+    T0,
+    before_first_call,
+    deny_path,
+    make_dangling_link,
+    make_folder_link,
+    make_hard_link,
+)
 from tests.helpers import run_cli as _run
 from tests.helpers import text_ladder as _ladder
 
@@ -249,6 +256,32 @@ def test_scan_counts_both_hard_links_sharing_a_copy_number(
 
     assert _run("scan", root) == 0
     assert "3 files in groups (5.0 B)" in capsys.readouterr().out
+
+
+def test_hard_links_count_by_path_but_only_independent_files_move(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Identical bytes and times qualify both groups for review and only one for cleanup."""
+    (plain,) = _ladder(root, "a.md", ["same"])
+    kept = root / "a (1).md"
+    make_hard_link(kept, plain)
+    independent, copy = _ladder(root, "b.md", ["same", "same"])
+    _set_mtime(copy, T0)
+    backup = tmp_path / "backup"
+
+    for command in ("scan", "check", "clean"):
+        assert _run(command, root) == 0
+        assert "4 files in groups (16.0 B)" in capsys.readouterr().out
+    assert _run("clean", root, "--apply", "--yes", "--backup-dir", backup) == 1
+    assert "hard link" in capsys.readouterr().out
+    assert kept.samefile(plain)
+    assert plain.read_bytes() == b"same"
+    assert not (backup / "originals/a.md").exists()
+    assert not copy.exists()
+    original = backup / "originals/b.md"
+    assert original.read_bytes() == b"same"
+    original.write_bytes(b"late edit")
+    assert independent.read_bytes() == (backup / "files/b.md").read_bytes() == b"same"
 
 
 @pytest.mark.parametrize(

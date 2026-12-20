@@ -13,7 +13,7 @@ import pytest
 
 from numbered_copies import cleanup, compare, fileops
 from tests import manifests
-from tests.helpers import before_first_call, deny_path, make_folder_link, run_cli
+from tests.helpers import before_first_call, deny_path, make_folder_link, make_hard_link, run_cli
 
 _T0 = 1_700_000_000
 
@@ -164,6 +164,54 @@ def test_restore_only_reviewed_notes_and_recover_originals(
         original.write_bytes(b"late save")
         assert Path(record["backup"]).read_bytes() == b"old"
         assert note.read_bytes() == b"old and new"
+
+
+def test_linked_vault_note_can_be_reviewed_but_blocks_the_whole_restore(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A later vault note sharing an older mirror file must prevent even the first move."""
+    vault, mirror, backup = trees
+    _group(mirror, "next.md")
+    older = mirror / "next.md"
+    note = vault / "next.md"
+    make_hard_link(note, older)
+    before = _contents(vault), _contents(mirror)
+    assert _compare(vault, mirror) == 0
+    assert "possible revert  next.md" in capsys.readouterr().out
+    assert _compare(vault, mirror, "--restore", "next.md") == 0
+    assert not backup.exists()
+
+    assert _apply(vault, mirror, backup, "--restore", "next.md") == 3
+
+    assert "hard link" in capsys.readouterr().out
+    assert note.samefile(older)
+    assert (_contents(vault), _contents(mirror)) == before
+    assert not _contents(backup / "originals")
+
+
+def test_restore_copies_from_a_linked_mirror_without_sharing_edits(
+    trees: tuple[Path, Path, Path], tmp_path: Path
+) -> None:
+    """Only the selected vault original and the staged file are moved."""
+    vault, mirror, backup = trees
+    kept = mirror / "note (1).md"
+    alias = tmp_path / "outside"
+    make_hard_link(alias, kept)
+    make_hard_link(vault / "unselected.md", mirror / "note.md")
+
+    assert _apply(vault, mirror, backup) == 0
+
+    live = vault / "Note.md"
+    original = backup / "originals/Note.md"
+    assert live.read_bytes() == kept.read_bytes() == b"old and new"
+    assert not live.samefile(kept)
+    assert not original.samefile(mirror / "note.md")
+    live.write_bytes(b"edit")
+    original.write_bytes(b"late save")
+    assert alias.samefile(kept)
+    assert alias.read_bytes() == b"old and new"
+    assert (vault / "unselected.md").samefile(mirror / "note.md")
+    assert (mirror / "note.md").read_bytes() == (backup / "files/Note.md").read_bytes() == b"old"
 
 
 @pytest.mark.parametrize("failure", manifests.FAILURES)
@@ -710,7 +758,8 @@ def test_late_edit_or_taken_original_is_never_overwritten(
 
 
 @pytest.mark.parametrize(
-    "event", ["arrival", "interrupt", "changed source", "mirror link", "late write"]
+    "event",
+    ["arrival", "interrupt", "changed source", "mirror link", "late write", "linked stage"],
 )
 def test_stop_after_move_with_recovery_record_and_guidance(
     trees: tuple[Path, Path, Path],
@@ -748,6 +797,8 @@ def test_stop_after_move_with_recovery_record_and_guidance(
                 note.write_bytes(b"keep me")
             elif event == "mirror link":
                 make_folder_link(mirror / "note (1) (1).md", backup / "files")
+            elif event == "linked stage":
+                make_hard_link(backup / "alias", Path(record["staged"]))
             else:
                 (mirror / "note (1).md").write_bytes(b"changed")
 
@@ -763,6 +814,9 @@ def test_stop_after_move_with_recovery_record_and_guidance(
         return
     assert (backup / "originals" / "Note.md").read_bytes() == b"old"
     assert (backup / "staged" / "Note.md").read_bytes() == b"old and new"
+    if event == "linked stage":
+        assert "hard link" in out
+        assert (backup / "alias").samefile(backup / "staged" / "Note.md")
     if event == "arrival":
         assert note.read_bytes() == b"keep me"
     else:
