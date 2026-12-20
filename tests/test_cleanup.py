@@ -2503,16 +2503,16 @@ def test_manifest_writes_are_bounded_by_the_final_size(
     written = 0
     write = cleanup._write_manifest
 
-    def measure(folder: Path, manifest: dict[str, object]) -> None:
+    def measure(reservation: cleanup._Reservation, manifest: dict[str, object]) -> None:
         """Count the bytes of each installed version of the manifest.
 
         Args:
-            folder: The run's backup folder.
+            reservation: The run's backup folder and previous manifest.
             manifest: The snapshot being published.
         """
         nonlocal written
-        write(folder, manifest)
-        written += (folder / "manifest.json").stat().st_size
+        write(reservation, manifest)
+        written += (backup / "manifest.json").stat().st_size
 
     monkeypatch.setattr(cleanup, "_write_manifest", measure)
     outcomes = apply_cleanup(planned, root=root, backup_dir=backup)
@@ -2526,6 +2526,75 @@ def test_manifest_writes_are_bounded_by_the_final_size(
     assert [group["status"] for group in final["groups"]] == expected
     assert [group["actions"] for group in final["groups"]] == [o.actions for o in outcomes]
     assert _journal(backup) == [{"group": o.group, **a} for o in outcomes for a in o.actions]
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["folder", "folder with records", "manifest", "missing", "same bytes", "edit", "extra link"],
+)
+def test_lost_reservation_between_groups_stops_before_more_backups(
+    root: Path, tmp_path: Path, change: str
+) -> None:
+    """Keep earlier records and live files intact even if both records follow the new folder.
+
+    Args:
+        root: Three groups, only the first of which should change.
+        tmp_path: Parent of the backup and any displaced files.
+        change: How the folder or manifest changes after the first outcome is published.
+    """
+    for name in ("a.md", "b.md", "c.md"):
+        _ladder(root, name, _growing(2))
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    backup, saved = tmp_path / "backup", tmp_path / "saved"
+    manifest = backup / "manifest.json"
+    journal = backup / "journal.jsonl"
+    expected: dict[Path, bytes | None] = {}
+
+    def tree() -> dict[Path, bytes | None]:
+        """Include every live file, recovery record, unrelated entry and empty folder."""
+        return {p: p.read_bytes() if p.is_file() else None for p in tmp_path.rglob("*")}
+
+    def replace_after_first(outcome: cleanup.GroupOutcome) -> None:
+        """Change the selected entry and capture everything cleanup must leave alone.
+
+        Args:
+            outcome: Group whose progress cleanup just reported.
+        """
+        nonlocal expected
+        if outcome.group != "a.md":
+            return
+        if change in {"folder", "folder with records"}:
+            backup.rename(saved)
+            backup.mkdir()
+            if change == "folder with records":
+                (saved / manifest.name).rename(manifest)
+                (saved / journal.name).rename(journal)
+            else:
+                manifest.write_bytes(b"other writer")
+        elif change == "extra link":
+            saved.hardlink_to(manifest)
+        elif change == "edit":
+            manifest.write_bytes(b"other writer")
+        else:
+            manifest.rename(saved)
+            if change == "same bytes":
+                shutil.copy2(saved, manifest)
+            elif change == "manifest":
+                manifest.write_bytes(b"other writer")
+        expected = tree()
+
+    with pytest.raises(CleanupStoppedError) as stopped:
+        apply_cleanup(planned, root=root, backup_dir=backup, on_group=replace_after_first)
+
+    first, second = stopped.value.outcomes
+    assert (first.status, second.status) == ("done", "skipped")
+    assert not second.actions
+    assert tree() == expected
+    message = str(stopped.value)
+    assert str(backup) in message
+    assert "unverified" in message
+    assert "manifest.json holds" not in message
+    assert "journal.jsonl lists" not in message
 
 
 def test_hard_link_between_groups_preserves_sentinel_and_first_manifest(
@@ -2753,6 +2822,7 @@ def test_changed_journal_between_groups_stops_before_another_move(
     assert [o.status for o in stopped.value.outcomes] == ["done", "skipped"]
     assert [g["status"] for g in _manifest(backup)["groups"]] == ["done", "skipped"]
     assert "manifest.json holds the plan and what was done" in str(stopped.value)
+    assert "unverified" not in str(stopped.value)
     assert all(p.exists() for p in later)
     assert not (backup / "files" / "c.md").exists()
     assert saved.read_bytes() == original
@@ -3278,6 +3348,7 @@ def test_swapped_temporary_manifest_cannot_replace_the_plan_after_a_move(
         """Replace the closed temporary file while the backup folder still checks out."""
         check(folder, **options)
         if folder == backup and original.exists() and temporary.exists():
+            monkeypatch.setattr(fileops, "check_folders", check)
             temporary.rename(backup / "unpublished")
             temporary.write_bytes(b"other writer")
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import shutil
@@ -153,21 +154,53 @@ class CleanupStoppedError(Exception):
 
 
 class _RecordError(Exception):
-    """A record of the run's progress cannot be written to the journal; the run ends."""
+    """The run cannot safely record further progress."""
+
+
+@dataclass
+class _Reservation:
+    """The reserved folder and the empty claim or last published manifest."""
+
+    folder: Path
+    directory: os.stat_result
+    manifest: os.stat_result
+    run: ExitStack
+    digest: str = hashlib.sha256(b"").hexdigest()
+
+    def check(self, *, contents: bool = False) -> None:
+        """Check ownership before writes without rereading the whole plan for every group.
+
+        Args:
+            contents: Also verify the published bytes before replacement or recovery advice.
+
+        Raises:
+            _RecordError: If the folder or manifest changed or cannot be verified.
+        """
+        path = self.folder / _MANIFEST
+        try:
+            fileops.check_folders(self.folder)
+            if not os.path.samestat(self.directory, self.folder.lstat()):
+                raise OSError("the reserved backup folder was replaced")
+            _check_manifest_entry(path, self.manifest)
+            if contents:
+                if not fileops.digest_matches(path, self.manifest.st_size, self.digest):
+                    raise OSError("the contents of manifest.json changed")
+                _check_manifest_entry(path, self.manifest)
+        except OSError as error:
+            raise _RecordError(f"cannot verify the backup folder and manifest: {error}") from error
 
 
 @dataclass
 class _Journal:
     """The journal name and the identity established by this run's first write."""
 
-    backup_dir: Path
-    run: ExitStack
+    backup: _Reservation
     identity: os.stat_result | None = None
 
     @property
     def path(self) -> Path:
         """Return the published name in this run's reserved folder."""
-        return self.backup_dir / _JOURNAL
+        return self.backup.folder / _JOURNAL
 
     def check(self, opened: os.stat_result | None = None) -> None:
         """Check the name before a move and both the name and descriptor before writing.
@@ -176,10 +209,10 @@ class _Journal:
             opened: File opened for the next append, if any.
 
         Raises:
-            _RecordError: If the journal is missing, replaced, linked or inaccessible.
+            _RecordError: If the reservation or journal can no longer be verified.
         """
+        self.backup.check()
         try:
-            fileops.check_folders(self.backup_dir)
             published = self.path.lstat()
         except OSError as error:
             raise _RecordError(f"the journal cannot be written: {error}") from error
@@ -420,6 +453,7 @@ def apply_cleanup(
     rename refuses to replace an existing entry. A problem before the first move skips
     the group. A problem after it stops the run.
 
+    Check the reserved folder and manifest before further backup writes and moves.
     The initial manifest lists the source and destination paths. Create the journal exclusively
     with the first backup records and verify its identity before each change and append.
     Record each successful move and rename before verification. Save outcomes after the first group
@@ -447,8 +481,8 @@ def apply_cleanup(
         CleanupRefusedError: If the cleanup volume, plan or backup folder fails a safety check,
             another run reserves the folder first, or a file-system error stops the run from
             creating the folder or writing the first manifest.
-        CleanupStoppedError: If, after a group was started, the journal cannot be written
-            before one of its changes, or the manifest cannot be written after it. The group
+        CleanupStoppedError: If the reservation or journal cannot be verified after a group
+            starts, or the journal or manifest cannot be written. The group
             that met the problem is the last outcome, and no later group is touched.
         KeyboardInterrupt: If the run is interrupted, for example with Ctrl+C. The group in
             progress is first recorded in the manifest as ``"stopped"`` with the detail
@@ -471,10 +505,9 @@ def apply_cleanup(
     except OSError as error:
         raise _cannot_check(backup_dir, error) from error
     check_backup_dir(root, backup_dir)
-    _reserve_backup_dir(backup_dir, existed=existed)
-
     with ExitStack() as run:
-        return _apply_groups(plan, _Journal(backup_dir, run), on_group)
+        backup = _reserve_backup_dir(backup_dir, existed=existed, run=run)
+        return _apply_groups(plan, _Journal(backup), on_group)
 
 
 def _apply_groups(
@@ -496,7 +529,8 @@ def _apply_groups(
         KeyboardInterrupt: After attempting to save progress.
     """
     root = plan.root
-    backup_dir = journal.backup_dir
+    backup = journal.backup
+    backup_dir = backup.folder
     recorded: list[dict[str, object]] = []
     manifest: dict[str, object] = {
         "tool": f"numbered-copies {__version__}",
@@ -507,20 +541,21 @@ def _apply_groups(
         "groups": recorded,
     }
     try:
-        _write_manifest(backup_dir, manifest)
-    except OSError as error:
+        _write_manifest(backup, manifest)
+    except (_RecordError, OSError) as error:
         # Nothing was copied or moved yet, so the whole run is refused.
         raise CleanupRefusedError(
             f"The manifest cannot be written to the backup folder {backup_dir}: {error}. Nothing "
-            "was copied or moved; remove what this run left in the backup folder before you "
-            "try again."
+            "was copied or moved. Use a fresh folder or remove only files you verified "
+            "belong to this run."
         ) from error
     outcomes = []
     for planned in plan.selected:
         name = planned.report.group.relative_to(root)
         actions: list[dict[str, object]] = []
-        journal_failed = False
+        record_failed = False
         try:
+            backup.check()
             outcome = _clean_group(
                 planned,
                 root=root,
@@ -529,45 +564,53 @@ def _apply_groups(
                 actions=actions,
             )
         except (_RecordError, OSError) as error:
-            # A journal failure ends the run even when the group was skipped.
-            journal_failed = isinstance(error, _RecordError)
-            detail = str(error) if journal_failed else f"{type(error).__name__}: {error}"
+            # A lost reservation or journal ends the run even when the group was skipped.
+            record_failed = isinstance(error, _RecordError)
+            detail = str(error) if record_failed else f"{type(error).__name__}: {error}"
             outcome = GroupOutcome(name, _failure_status(actions), detail, actions)
         except BaseException as interrupt:
             recorded.append(asdict(GroupOutcome(name, "stopped", "interrupted", actions)))
-            _save_interrupted_run(backup_dir, manifest, interrupt)
+            _save_interrupted_run(journal, manifest, interrupt)
             raise
         outcomes.append(outcome)
         recorded.append(asdict(outcome))
         # The journal already holds the actions. Rewriting the whole plan and all earlier
         # outcomes after every group would make the bytes written grow quadratically.
-        problem = outcome.detail if journal_failed else None
+        problem = outcome.detail if record_failed else None
         manifest_written = False
         if (
             len(outcomes) == 1
-            or journal_failed
+            or record_failed
             or outcome.status == "stopped"
             or len(outcomes) == len(plan.selected)
         ):
             try:
-                _write_manifest(backup_dir, manifest)
+                _write_manifest(backup, manifest)
                 manifest_written = True
-            except OSError as error:
+            except (_RecordError, OSError) as error:
                 problem = problem or f"the manifest cannot be written: {error}"
+            except KeyboardInterrupt as interrupt:
+                # Replacement may have succeeded. Do not retry an uncertain publication.
+                interrupt.add_note(
+                    "Manifest publication interrupted. " + _recovery_guidance(journal)
+                )
+                raise
         if on_group is not None:
             try:
                 on_group(outcome)
             except BaseException as interrupt:
-                if not manifest_written:
-                    _save_interrupted_run(backup_dir, manifest, interrupt)
+                if manifest_written:
+                    interrupt.add_note(_recovery_guidance(journal))
+                else:
+                    _save_interrupted_run(journal, manifest, interrupt)
                 raise
         if problem is not None:
             raise CleanupStoppedError(
                 f"At {name}, {problem}. No later group was touched. "
                 + _recovery_guidance(
-                    backup_dir,
+                    journal,
                     outcomes,
-                    journal_failed=journal_failed,
+                    record_failed=record_failed,
                     manifest_written=manifest_written,
                 ),
                 outcomes,
@@ -658,67 +701,80 @@ def _check_destinations(reports: list[GroupReport]) -> None:
 
 
 def _save_interrupted_run(
-    backup_dir: Path, manifest: dict[str, object], interrupt: BaseException
+    journal: _Journal, manifest: dict[str, object], interrupt: BaseException
 ) -> None:
     """Save completed and partial outcomes without masking an interruption.
 
     Args:
-        backup_dir: Folder holding the plan and journal.
+        journal: Journal and reservation for this run.
         manifest: The latest outcomes, including the interrupted group if there was one.
         interrupt: Exception to annotate if the snapshot fails.
     """
     try:
-        _write_manifest(backup_dir, manifest)
-    except OSError as error:
+        _write_manifest(journal.backup, manifest)
+    except (_RecordError, OSError) as error:
         interrupt.add_note(
             f"manifest.json could not be rewritten after the interruption ({error}). "
-            f"Check journal.jsonl for actions after the last snapshot. "
-            f"The backup folder is {backup_dir}."
+            + _recovery_guidance(journal)
         )
 
 
 def _recovery_guidance(
-    backup_dir: Path,
-    outcomes: list[GroupOutcome],
+    journal: _Journal,
+    outcomes: list[GroupOutcome] | None = None,
     *,
-    journal_failed: bool,
-    manifest_written: bool,
+    record_failed: bool = False,
+    manifest_written: bool = False,
 ) -> str:
     """Say what the backup folder holds when a record could not be written, by cause.
 
     Every nonempty action list starts with a verified backup, even for a skipped group.
 
     Args:
-        backup_dir: The backup folder.
-        outcomes: All groups handled, ending with the one whose record failed.
-        journal_failed: True when the journal could not be written, False when the manifest
-            could not.
+        journal: Journal and reservation for this run.
+        outcomes: Groups handled so far, omitted on interruption.
+        record_failed: Whether a record failure stopped the group.
         manifest_written: Whether the manifest could be written after the group.
 
     Returns:
         str: Sentences for the end of the message of `CleanupStoppedError`.
     """
+    backup_dir = journal.backup.folder
+    if not record_failed and outcomes is not None:
+        try:
+            journal.check()
+        except _RecordError:
+            record_failed = True
+    try:
+        journal.backup.check(contents=True)
+    except _RecordError:
+        return (
+            f"The backup path {backup_dir} is unverified. Keep sync paused. Locate this run's "
+            "original backup folder and verify manifest.json and journal.jsonl against the "
+            "files before restoring anything."
+        )
     text = f"The backup folder is {backup_dir}. "
+    if outcomes is None:
+        return text + "Verify this run's journal.jsonl and the files for later actions."
     if any(outcome.actions for outcome in outcomes):
         text += (
             "Look in files/ for verified backups, originals/ for moved files and the "
             "source folder for renames. "
         )
     if manifest_written:
-        text += "manifest.json holds the plan and what was done, this group included; "
+        text += "manifest.json holds the plan and what was done, this group included. "
     else:
         text += "manifest.json holds the plan and an earlier snapshot. "
-    if journal_failed:
+    if record_failed:
         text += "journal.jsonl may be missing or lack its last lines. "
     else:
         text += (
             "journal.jsonl lists the backups, moves and renames of every group that got as "
             "far as its first move"
         )
-        if outcomes[-1].status == "skipped":
-            text += ". Cleanup skipped this group before moving any file. "
-        else:
-            text += ", this one included. "
+        text += ". " if outcomes[-1].status == "skipped" else ", this one included. "
+    if outcomes[-1].status == "skipped":
+        text += "Cleanup skipped this group before moving any file. "
     return (
         text + "Compare recorded actions with the plan and the files before restoring any backup."
     )
@@ -760,20 +816,23 @@ def _flagged_refusal(flagged: list[GroupReport], root: Path) -> str:
     )
 
 
-def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
+def _reserve_backup_dir(backup_dir: Path, *, existed: bool, run: ExitStack) -> _Reservation:
     """Reserve the backup folder for this run, so that no other run writes into it.
 
     Create missing parent folders first, checking for links along the way.
     The folder itself is then created with ``mkdir`` and no ``exist_ok``, so only one
     run creates it. Either way the run then creates ``manifest.json`` exclusively, which
-    settles two runs that both found the folder empty. `_write_manifest` replaces that empty
-    file at once, and may replace the manifest again whenever the run needs to. Only a
-    ``FileExistsError`` from those last two steps means that another run was first.
+    settles two runs that both found the folder empty. Take the claim's identity from the
+    open file so that a later arrival at the same name cannot become our claim.
 
     Args:
         backup_dir: The backup folder.
         existed: Whether the folder existed when `check_backup_dir` was called; the folder is
             created only when it did not.
+        run: Keeps record identities live on POSIX until cleanup ends.
+
+    Returns:
+        The folder and exclusive claim to check before publication.
 
     Raises:
         CleanupRefusedError: If the folder, or its ``manifest.json``, is already there because
@@ -787,13 +846,21 @@ def _reserve_backup_dir(backup_dir: Path, *, existed: bool) -> None:
             if not existed:
                 backup_dir.mkdir()
             fileops.check_folders(backup_dir)
-            (backup_dir / _MANIFEST).touch(exist_ok=False)
+            if sys.platform == "win32":
+                directory = backup_dir.lstat()
+            else:
+                descriptor = os.open(backup_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                run.callback(os.close, descriptor)
+                directory = os.fstat(descriptor)
+            with (backup_dir / _MANIFEST).open("xb") as claim:
+                identity = _record_identity(claim.fileno(), run)
         except FileExistsError as error:
             raise CleanupRefusedError(
                 f"The backup folder is in use by another run: {backup_dir}"
             ) from error
         if not existed:
             fileops.fsync_folder(backup_dir.parent)
+        return _Reservation(backup_dir, directory, identity, run)
     except OSError as error:
         raise CleanupRefusedError(
             f"The backup folder cannot be used: {backup_dir}: {error}"
@@ -869,10 +936,10 @@ def _clean_group(
         OSError: If copying, moving, or renaming fails in a way not handled here; the
             caller records it as ``"skipped"`` before the first move and as ``"stopped"``
             after it.
-        _RecordError: If the journal cannot be written; the caller ends the run, with the group
+        _RecordError: If the reservation or journal fails. The caller ends the run with the group
             ``"skipped"`` before the first move and ``"stopped"`` after it.
     """
-    backup_dir = journal.backup_dir
+    backup_dir = journal.backup.folder
     group = planned.report.group
     name = group.relative_to(root)
     hashes = {number: planned.report.contents[number].sha256 for number in group.copies}
@@ -893,8 +960,8 @@ def _clean_group(
         return GroupOutcome(name, "skipped", f"{blocker}; untouched")
 
     # A group can be on a mount below the scanned root.
-    fileops.check_folders(backup_dir)
-    if group.folder.stat().st_dev != backup_dir.stat().st_dev:
+    journal.backup.check()
+    if group.folder.stat().st_dev != journal.backup.directory.st_dev:
         return GroupOutcome(name, "skipped", "backup is on a different filesystem", actions)
 
     # 2. Back up every copy, the kept one first, flush each backup to disk, and verify it after the
@@ -905,6 +972,7 @@ def _clean_group(
     folders = group.folder, files, originals
     for copy in reversed(group.copies.values()):
         _check_group_folders(folders)
+        journal.backup.check()
         backup = files / copy.path.name
         try:
             verified = copy_verified(copy.path, backup, hashes[copy.number])
@@ -1193,23 +1261,18 @@ def _append_journal(journal: _Journal, group: str, actions: list[dict[str, objec
         else:
             flags |= os.O_NOFOLLOW | os.O_NONBLOCK
         if journal.identity is None:
-            fileops.check_folders(journal.backup_dir)
+            journal.backup.check()
             flags |= os.O_CREAT | os.O_EXCL
         else:
             journal.check()
         with os.fdopen(os.open(journal.path, flags, 0o666), "ab") as handle:
-            opened = os.fstat(handle.fileno())
             if journal.identity is None:
-                journal.identity = opened
-                # Keep the inode from being reused after unlink on POSIX. On Windows an
-                # open handle would prevent renaming the backup folder between writes.
-                if sys.platform != "win32":
-                    journal.run.callback(os.close, os.dup(handle.fileno()))
-            journal.check(opened)
+                journal.identity = _record_identity(handle.fileno(), journal.backup.run)
+            journal.check(os.fstat(handle.fileno()))
             handle.write(lines.encode("ascii"))
             handle.flush()
             os.fsync(handle.fileno())
-        _flush_changed_folders(journal.backup_dir)
+        _flush_changed_folders(journal.backup.folder)
         journal.check()
     except (OSError, TypeError, ValueError, OverflowError) as error:
         raise _RecordError(f"the journal cannot be written: {error}") from error
@@ -1585,33 +1648,57 @@ def _sha256(path: Path) -> str:
         return fileops.hash_stream(handle)
 
 
-def _write_manifest(backup_dir: Path, manifest: dict[str, object]) -> None:
+def _record_identity(descriptor: int, run: ExitStack) -> os.stat_result:
+    """Return the open file's identity and prevent inode reuse after unlink on POSIX."""
+    # On Windows an open handle would prevent renaming the backup folder between writes.
+    if sys.platform != "win32":
+        run.callback(os.close, os.dup(descriptor))
+    return os.fstat(descriptor)
+
+
+def _check_manifest_entry(path: Path, expected: os.stat_result) -> None:
+    """Require the same single-link regular file, size and modification time."""
+    entry = path.lstat()
+    if (
+        not S_ISREG(entry.st_mode)
+        or entry.st_nlink != 1
+        or not os.path.samestat(expected, entry)
+        or entry.st_size != expected.st_size
+        or entry.st_mtime_ns != expected.st_mtime_ns
+    ):
+        raise OSError(f"Manifest entry changed: {path}")
+
+
+def _write_manifest(backup: _Reservation, manifest: dict[str, object]) -> None:
     """Write `manifest.json` in the backup folder, replacing the previous version.
 
     Create a fresh temporary file for each version. Flush it and recheck its identity
     before replacing the previous snapshot. Leave an occupied name untouched.
 
     Args:
-        backup_dir: The backup folder.
+        backup: Folder and manifest reserved by this run.
         manifest: The manifest to write.
 
     Raises:
+        _RecordError: If the reservation can no longer be verified.
         OSError: If the temporary name is taken or changes, or the manifest cannot be
             encoded, written, flushed or installed.
     """
-    path = backup_dir / _MANIFEST
+    path = backup.folder / _MANIFEST
     temporary = path.with_suffix(".json.tmp")
     try:
-        contents = json.dumps(manifest, indent=2)
+        contents = json.dumps(manifest, indent=2).replace("\n", os.linesep).encode("ascii")
     except (TypeError, ValueError, OverflowError) as error:
         raise OSError(f"cannot encode the manifest: {error}") from error
-    fileops.check_folders(backup_dir)
-    with temporary.open("x", encoding="utf-8") as handle:
+    backup.check()
+    with temporary.open("xb") as handle:
         handle.write(contents)
         handle.flush()
         os.fsync(handle.fileno())
-        written = os.fstat(handle.fileno())
-    fileops.check_folders(backup_dir)
-    if not os.path.samestat(written, temporary.lstat()):
-        raise OSError(f"Temporary manifest changed before publication: {temporary}")
+        written = _record_identity(handle.fileno(), backup.run)
+    backup.check(contents=True)
+    _check_manifest_entry(temporary, written)
     os.replace(temporary, path)
+    backup.manifest = written
+    backup.digest = hashlib.sha256(contents).hexdigest()
+    backup.check()

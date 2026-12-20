@@ -2820,6 +2820,91 @@ def test_clean_exits_2_when_another_run_takes_the_backup_folder_first(
     assert [p.name for p in backup.iterdir()] == ["manifest.json"]
 
 
+@pytest.mark.parametrize("stage", ["claim", "plan", "edit", "interrupted save", "flush", "normal"])
+def test_clean_rechecks_the_destination_when_publishing_the_manifest(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stage: str,
+) -> None:
+    """Only replace the empty claim or the last manifest this run published.
+
+    Args:
+        root: Source with two clear groups.
+        tmp_path: Parent of the backup and displaced manifest.
+        monkeypatch: Changes the destination while the temporary file is being flushed.
+        capsys: Captures recovery guidance.
+        stage: Change the claim or plan during publication, interrupt the run before or
+            during publication, or let both groups finish.
+    """
+    first = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    second = _ladder(root, "b.md", ["b\n", "b\nc\n"])
+    backup, saved = tmp_path / "bk", tmp_path / "saved"
+    manifest = backup / "manifest.json"
+    temporary = backup / "manifest.json.tmp"
+    flush = os.fsync
+
+    def occupy_during_flush(descriptor: int) -> None:
+        """Change the destination after the selected temporary file reaches disk.
+
+        Args:
+            descriptor: The file to flush for real.
+
+        Raises:
+            KeyboardInterrupt: When interrupting publication itself.
+        """
+        flush(descriptor)
+        if not temporary.exists() or not os.path.samestat(os.fstat(descriptor), temporary.stat()):
+            return
+        previous = manifest.stat()
+        if stage != "claim" and previous.st_size == 0:
+            return
+        monkeypatch.setattr(os, "fsync", flush)
+        if stage == "edit":
+            saved.write_bytes(manifest.read_bytes())
+            manifest.write_bytes(b"x" * previous.st_size)
+            os.utime(manifest, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        else:
+            manifest.rename(saved)
+            manifest.write_bytes(b"other writer")
+        if stage == "flush":
+            raise KeyboardInterrupt
+
+    if stage != "normal":
+        monkeypatch.setattr(os, "fsync", occupy_during_flush)
+    if stage == "interrupted save":
+        monkeypatch.setattr(
+            cleanup, "rename_without_replacing", Mock(side_effect=KeyboardInterrupt)
+        )
+
+    code = _run("clean", root, "--apply", "--yes", "--backup-dir", backup)
+
+    output = " ".join(capsys.readouterr().out.split())
+    if stage == "normal":
+        assert code == 0
+        assert [p.read_bytes() for p in (first[0], second[0])] == [b"a\nb\n", b"b\nc\n"]
+        assert [g["status"] for g in json.loads(manifest.read_bytes())["groups"]] == ["done"] * 2
+        assert not temporary.exists()
+        return
+    assert code == {"claim": 2, "plan": 3, "edit": 3, "interrupted save": 130, "flush": 130}[stage]
+    assert manifest.read_bytes() == (
+        b"x" * saved.stat().st_size if stage == "edit" else b"other writer"
+    )
+    assert all(p.exists() for p in second)
+    assert not (backup / "files" / second[0].name).exists()
+    if stage == "claim":
+        assert saved.read_bytes() == b""
+        assert not (backup / "files").exists()
+        assert all(p.exists() for p in first)
+    else:
+        assert json.loads(saved.read_bytes())["groups"] == []
+        assert "unverified" in output
+        assert "manifest.json holds" not in output
+        assert "journal.jsonl lists" not in output
+        assert first[1].exists() == (stage == "interrupted save")
+
+
 @pytest.mark.parametrize(
     ("owner", "function", "broken", "named"),
     [

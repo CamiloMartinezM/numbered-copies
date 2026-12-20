@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `clean --apply` now stops if the reserved backup folder or manifest changes. It refuses an occupied initial destination with exit 2. After cleanup starts, it exits 3 and warns when the backup path cannot be verified (#166).
+
 - `merge-folders` now moves files that keep their names before creating numbered copies in the same folder. This prevents a generated copy from taking another incoming name as its NTFS short name. If a new alias still blocks a later move, the command stops and explains how to check the folder listing before recovery (#110).
 
 - After recording backups in the journal, `clean --apply` checks again that a missing plain name is free. If the lookup fails or finds an entry, including an NTFS short name absent from the folder listing, cleanup skips the group before moving any copies (#100).
