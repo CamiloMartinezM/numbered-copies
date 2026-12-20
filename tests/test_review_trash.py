@@ -11,7 +11,7 @@ import pytest
 
 from numbered_copies import cleanup, review_trash, trash_exports
 from tests import manifests
-from tests.helpers import before_first_call, deny_path, make_folder_link, run_cli
+from tests.helpers import before_first_call, deny_path, make_folder_link, run_cli, tree_contents
 
 _LOCAL = "local_is_deleted_thus_also_delete_remote"
 _REMOTE = "remote_is_deleted_thus_also_delete_local"
@@ -101,7 +101,7 @@ def test_possible_loss_names_and_restores_only_the_missing_copy(
     _write(mirror / _NOTE, b"plain")
     trash = vault / ".trash" / _COPY
     _write(trash)
-    before = _contents(vault, mirror)
+    before = tree_contents(vault, mirror)
     plans = _plans(backup.parent, _plan(_REMOTE, path=_COPY))
     args = ("--sync-plans", plans, "--sha256", _DIGEST)
 
@@ -110,15 +110,15 @@ def test_possible_loss_names_and_restores_only_the_missing_copy(
     assert f"possible loss  no exact live vault note  {_COPY}" in out.splitlines()
     assert f"vault/{_NOTE}  sha256" in out
     assert f"Restore vault/{_COPY} from {trash}" in out
-    assert _contents(vault, mirror) == before
+    assert tree_contents(vault, mirror) == before
     assert not backup.exists()
 
     assert _apply(trees, *args, "--restore", _NOTE) == 2
-    assert _contents(vault, mirror) == before
+    assert tree_contents(vault, mirror) == before
     assert not backup.exists()
 
     assert _apply(trees, *args, "--restore", _COPY) == 0
-    assert _contents(vault, mirror) == {**before, vault / _COPY: b"reviewed"}
+    assert tree_contents(vault, mirror) == {**before, vault / _COPY: b"reviewed"}
     assert (backup / "files" / _COPY).read_bytes() == b"reviewed"
 
 
@@ -131,7 +131,7 @@ def test_possible_loss_lists_only_absent_vault_paths_in_sorted_order(
     first, second = "Notes/[red]a (10).md", "Notes/[red]a (2).md"
     _write(vault / plain)
     _write(mirror / first)
-    before = _contents(vault, mirror)
+    before = tree_contents(vault, mirror)
     plans = _plans(backup.parent, _plan(_REMOTE, path=second), _plan(_REMOTE, 2, path=plain))
     drive = backup.parent / "trash.json"
     row = {**_ROW, "path": first, "name": Path(first).name}
@@ -143,7 +143,7 @@ def test_possible_loss_lists_only_absent_vault_paths_in_sorted_order(
     assert [line for line in lines if line.startswith("possible loss")] == [
         f"possible loss  no exact live vault note  {first}, {second}"
     ]
-    assert _contents(vault, mirror) == before
+    assert tree_contents(vault, mirror) == before
     assert not backup.exists()
 
 
@@ -289,7 +289,7 @@ def test_simultaneous_file_pull_blocks_recovery_unless_dry(
     _write(mirror / _NOTE)
     _write(vault / ".trash" / _NOTE)
 
-    before = _contents(vault, mirror)
+    before = tree_contents(vault, mirror)
     plans = _plans(backup.parent, _plan(deletion))
     args = ("--sync-plans", plans, option, name, "--sha256", _DIGEST)
     assert _run(trees, *args) == 0
@@ -306,7 +306,7 @@ def test_simultaneous_file_pull_blocks_recovery_unless_dry(
     assert r"Screen\u202fshot.png" in out
     assert r"odd\nname.md" in out
     assert [line for line in out.splitlines() if not line.endswith("(ignored)")] == baseline
-    assert _contents(vault, mirror) == before
+    assert tree_contents(vault, mirror) == before
     assert not backup.exists()
 
     _plans(backup.parent, _plan(deletion), *dry, _plan(pull))
@@ -314,7 +314,7 @@ def test_simultaneous_file_pull_blocks_recovery_unless_dry(
     out = capsys.readouterr().out
     assert "different decisions at the same time" in out
     assert "later planned pull" not in out
-    assert _contents(vault, mirror) == before
+    assert tree_contents(vault, mirror) == before
     assert not backup.exists()
 
     _plans(backup.parent, _plan(deletion), *dry)
@@ -328,12 +328,12 @@ def test_active_plans_validate_names_before_skipping_attachments(
     """Unsafe basenames and protected notes in active plans block even an unrelated restore."""
     vault, mirror, backup = trees
     _write(vault / ".trash" / _NOTE)
-    before = _contents(vault, mirror)
+    before = tree_contents(vault, mirror)
     plans = _plans(backup.parent, _plan(_REMOTE), _plan(_PULL, path="Screen shot.png"))
     args = ("--sync-plans", plans, "--restore", _NOTE, "--sha256", _DIGEST)
     assert _run(trees, *args) == 0
     assert "Screen shot.png" not in capsys.readouterr().out
-    assert _contents(vault, mirror) == before
+    assert tree_contents(vault, mirror) == before
 
     for path, error in (
         (".obsidian/ignored.md", "Expected a live note path"),
@@ -344,7 +344,7 @@ def test_active_plans_validate_names_before_skipping_attachments(
         _plans(backup.parent, _plan(_REMOTE), _plan(_PULL, path=path))
         assert _apply(trees, *args) == 2
         assert error in capsys.readouterr().out
-        assert _contents(vault, mirror) == before
+        assert tree_contents(vault, mirror) == before
         assert not backup.exists()
 
 
@@ -355,13 +355,13 @@ def test_malformed_dry_entry_still_blocks_review(
     """A dry trigger never excuses a malformed proposal in the export."""
     vault, mirror, backup = trees
     _write(mirror / _NOTE)
-    before = _contents(vault, mirror)
+    before = tree_contents(vault, mirror)
     dry = _plan(_PULL, trigger="dry")
     dry["photo.png"] = {"key": "photo.png", "decision": _PULL, "change": True, **invalid}
     plans = _plans(backup.parent, _plan(_LOCAL), dry)
     args = ("--sync-plans", plans, "--quarantine", f"mirror/{_NOTE}", "--sha256", _DIGEST)
     assert _apply(trees, *args) == 2
-    assert _contents(vault, mirror) == before
+    assert tree_contents(vault, mirror) == before
     assert not backup.exists()
 
 
@@ -431,7 +431,7 @@ def test_file_decision_on_folder_key_blocks_recovery_before_confirmation(
     vault, mirror, backup = trees
     _write(mirror / _NOTE)
     _write(vault / ".trash" / _NOTE)
-    before = _contents(vault, mirror)
+    before = tree_contents(vault, mirror)
     invalid = _plan(decision, path=f"{_NOTE}/", trigger=trigger)
     plans = _plans(backup.parent, _plan(deletion), invalid)
     args = ("--sync-plans", plans, option, name, "--sha256", _DIGEST)
@@ -440,7 +440,7 @@ def test_file_decision_on_folder_key_blocks_recovery_before_confirmation(
     assert "folder key" in out
     assert f"{_NOTE}/" in out
     assert "Apply this one decision?" not in out
-    assert _contents(vault, mirror) == before
+    assert tree_contents(vault, mirror) == before
     assert not backup.exists()
 
 
@@ -498,7 +498,7 @@ def test_quarantine_preview_at_copy_number_cutoff(
     _write(mirror / note)
     plans = _plans(backup.parent, _plan(_LOCAL, path=planned))
     evidence = plans.read_bytes()
-    before = _contents(vault, mirror)
+    before = tree_contents(vault, mirror)
 
     args = ("--sync-plans", plans, "--quarantine", f"mirror/{note}", "--sha256", _DIGEST)
     assert _run(trees, *args, "--backup-dir", backup) == exit_code
@@ -511,7 +511,7 @@ def test_quarantine_preview_at_copy_number_cutoff(
         )
     lines = capsys.readouterr().out.splitlines()
     assert [line for line in lines if line.startswith(("Quarantine ", "Refused:"))] == [expected]
-    assert _contents(vault, mirror) == before
+    assert tree_contents(vault, mirror) == before
     assert plans.read_bytes() == evidence
     assert not backup.exists()
 
@@ -574,7 +574,7 @@ def test_only_active_plans_can_block_a_reviewed_action(
         source, selection = vault / ".trash" / _COPY, _COPY
         plan = _plan(_REMOTE, path=_COPY)
     _write(source)
-    before = _contents(vault, mirror)
+    before = tree_contents(vault, mirror)
     plans = _plans(backup.parent, plan)
     args = ("--sync-plans", plans, action, selection, "--sha256", _DIGEST)
     assert _run(trees, *args) == 0
@@ -591,7 +591,7 @@ def test_only_active_plans_can_block_a_reviewed_action(
     out = capsys.readouterr().out
     assert f"conflicting evidence  {conflict}" in out
     assert "possible loss" not in out
-    assert _contents(vault, mirror) == before
+    assert tree_contents(vault, mirror) == before
     assert not backup.exists()
 
 
@@ -1068,15 +1068,6 @@ def test_arrival_after_restore_preparation_keeps_both_versions(
     assert (vault / name).read_bytes() == b"arrival"
     assert (vault / ".trash" / name).read_bytes() == b"reviewed"
     assert (backup / "staged" / name).read_bytes() == b"reviewed"
-
-
-def _contents(vault: Path, mirror: Path) -> dict[Path, bytes | None]:
-    """Record all filenames, bytes and directories in the two disposable trees."""
-    return {
-        p: p.read_bytes() if p.is_file() else None
-        for root in (vault, mirror)
-        for p in root.rglob("*")
-    }
 
 
 def _write(path: Path, data: bytes = b"reviewed") -> None:
