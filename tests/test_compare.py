@@ -1,6 +1,5 @@
 """Exercise comparison and recovery through the public command on disposable trees."""
 
-import ctypes
 import hashlib
 import io
 import json
@@ -14,7 +13,14 @@ from rich.console import Console
 
 from numbered_copies import cleanup, cli, compare, fileops
 from tests import manifests
-from tests.helpers import before_first_call, deny_path, make_folder_link, make_hard_link, run_cli
+from tests.helpers import (
+    before_first_call,
+    deny_path,
+    make_folder_link,
+    make_hard_link,
+    ntfs_short_path,
+    run_cli,
+)
 
 _T0 = 1_700_000_000
 
@@ -358,7 +364,7 @@ def test_compare_refuses_trash_before_offering_or_restoring_notes(
     roots = [vault, mirror]
     roots[side].rename(target)
     before = _contents(tmp_path)
-    roots[side] = _short_path(trash) / child if short_name else target
+    roots[side] = ntfs_short_path(trash) / child if short_name else target
     vault, mirror = roots
 
     report = _compare(vault, mirror)
@@ -380,7 +386,7 @@ def test_restore_rechecks_trash_before_backup(
     vault, mirror, backup = trees
     trash = mirror / ".Trash"
     trash.mkdir()
-    through_trash = (_short_path(trash) if short_name else trash) / ".."
+    through_trash = (ntfs_short_path(trash) if short_name else trash) / ".."
     before = _contents(vault), _contents(mirror)
     findings = compare.compare_folders(vault, mirror)
     plan = compare.plan_restore(findings, ["Note.md"], vault, mirror, None)
@@ -398,7 +404,7 @@ def test_short_name_of_live_folder_allows_restore(trees: tuple[Path, Path, Path]
     """An ordinary live folder stays eligible through its real short name."""
     vault, mirror, backup = trees
     live = vault.rename(vault.with_name("Live notes"))
-    alias = _short_path(live)
+    alias = ntfs_short_path(live)
     before = _contents(live), _contents(mirror)
     assert _compare(alias, mirror) == 0
     assert _compare(alias, mirror, "--restore", "Note.md") == 0
@@ -875,33 +881,6 @@ def test_stop_after_move_with_recovery_record_and_guidance(
         assert note.read_bytes() == b"keep me"
     else:
         assert not note.exists()
-
-
-def _short_path(folder: Path) -> Path:
-    """Use the short name Windows assigned, skipping volumes without one.
-
-    Args:
-        folder: Existing temporary directory.
-
-    Returns:
-        Path: The same directory with only its final component shortened.
-
-    Raises:
-        OSError: If Windows cannot look up the short path.
-    """
-    if sys.platform != "win32":
-        pytest.skip("NTFS short names require Windows")
-    short = ctypes.create_unicode_buffer(32768)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    length = kernel32.GetShortPathNameW(str(folder), short, len(short))
-    if not length:
-        raise ctypes.WinError(ctypes.get_last_error())
-    assert length < len(short)
-    alias = folder.with_name(Path(short.value).name)
-    if alias == folder:
-        pytest.skip("No NTFS short name on this volume")
-    assert alias.samefile(folder)
-    return alias
 
 
 def _write(path: Path, data: bytes, seconds: int) -> None:
