@@ -23,7 +23,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FileState",
+    "TrustFromError",
     "check_folders",
+    "check_trusted_tree",
     "digest_matches",
     "fsync_folder",
     "hash_stream",
@@ -51,6 +53,10 @@ class FileState:
     size: int
     mtime_ns: int
     sha256: str
+
+
+class TrustFromError(ValueError):
+    """The trusted tree cannot be verified as separate from the scan or backup."""
 
 
 def check_folders(folder: Path, *, missing_ok: bool = False, create: bool = False) -> None:
@@ -102,6 +108,33 @@ def require_separate(first: Path, second: Path) -> None:
                     raise ValueError(f"Choose separate folders: {first} and {second}")
             except FileNotFoundError:
                 continue
+
+
+def check_trusted_tree(root: Path, trust_from: Path, backup_dir: Path | None = None) -> Path:
+    """Keep the trusted tree separate from the scan and any proposed backup.
+
+    Args:
+        root: Scanned folder.
+        trust_from: Independent folder of intended versions.
+        backup_dir: Proposed backup folder, if known.
+
+    Returns:
+        Path: The absolute trusted path, so later reads use the tree checked here.
+
+    Raises:
+        TrustFromError: If roots overlap or a path is linked or inaccessible.
+    """
+    try:
+        trust_from = trust_from.absolute()
+        check_folders(root)
+        check_folders(trust_from)
+        require_separate(root, trust_from)
+        if backup_dir is not None:
+            check_folders(backup_dir, missing_ok=True)
+            require_separate(backup_dir, trust_from)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise TrustFromError(f"Cannot use --trust-from {trust_from}: {error}") from error
+    return trust_from
 
 
 def open_regular_file(path: Path) -> BinaryIO:

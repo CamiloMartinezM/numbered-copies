@@ -313,8 +313,8 @@ def check_folder(
         scan: The scan to judge.
         accepted: Reviews by relative group path. An acceptance applies only while the
             group's copies still have the reviewed fingerprint.
-        trust_from: Separate local folder validated by `check_trust_from`. Independent evidence
-            can settle content disagreements only after all keep-all requests are honored.
+        trust_from: Independent local folder of intended versions. Matching evidence can
+            settle content disagreements only after all keep-all requests are honored.
         diff: Keep checked text for diffs of warned and flagged groups.
         on_group: Called for progress after reading each group, before independent evidence.
 
@@ -322,8 +322,12 @@ def check_folder(
         FolderReport: Final groups in scan order, folder rules 1 and 10, and ignored reviews.
 
     Raises:
+        fileops.TrustFromError: If the roots overlap or either path passes through a link
+            or cannot be checked, even when the scan has no groups.
         ValueError: If any keep-all request cannot be honored, even for a now clear group.
     """
+    if trust_from is not None:
+        trust_from = fileops.check_trusted_tree(scan.root, trust_from)
     accepted = accepted or {}
     pending = dict(accepted)
     unsafe = []

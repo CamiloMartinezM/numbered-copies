@@ -968,7 +968,7 @@ def _check(
         diff: Keep checked text for the diff previews.
 
     Returns:
-        FolderReport | None: The report, or None for an invalid keep-all request.
+        FolderReport | None: The report, or None for invalid trust or keep-all inputs.
     """
     result = scan_folder(root, exclude_dirs=exclude_dir or ())
     with Progress(console=_console, transient=True) as progress:
@@ -981,6 +981,9 @@ def _check(
                 diff=diff,
                 on_group=lambda _report: progress.advance(task),
             )
+        except fileops.TrustFromError as error:
+            _console.print(Text(str(error)))
+            return None
         except ValueError as error:
             _console.print(Text(f"Cannot use --accept: {error}"))
             return None

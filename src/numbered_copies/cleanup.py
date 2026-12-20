@@ -312,14 +312,9 @@ def check_trust_from(root: Path, trust_from: Path, backup_dir: Path | None = Non
         CleanupRefusedError: If roots overlap or a path is linked or inaccessible.
     """
     try:
-        fileops.check_folders(root)
-        fileops.check_folders(trust_from)
-        fileops.require_separate(root, trust_from)
-        if backup_dir is not None:
-            fileops.check_folders(backup_dir, missing_ok=True)
-            fileops.require_separate(backup_dir, trust_from)
-    except (OSError, RuntimeError, ValueError) as error:
-        raise CleanupRefusedError(f"Cannot use --trust-from {trust_from}: {error}") from error
+        fileops.check_trusted_tree(root, trust_from, backup_dir)
+    except fileops.TrustFromError as error:
+        raise CleanupRefusedError(str(error)) from error
 
 
 def check_cleanup_volume(root: Path) -> None:

@@ -609,6 +609,24 @@ def test_apply_cannot_redirect_a_relative_scan_by_changing_folders(
     assert not kept.exists()
 
 
+def test_apply_rechecks_the_trusted_root_before_backup(root: Path, tmp_path: Path) -> None:
+    """A trusted folder replaced by a link after planning blocks direct apply."""
+    trusted, backup = tmp_path / "trusted", tmp_path / "backup"
+    plain, kept = _ladder(root, "x.md", ["longer", "new"])
+    _ladder(trusted, "x.md", ["new"])
+    report = check_folder(scan_folder(root), trust_from=trusted)
+    planned = plan_cleanup(report, skip_flagged=False)
+    saved = trusted.rename(tmp_path / "saved")
+    make_folder_link(trusted, saved)
+
+    with pytest.raises(CleanupRefusedError, match="trust-from"):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert not backup.exists()
+    assert plain.read_bytes() == b"longer"
+    assert kept.read_bytes() == b"new"
+
+
 def test_empty_plan_keeps_the_backup_outside_the_trusted_tree(root: Path, tmp_path: Path) -> None:
     """Even with no groups, a manifest must not be written into the trusted tree."""
     trusted = tmp_path / "trusted"

@@ -740,16 +740,40 @@ def test_trust_rechecked_after_backup_before_any_move(
     assert [a["action"] for a in outcome["actions"]] == ["backup", "backup"]
 
 
-def test_trust_requires_disjoint_unlinked_roots(root: Path, tmp_path: Path) -> None:
-    """Check and clean refuse either direction of overlap and linked ancestors."""
+def test_trust_requires_disjoint_unlinked_roots(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check and clean refuse overlap and linked ancestors before scanning."""
     trusted = tmp_path / "trusted"
     _ladder(root, "a.md", ["a", "a\nb"])
     (root / "inner").mkdir()
     (trusted / "sub").mkdir(parents=True)
     make_folder_link(tmp_path / "alias", trusted)
+    scan = Mock(wraps=scan_folder)
+    monkeypatch.setattr(cli, "scan_folder", scan)
     for path in (root, root.parent, root / "inner", tmp_path / "alias/sub", tmp_path / "missing"):
         assert _run("check", root, "--trust-from", path) == 2
         assert _run("clean", root, "--trust-from", path) == 2
+    scan.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["check", "clean"])
+def test_missing_trusted_root_after_preflight(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """Losing the trusted tree during an empty scan is a trust error for both commands."""
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    before_first_call(monkeypatch, cli, "scan_folder", trusted.rmdir)
+
+    assert _run(command, root, "--trust-from", trusted) == 2
+    out = capsys.readouterr().out
+    assert "Cannot use --trust-from" in out
+    assert "--accept" not in out
 
 
 def test_trusted_tree_is_off_limits_for_outputs_and_backups(root: Path, tmp_path: Path) -> None:
