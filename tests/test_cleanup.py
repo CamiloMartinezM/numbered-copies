@@ -1188,12 +1188,141 @@ def test_copy_added_after_the_check_skips_its_group_before_any_move(
     assert [a["action"] for a in outcomes[0].actions] == ["backup"] * 2
 
 
+@pytest.mark.parametrize("when", ["backup", "move"])
+@pytest.mark.parametrize("unrelated", ["xylograph.png", "Xylophone (1).md", "x (1) (2).txt"])
+def test_unreadable_unrelated_name_does_not_interrupt_cleanup(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str, unrelated: str
+) -> None:
+    """A shared prefix or suffix cannot make an unrelated entry part of rule 9.
+
+    Args:
+        root: Source folder with a clear group.
+        tmp_path: Parent of the backup.
+        monkeypatch: Denies metadata access after a real journal flush.
+        when: After the backups or after moving the plain file.
+        unrelated: An entry outside the group and any possible child group.
+    """
+    plain, kept = _ladder(root, "x.md", _growing(2))
+    old, new = plain.read_bytes(), kept.read_bytes()
+    other = root / unrelated
+    other.write_bytes(b"untouched")
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    with monkeypatch.context() as patch:
+        deny_path(patch, "lstat", other)
+        assert _check(root).verdict is Status.GREEN
+    _after_journal(monkeypatch, when, lambda: deny_path(monkeypatch, "lstat", other))
+    backup = tmp_path / "backup"
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert outcome.status == "done"
+    assert {p.name: p.read_bytes() for p in root.iterdir()} == {
+        plain.name: new,
+        unrelated: b"untouched",
+    }
+    assert (backup / "originals" / plain.name).read_bytes() == old
+    assert (backup / "files" / plain.name).read_bytes() == old
+    assert (backup / "files" / kept.name).read_bytes() == new
+    assert [row["action"] for row in _journal(backup)] == ["backup", "backup", "move", "rename"]
+
+
+@pytest.mark.parametrize("decision", ["trust-from", "keep-all"])
+def test_rebuilding_a_reviewed_group_ignores_unrelated_names_with_the_same_suffix(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    """Rebuilding the ladder must also leave unrelated Markdown files alone.
+
+    Args:
+        root: Source folder.
+        tmp_path: Parent of the backup and any trusted folder.
+        monkeypatch: Denies access to the unrelated file's metadata.
+        decision: How the group qualified for cleanup.
+    """
+    plain, kept = _ladder(root, "x.md", ["longer", "new"])
+    other = root / "notes.md"
+    other.write_bytes(b"untouched")
+    if decision == "trust-from":
+        trusted = tmp_path / "trusted"
+        _ladder(trusted, "x.md", ["new"])
+        report = check_folder(scan_folder(root), trust_from=trusted)
+    else:
+        review = Review(fingerprint(_check(root).groups[0].contents), keep_all=True)
+        report = _check(root, {"x.md": review})
+    planned = plan_cleanup(report, skip_flagged=False)
+    deny_path(monkeypatch, "lstat", other)
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=tmp_path / "backup")
+
+    assert outcome.status == "done"
+    assert other.read_bytes() == b"untouched"
+    assert not kept.exists()
+    if decision == "keep-all":
+        assert plain.read_bytes() == b"longer"
+        assert (root / "x - 1.md").read_bytes() == b"new"
+    else:
+        assert plain.read_bytes() == b"new"
+
+
+@pytest.mark.parametrize(
+    ("name", "related", "when"),
+    [
+        ("Budget (2019).md", "BUDGET.MD", "backup"),
+        ("a (2).tar.gz", "A.TAR (1).GZ", "move"),
+        ("a.tar.gz", "A (2).TAR.GZ", "move"),
+        ("a.tar.gz", "A (2).TAR (1).GZ", "backup"),
+        ("x.md", "X (1) (2).MD", "move"),
+    ],
+)
+def test_unreadable_related_entry_skips_or_stops_before_the_kept_rename(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, related: str, when: str
+) -> None:
+    """Refuse an inaccessible parent, copy or child even if its plain file is missing.
+
+    Args:
+        root: Source folder with a clear group.
+        tmp_path: Parent of the backup.
+        monkeypatch: Adds an entry whose metadata cannot be read.
+        name: The group's plain name.
+        related: A name that could affect the ladder or nesting.
+        when: After the backups or after moving the plain file.
+    """
+    plain, kept = _ladder(root, name, _growing(2))
+    old, new = plain.read_bytes(), kept.read_bytes()
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    incoming = root / related
+    deny_path(monkeypatch, "lstat", incoming)
+    _after_journal(monkeypatch, when, lambda: incoming.write_bytes(b"incoming"))
+    backup = tmp_path / "backup"
+
+    (outcome,) = apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert "PermissionError" in outcome.detail
+    assert kept.read_bytes() == new
+    assert incoming.read_bytes() == b"incoming"
+    original = backup / "originals" / name
+    if when == "backup":
+        assert outcome.status == "skipped"
+        assert plain.read_bytes() == old
+        assert not original.exists()
+    else:
+        assert outcome.status == "stopped"
+        assert original.read_bytes() == old
+        assert not plain.exists()
+    (record,) = _manifest(backup)["groups"]
+    assert record["status"] == outcome.status
+    assert record["actions"] == outcome.actions
+    assert _journal(backup) == [{"group": name, **action} for action in outcome.actions]
+
+
 @pytest.mark.parametrize(
     ("name", "arrivals"),
     [
         ("x.md", ["x (1) (1).md"]),
         ("x.md", ["X (2) (1).md", "x (2) (2).MD"]),
+        ("..md", [". (2) (1).md", ". (2) (2).md"]),
         ("Budget (2019).md", ["budget.md"]),
+        ("a (2).tar.gz", ["A.TAR (1).GZ"]),
+        ("a.tar (2).gz", ["A (1).tar.gz"]),
         ("a.tar.gz", ["a.tar (1) (1).gz"]),
         ("a.tar.bz2", ["a (2) (1).tar.bz2", "a (2).tar (2).bz2"]),
         ("a.tar.xz", ["a (2) (1).tar.xz", "a (2) (2).tar.xz"]),
