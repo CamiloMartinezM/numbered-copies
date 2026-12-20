@@ -82,7 +82,7 @@ def find_files(
             or a list of extensions to search for (e.g., [".jpg", ".png"]).
         name_patterns (str | list[str] | None, optional): A single glob-style pattern
             (e.g., "report_*") or a list of patterns to match against the full filename.
-            The `*` wildcard is supported.
+            `"*"` matches every filename. An empty string matches none.
         depth (int | None, optional): The maximum depth to recurse.
             0 means only the root folder. None or -1 means unlimited depth. Defaults to None.
         case_sensitive (bool, optional): If True, the extension, name, and excluded-folder
@@ -124,7 +124,7 @@ def find_files(
 
     # --- Normalize Name Patterns ---
     pattern_list = []
-    if name_patterns:
+    if name_patterns is not None:
         pattern_list = [name_patterns] if isinstance(name_patterns, str) else name_patterns
         if not case_sensitive:
             pattern_list = [p.lower() for p in pattern_list]
