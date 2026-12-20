@@ -243,16 +243,20 @@ def evaluate_group(
 
     When a copy cannot be stat'ed or read, or changed during the check, rule 9 is red and rules
     3 to 8 are n/a, because their comparisons would rest on missing or mixed data.
+    For a group already checked by `check_folder`, use its saved `GroupReport.results`.
 
     Args:
         group: The group to judge.
-        contents: What reading each copy gave, keyed by copy number.
+        contents: Results of `read_content` keyed by copy number, including decoded text.
         accepted: Whether the user reviewed and accepted the group; its red results for rules
             2 to 7 then count as yellow. Ignored for a group that fails rule 9, which cannot
             be accepted.
 
     Returns:
         GroupReport: The results in rule order.
+
+    Raises:
+        ValueError: If rules 4, 5 or 8 need text that has been released.
     """
     kept = group.max_number
     unreadable = [
@@ -963,8 +967,20 @@ def _texts(contents: Mapping[int, FileContent]) -> dict[int, str]:
     Returns:
         dict[int, str]: Text per copy number, only for copies of kind text: binary, empty and
             too-large copies are left out.
+
+    Raises:
+        ValueError: If a text copy has lost its decoded text.
     """
-    return {n: c.text for n, c in contents.items() if c.kind == "text" and c.text is not None}
+    texts = {}
+    for number, content in contents.items():
+        if content.kind != "text":
+            continue
+        if content.text is None:
+            raise ValueError(
+                f"Checked text for {copy_label(number)} was released. Use GroupReport.results."
+            )
+        texts[number] = content.text
+    return texts
 
 
 def _no_text(contents: Mapping[int, FileContent]) -> str:

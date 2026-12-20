@@ -62,6 +62,7 @@
 - Drop `opener=` from `check_folder` and `read_content`. Both now read only regular files and refuse symbolic links. Drop `follow_symlinks=` from `groups_in_folder`, which now records a symbolic link's own size and modification time (#103).
 - The separate `accept_trusted` call is gone. Validate the independent folder with `cleanup.check_trust_from(scan.root, trusted)`, then call `check_folder(scan, trust_from=trusted)`. If you construct `FolderReport` directly, it now requires `review_diagnostics` as the fourth argument, before `trust_from` (#116).
 - By default, `check_folder` now sets `FileContent.text` to `None` after checking each group. Use `check_folder(scan, diff=True)` to keep the checked text for warned and flagged groups whose kept copy was decoded (#122).
+- `evaluate_group` now raises `ValueError` if text needed for rules 4, 5 or 8 was released. Previously it could report a flagged group as clear. Use the saved `GroupReport.results` and `GroupReport.verdict` for a completed check (#168).
 - The set `trash_exports.FILE_PULLS` replaces `trash_exports.PULL`, which held the single decision string `"remote_is_created_then_pull"`. Use `decision in FILE_PULLS` to test for any of the four recognized file pulls (#108).
 
 - `compare --apply` rechecks every staged replacement and vault snapshot after preparation. Damage detected in a later selection now stops the restore before the first note moves. Changes during installation can still stop a restore partway through (#113).

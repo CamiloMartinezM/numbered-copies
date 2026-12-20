@@ -278,7 +278,10 @@ def test_empty_kept_copy_red(tmp_path: Path) -> None:
     """An empty kept copy is never safe to keep automatically."""
     _ladder(tmp_path, "a.md", {0: ("", 0), 1: ("", 10)})
 
-    assert _status(_evaluate(_group(tmp_path)), 9) is Status.RED
+    (checked,) = check_folder(scan_folder(tmp_path)).groups
+
+    assert _status(checked, 9) is Status.RED
+    assert evaluate_group(checked.group, checked.contents, accepted=True) == checked
 
 
 def test_nested_group_red(tmp_path: Path) -> None:
@@ -338,10 +341,11 @@ def test_identical_uncompared_bytes_add_no_warning(
     monkeypatch.setattr(copies, "TEXT_SIZE_LIMIT", limit)
     _ladder(tmp_path, "blob.bin", {0: (bytes(16), 0), 1: (bytes(16), 10)})
 
-    report = _evaluate(_group(tmp_path, "blob.bin"))
+    (report,) = check_folder(scan_folder(tmp_path)).groups
 
     assert [_status(report, rule) for rule in (4, 5, 8)] == [Status.NA] * 3
     assert report.verdict is Status.GREEN
+    assert evaluate_group(report.group, report.contents) == report
 
 
 def test_text_plain_file_and_kept_copy_with_nul_byte_is_red(tmp_path: Path) -> None:
@@ -489,6 +493,7 @@ def test_non_regular_copy_cannot_be_accepted(tmp_path: Path, entry: str) -> None
     assert group.contents[1].error
     assert group.contents[1].sha256 is None
     assert group.contents[1].text is None
+    assert evaluate_group(group.group, group.contents, accepted=True) == group
     assert report.review_diagnostics.unsafe == ["x.md"]
     assert not plan_cleanup(report, skip_flagged=True, include_warned=True).selected
     with pytest.raises(ValueError, match="fails rule 9"):
@@ -543,6 +548,7 @@ def test_copy_rewritten_after_the_scan_is_red_for_rule_9_and_not_evaluated(
     assert all(_status(report, rule) is Status.NA for rule in (3, 4, 5, 6, 7, 8))
     assert "(1) changed during the check" in _detail(report, 3)
     assert report.verdict is Status.RED
+    assert evaluate_group(report.group, report.contents, accepted=True) == report
 
 
 def test_copy_with_a_new_time_only_is_changed_during_the_check(tmp_path: Path) -> None:
@@ -609,6 +615,45 @@ def test_check_folder_releases_text_but_preserves_the_checked_results(tmp_path: 
         assert checked.results == original.results
         assert fingerprint(checked.contents) == fingerprint(original.contents)
         assert all(content.text is None for content in checked.contents.values())
+
+
+@pytest.mark.parametrize(("kept", "characters"), [("😀x", 2), ("\ufeff", 0)])
+def test_reevaluation_requires_the_checked_text(
+    tmp_path: Path, kept: str, characters: int
+) -> None:
+    """Only retained text can reproduce the checked results after a later edit."""
+    _ladder(tmp_path, "clear.md", GROWING)
+    _ladder(tmp_path, "flagged.md", {0: ("abcd", 0), 1: (kept, 10)})
+    scan = scan_folder(tmp_path)
+    report = check_folder(scan)
+    clear, flagged = report.groups
+    _, retained = check_folder(scan, diff=True).groups
+    _ladder(tmp_path, "flagged.md", {1: ("abcd\n", 10)})
+
+    assert _status(flagged, 4) is _status(flagged, 5) is Status.RED
+    assert _status(flagged, 8) is Status.YELLOW
+    assert flagged.verdict is Status.RED
+    assert [c.characters for c in flagged.contents.values()] == [4, characters]
+    assert flagged.contents == {n: replace(c, text=None) for n, c in retained.contents.items()}
+    assert flagged.results == retained.results
+    with pytest.raises(ValueError, match="released"):
+        evaluate_group(flagged.group, flagged.contents)
+    assert evaluate_group(retained.group, retained.contents) == retained
+
+    plan = plan_cleanup(report, skip_flagged=True)
+    assert [item.report for item in plan.selected] == [clear]
+    assert plan.flagged == [flagged]
+
+
+def test_reevaluation_cannot_skip_a_released_middle_copy(tmp_path: Path) -> None:
+    """Omitting just the longest text would hide the failure of rule 5."""
+    _ladder(tmp_path, "a.md", {0: ("ab", 0), 1: ("abcd", 10), 2: ("ééé", 20)})
+    (checked,) = check_folder(scan_folder(tmp_path), diff=True).groups
+    partial = {**checked.contents, 1: replace(checked.contents[1], text=None)}
+
+    assert _status(checked, 5) is Status.RED
+    with pytest.raises(ValueError, match="released"):
+        evaluate_group(checked.group, partial)
 
 
 def test_diff_keeps_checked_text_for_warned_and_flagged_groups(tmp_path: Path) -> None:
