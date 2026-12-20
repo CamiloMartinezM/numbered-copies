@@ -377,13 +377,15 @@ def _report(result: Review, group: _Evidence) -> None:
 
     returns = {f"{s}/{p}": f for (s, p), f in live.items() if p in missing or _plain(p) in missing}
     absent = {p for p in remote | mapped if ("vault", p) not in live}
+    finding_paths = sorted(plain)
     if reason:
         title = f"conflicting evidence  {reason}"
     elif returns:
         title = "possible return  live file matches a plan that saw the local note missing"
         result.quarantine.update(returns)
     elif absent and not missing:
-        for path in sorted(absent):
+        finding_paths = sorted(absent)
+        for path in finding_paths:
             target = result.inputs.vault / path
             if not _missing_folders(result.inputs.vault, target.parent):
                 _require_free(target)
@@ -398,7 +400,7 @@ def _report(result: Review, group: _Evidence) -> None:
         title = f"uncertain  only observed in {next(iter(live))[0]}"
     else:
         title = "uncertain  no corroborated deletion direction"
-    result.lines.append(f"{title}  {', '.join(sorted(plain))}")
+    result.lines.append(f"{title}  {', '.join(finding_paths)}")
     for (side, path), state in sorted(group.notes.items()):
         result.lines.append(f"  {side}/{path}  sha256 {state.sha256}")
     result.lines.extend(_plan_lines(plans))

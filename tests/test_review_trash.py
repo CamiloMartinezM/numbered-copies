@@ -92,6 +92,61 @@ def test_whole_group_is_reported_but_only_one_copy_moves(
     assert (mirror / "a.md").read_bytes() == b"unrelated"
 
 
+def test_possible_loss_names_and_restores_only_the_missing_copy(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Keep the live plain file on both sides when restoring copy 1 from local trash."""
+    vault, mirror, backup = trees
+    _write(vault / _NOTE, b"plain")
+    _write(mirror / _NOTE, b"plain")
+    trash = vault / ".trash" / _COPY
+    _write(trash)
+    before = _contents(vault, mirror)
+    plans = _plans(backup.parent, _plan(_REMOTE, path=_COPY))
+    args = ("--sync-plans", plans, "--sha256", _DIGEST)
+
+    assert _run(trees, *args, "--restore", _COPY) == 0
+    out = capsys.readouterr().out
+    assert f"possible loss  no exact live vault note  {_COPY}" in out.splitlines()
+    assert f"vault/{_NOTE}  sha256" in out
+    assert f"Restore vault/{_COPY} from {trash}" in out
+    assert _contents(vault, mirror) == before
+    assert not backup.exists()
+
+    assert _apply(trees, *args, "--restore", _NOTE) == 2
+    assert _contents(vault, mirror) == before
+    assert not backup.exists()
+
+    assert _apply(trees, *args, "--restore", _COPY) == 0
+    assert _contents(vault, mirror) == {**before, vault / _COPY: b"reviewed"}
+    assert (backup / "files" / _COPY).read_bytes() == b"reviewed"
+
+
+def test_possible_loss_lists_only_absent_vault_paths_in_sorted_order(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Combine mapped and planned losses without treating a missing name as a source."""
+    vault, mirror, backup = trees
+    plain = "Notes/[red]a.md"
+    first, second = "Notes/[red]a (10).md", "Notes/[red]a (2).md"
+    _write(vault / plain)
+    _write(mirror / first)
+    before = _contents(vault, mirror)
+    plans = _plans(backup.parent, _plan(_REMOTE, path=second), _plan(_REMOTE, 2, path=plain))
+    drive = backup.parent / "trash.json"
+    row = {**_ROW, "path": first, "name": Path(first).name}
+    drive.write_text(json.dumps({"files": [row]}))
+    args = ("--sync-plans", plans, "--drive-trash", drive)
+
+    assert _apply(trees, *args, "--restore", first, "--sha256", _DIGEST) == 2
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if line.startswith("possible loss")] == [
+        f"possible loss  no exact live vault note  {first}, {second}"
+    ]
+    assert _contents(vault, mirror) == before
+    assert not backup.exists()
+
+
 def test_planned_local_removal_and_later_pull_preserve_local_trash(
     trees: tuple[Path, Path, Path],
     capsys: pytest.CaptureFixture[str],
@@ -107,8 +162,8 @@ def test_planned_local_removal_and_later_pull_preserve_local_trash(
     assert _apply(trees, *args, "--quarantine", f"mirror/{_NOTE}") == 2
     assert _run(trees, *args, "--restore", _NOTE) == 0
     out = capsys.readouterr().out
+    assert f"possible loss  no exact live vault note  {_NOTE}" in out.splitlines()
     for text in (
-        "possible loss",
         "planned local removal",
         "later planned pull",
         f"vault/.trash/{_NOTE}",
@@ -442,6 +497,7 @@ def test_only_active_plans_can_block_a_reviewed_action(
         source, selection = vault / ".trash" / _COPY, _COPY
         plan = _plan(_REMOTE, path=_COPY)
     _write(source)
+    before = _contents(vault, mirror)
     plans = _plans(backup.parent, plan)
     args = ("--sync-plans", plans, action, selection, "--sha256", _DIGEST)
     assert _run(trees, *args) == 0
@@ -455,9 +511,10 @@ def test_only_active_plans_can_block_a_reviewed_action(
 
     _plans(backup.parent, plan, _plan(_PULL, path=path))
     assert _apply(trees, *args) == 2
-    assert conflict in capsys.readouterr().out
-    assert source.read_bytes() == b"reviewed"
-    assert not (vault / _COPY).exists()
+    out = capsys.readouterr().out
+    assert f"conflicting evidence  {conflict}" in out
+    assert "possible loss" not in out
+    assert _contents(vault, mirror) == before
     assert not backup.exists()
 
 

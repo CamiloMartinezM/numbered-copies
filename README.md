@@ -192,7 +192,7 @@ A number of 1000 or more may be a year. A plan for `Holiday.md` cannot authorize
 | Finding | What to check |
 |---|---|
 | Possible return | A plan saw the local note missing and proposed removing the remote file. Inspect each live match in that same folder, including numbered survivors. |
-| Possible loss | A plan proposed removing the local note or a reviewer mapped a Drive trash item to a vacant vault path. Check for a later planned pull. |
+| Possible loss | The finding lists the exact missing vault paths in sorted order. For each path, a plan proposed local removal or a reviewer mapped a Drive trash item there. Check for a later planned pull. |
 | Uncertain | A matching name or a trash file alone cannot explain what happened. Check the actual contents. |
 | Conflicting evidence | Resolve opposite deletion directions, ambiguous names, duplicate mappings or conflicting checksums before acting. |
 
