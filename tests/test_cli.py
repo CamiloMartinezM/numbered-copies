@@ -1991,21 +1991,34 @@ def test_backslash_review_is_refused_even_after_either_group_disappears(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX allows literal backslashes")
+@pytest.mark.parametrize(
+    ("name", "first", "second"),
+    [
+        ("b\u2028c.md", "backslash", "line separator"),
+        ("0\u2028c.md", "line separator", "backslash"),
+    ],
+)
 def test_literal_backslashes_are_reported_separately_from_rule_9_and_line_separators(
-    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    first: str,
+    second: str,
 ) -> None:
-    """An unreviewable folder name leaves no entry and no suggestion to use --accept."""
+    """Rule 9 comes first, then path omissions in scan order, with no entry to accept."""
     folder = root / r"sub\dir"
     _ladder(folder, "a.md", ["longer", "short"])
     _ladder(folder, "empty.md", ["", ""])
-    _ladder(folder, "b\u2028c.md", ["longer", "short"])
+    _ladder(folder, name, ["longer", "short"])
     review = tmp_path / "review"
 
     assert _run("check", root, "--write-flagged", review) == 2
     out = " ".join(capsys.readouterr().out.split())
-    assert "1 of them cannot be accepted (rule 9)" in out
-    assert "1 without an entry (line separator in path)" in out
-    assert "1 without an entry (backslash in path)" in out
+    assert out.endswith(
+        f"1 of them cannot be accepted (rule 9); 1 without an entry ({first} in path); "
+        f"1 without an entry ({second} in path)"
+    )
     assert "--accept" not in out
     assert _run("clean", root, "--accept", review) == 2
     refusal = capsys.readouterr().out
@@ -2070,6 +2083,18 @@ def test_check_write_flagged_says_which_groups_cannot_be_accepted(
     assert "4 flagged group(s) written" in out
     assert "2 of them cannot be accepted (rule 9)" in out
     assert "1 without an entry (line separator in path)" in out
+    assert "--accept" in out
+    assert _run("clean", root, "--accept", flagged) == 2
+    refusal = " ".join(capsys.readouterr().out.split()).partition("Not cleaning:")[2]
+    assert "2 fail rule 9" in refusal
+    assert "--accept" in refusal
+
+    _uncomment_all(flagged)
+    assert _run("clean", root, "--accept", flagged) == 2
+    out = " ".join(capsys.readouterr().out.split())
+    assert "3 groups are flagged red" in out
+    assert "--accept" not in out
+    assert "--skip-flagged" in out
 
 
 def test_check_names_accepted_paths_of_groups_that_fail_rule_9(

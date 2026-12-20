@@ -39,6 +39,7 @@ __all__ = [
     "ACCEPTABLE_RULES",
     "FLAGGED_HEADER",
     "RULES",
+    "FlaggedReport",
     "FolderReport",
     "GroupReport",
     "Review",
@@ -190,7 +191,24 @@ class GroupReport:
 
     def has_accept_entry(self, root: Path) -> bool:
         """Whether the group can have an entry in the review file relative to this root."""
-        return self.acceptable and review_path_problem(self.group.relative_to(root)) is None
+        return _entry_problem(self, self.group.relative_to(root)) is None
+
+
+@dataclass(frozen=True)
+class FlaggedReport:
+    """A review file and the counts for its summary.
+
+    Attributes:
+        text: Commented entries and explanations in scan order.
+        count: All flagged groups, including those without an entry.
+        rule_9: Groups omitted because they fail rule 9.
+        path_omissions: Remaining omissions by path problem, in order of first occurrence.
+    """
+
+    text: str
+    count: int
+    rule_9: int
+    path_omissions: dict[str, int]
 
 
 @dataclass(frozen=True)
@@ -532,7 +550,7 @@ def read_accept_file(path: Path) -> dict[str, Review]:
     return entries
 
 
-def flagged_report(report: FolderReport) -> tuple[str, int, int]:
+def flagged_report(report: FolderReport) -> FlaggedReport:
     r"""Format every flagged group as a commented-out accept entry, after a comment saying why.
 
     Accepting is opt-in: the user removes the ``# `` in front of the entries of the groups
@@ -552,10 +570,8 @@ def flagged_report(report: FolderReport) -> tuple[str, int, int]:
         report: The folder report.
 
     Returns:
-        tuple[str, int, int]: Report text, number of flagged groups, and how many of them
-            fail rule 9. Path restrictions alone do not count toward the last number.
+        FlaggedReport: Report text, flagged group count and mutually exclusive omission counts.
     """
-    flagged = [g for g in report.groups if g.verdict is Status.RED]
     lines = [
         FLAGGED_HEADER,
         f"# {_escape_line_ends(str(report.scan.root))}",
@@ -573,14 +589,23 @@ def flagged_report(report: FolderReport) -> tuple[str, int, int]:
         "# On Linux and macOS, a literal backslash in a relative path prevents an entry.",
         "",
     ]
-    for group in flagged:
+    count = 0
+    rule_9 = 0
+    path_omissions: Counter[str] = Counter()
+    for group in report.groups:
+        if group.verdict is not Status.RED:
+            continue
+        count += 1
         reasons = [f"rule {r.rule}: {r.detail}" for r in group.results if r.status is Status.RED]
         lines.append("# " + _escape_line_ends("; ".join(reasons)))
         relative = group.group.relative_to(report.scan.root)
         shown = _escape_line_ends(relative)
-        if not group.acceptable:
+        problem = _entry_problem(group, relative)
+        if problem == "rule 9":
+            rule_9 += 1
             lines.append(f"# cannot be accepted (rule 9), so it has no entry: {shown}")
-        elif problem := review_path_problem(relative):
+        elif problem is not None:
+            path_omissions[problem] += 1
             reason = (
                 "a character that ends a line, shown escaped"
                 if problem == "line separator"
@@ -592,7 +617,7 @@ def flagged_report(report: FolderReport) -> tuple[str, int, int]:
             )
         else:
             lines.append(f"# {fingerprint(group.contents)}  {relative}")
-    return "\n".join(lines) + "\n", len(flagged), sum(not group.acceptable for group in flagged)
+    return FlaggedReport("\n".join(lines) + "\n", count, rule_9, dict(path_omissions))
 
 
 def copy_label(number: int) -> str:
@@ -619,6 +644,13 @@ def format_time(mtime_ns: int) -> str:
         return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
     except (OSError, OverflowError, ValueError):
         return moment.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _entry_problem(group: GroupReport, relative: str) -> str | None:
+    """Give rule 9 priority over path problems when deciding whether to offer an entry."""
+    if not group.acceptable:
+        return "rule 9"
+    return review_path_problem(relative)
 
 
 def _accept_trusted(report: GroupReport, root: Path, trust_from: Path) -> GroupReport:
