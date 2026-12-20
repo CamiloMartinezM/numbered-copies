@@ -22,7 +22,7 @@ from numbered_copies import fileops
 from numbered_copies.files import walk_tree
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
 __all__ = [
     "TEXT_SIZE_LIMIT",
@@ -562,12 +562,11 @@ def group_unchanged(group: Group) -> bool:
         OSError: If a parent is linked or the folder cannot be inspected.
     """
     fileops.check_folders(group.folder)
-    suffix = group.plain_path.suffix.casefold()
-    names = {
-        p.name
-        for p in group.folder.iterdir()
-        if p.suffix.casefold() == suffix and (not S_ISDIR(p.lstat().st_mode) or p.is_junction())
-    }
+    names = set()
+    for name in _related_names(group.plain_name, os.listdir(group.folder)):
+        path = group.folder / name
+        if not S_ISDIR(path.lstat().st_mode) or path.is_junction():
+            names.add(name)
     current, _ = groups_in_folder(group.folder, names)
     return group in current
 
@@ -582,20 +581,14 @@ def check_nesting(group: Group, names: Iterable[str]) -> None:
     Raises:
         OSError: If the group is now nested or a relevant entry cannot be inspected.
     """
-    # A parent group and all possible child groups share at least this stem, even
-    # when the number comes before a compound extension instead of the last suffix.
-    parent = parse_copy_name(group.plain_name)
-    base = parent[0] if parent else group.plain_name
-    stem = group_key(base.removesuffix(copy_suffix(base)))
     # Put back names that cleanup has moved. Neither a change in capitals nor giving
     # the kept copy a previously missing plain name should add a file to this check.
     key = group_key(group.plain_name)
     original = {copy.path.name for copy in group.copies.values()}
     known = {group_key(name) for name in original} | {key}
     files = set()
-    for name in names:
-        folded = group_key(name)
-        if folded in known or not folded.startswith(stem):
+    for name in _related_names(group.plain_name, names):
+        if group_key(name) in known:
             continue
         path = group.folder / name
         try:
@@ -608,6 +601,42 @@ def check_nesting(group: Group, names: Iterable[str]) -> None:
     current, _ = groups_in_folder(group.folder, original | files)
     if any(g.nested and group_key(g.plain_name) == key for g in current):
         raise OSError(f"nested copies involving {group.plain_name} (rule 9)")
+
+
+def _related_names(plain_name: str, names: Iterable[str]) -> Iterator[str]:
+    """Select possible members of the group, its parent or its children before reading metadata.
+
+    Args:
+        plain_name: The planned group's plain name.
+        names: A fresh folder listing, including directories.
+
+    Yields:
+        Names that can affect membership or nesting, even without the intervening plain file.
+    """
+    key = group_key(plain_name)
+    parent = parse_copy_name(plain_name)
+    base = parent[0] if parent else plain_name
+    keys = {key, group_key(base)}
+    # A number can go before a dot or at the end. Only use the part before the first
+    # dot to rule names out, since removing a number can change the suffix of a dotfile.
+    prefix = group_key(base.partition(".")[0])
+    for name in names:
+        folded = group_key(name)
+        if not folded.startswith(prefix):
+            continue
+        if folded in keys:
+            yield name
+            continue
+        parsed = parse_copy_name(name)
+        if parsed is None:
+            continue
+        if group_key(parsed[0]) in keys:
+            yield name
+            continue
+        # A child's plain name is itself a copy of this group, as in x (2) (1).md.
+        child = parse_copy_name(parsed[0])
+        if child is not None and group_key(child[0]) == key:
+            yield name
 
 
 def _stat_copy(path: Path, number: int) -> CopyFile:
