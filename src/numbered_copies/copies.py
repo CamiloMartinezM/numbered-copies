@@ -234,6 +234,8 @@ def parse_copy_name(name: str) -> tuple[str, int] | None:
         >>> parse_copy_name("Report (final).md") is None
         True
     """
+    if " (" not in name:
+        return None
     compound = _COMPOUND_COPY.match(name)
     if compound is not None:
         return compound["stem"] + compound["extension"], int(compound["number"])
