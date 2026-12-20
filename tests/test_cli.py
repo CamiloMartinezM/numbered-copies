@@ -12,7 +12,7 @@ import tempfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, sentinel
 
 import pytest
 from cyclopts import CycloptsError
@@ -306,6 +306,10 @@ def test_scan_and_check_show_every_file_sharing_a_copy_number(
     assert copies[2]["sha256"] is None
     assert copies[2]["characters"] is None
     assert copies[2]["kind"] is None
+
+    (root / names[2]).unlink()
+    assert _run("check", root, "--json", report) == 1
+    assert len(json.loads(report.read_bytes())["groups"][0]["copies"]) == 2
 
 
 def test_scan_shows_the_full_time_of_each_copy(
@@ -918,6 +922,8 @@ def test_check_refreshes_empty_files_and_its_own_reports(
     flagged = tmp_path / "flagged.txt"
     report.touch()
     flagged.touch()
+    if older_format:
+        _ladder(root, "old.md", ["a\n", "a\nb\n"])
     arguments = ("check", root, "--json", report, "--write-flagged", flagged)
     assert _run(*arguments) == 0
     first = json.loads(report.read_bytes())
@@ -927,6 +933,12 @@ def test_check_refreshes_empty_files_and_its_own_reports(
     if older_format:
         first["tool"] = "numbered-copies 0.0.9"
         del first["lone_files"]
+        first["rules"][0]["title"] = "Earlier title"
+        first["folder_results"][0]["detail"] = "Earlier explanation"
+        (group,) = first["groups"]
+        del group["acceptance"]
+        for copy in group["copies"]:
+            del copy["kind"], copy["changed_during_check"]
         report.write_text(json.dumps(first), encoding="utf-8")
 
     _ladder(root, "a.md", ["longer text", "short"])
@@ -935,11 +947,36 @@ def test_check_refreshes_empty_files_and_its_own_reports(
     assert "a.md" in flagged.read_text(encoding="utf-8")
 
 
+def test_check_refreshes_report_after_an_unreadable_copy(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed stat and read leave null metadata in a reusable report."""
+    _, copy = _ladder(root, "a.md", ["a\n", "a\nb\n"])
+    report = tmp_path / "report.json"
+    with monkeypatch.context() as denied:
+        deny_path(denied, "lstat", copy)
+        assert _run("check", root, "--json", report) == 2
+    unreadable = json.loads(report.read_bytes())["groups"][0]["copies"][1]
+    assert unreadable["error"]
+    assert unreadable["size"] is unreadable["mtime_ns"] is unreadable["sha256"] is None
+
+    assert _run("check", root, "--json", report) == 0
+    assert json.loads(report.read_bytes())["groups"][0]["copies"][1]["sha256"]
+
+
 @pytest.mark.parametrize(
     "original",
     [
         b'{"tool":"numbered-copies-helper","preferences":{"backups":true}}',
         b'{"tool":"numbered-copies 0.1.0","preferences":{"backups":true}}',
+        b"""{
+            "tool": "numbered-copies 0.1.0", "preferences": {"backups": true},
+            "folder": "notes", "checked_at": "2026-01-01T10:00:00+00:00",
+            "files_scanned": 2, "verdict": "green",
+            "rules": [{"rule": null, "title": null, "counts": null}],
+            "folder_results": [], "numbered_dirs": [], "unreadable_dirs": [],
+            "groups": ["notes"]
+        }""",
     ],
 )
 def test_check_preserves_json_preferences_before_scanning(
@@ -959,30 +996,97 @@ def test_check_preserves_json_preferences_before_scanning(
 
 
 @pytest.mark.parametrize(
-    ("field", "value"),
+    ("record", "field", "value"),
     [
-        ("tool", "numbered-copies-helper 0.1.0"),
-        ("tool", "numbered-copies"),
-        ("tool", "numbered-copies 0.1.0 extra"),
-        ("files_scanned", True),
-        ("rules", []),
-        ("rules", [{}]),
-        ("groups", {}),
+        ("report", "tool", "numbered-copies-helper 0.1.0"),
+        ("report", "tool", "numbered-copies"),
+        ("report", "tool", "numbered-copies 0.1.0 extra"),
+        ("report", "files_scanned", True),
+        ("report", "rules", []),
+        ("report", "rules", [{}]),
+        ("rule", "rule", None),
+        ("rule", "rule", True),
+        ("rule", "title", None),
+        ("rule", "counts", None),
+        ("rule", "counts", {"green": 1, "red": False}),
+        ("rule", "counts", {"green": -1}),
+        ("rule", "counts", {"unknown": 1}),
+        ("report", "folder_results", ["result"]),
+        ("report", "folder_results", []),
+        ("folder result", "rule", "10"),
+        ("folder result", "status", []),
+        ("folder result", "detail", None),
+        ("report", "numbered_dirs", ["folder", None]),
+        ("report", "unreadable_dirs", [False]),
+        ("report", "lone_files", [{}]),
+        ("report", "groups", {}),
+        ("report", "groups", ["notes"]),
+        ("group", "group", None),
+        ("group", "verdict", "na"),
+        ("group", "accepted", 1),
+        ("group", "acceptance", "accept"),
+        ("group", "acceptance", {"method": "trust-from", "path": 1, "sha256": "abc"}),
+        ("group", "kept", True),
+        ("group", "kept", None),
+        ("group", "kept", sentinel.missing),
+        ("group", "copies", []),
+        ("group", "copies", ["copy"]),
+        ("copy", "number", False),
+        ("copy", "name", None),
+        ("copy", "size", "1"),
+        ("copy", "mtime_ns", True),
+        ("copy", "sha256", []),
+        ("copy", "kind", 1),
+        ("copy", "characters", False),
+        ("copy", "error", 0),
+        ("copy", "error", sentinel.missing),
+        ("copy", "changed_during_check", 1),
+        ("copy", "collision", "yes"),
+        ("copy", "target", None),
+        ("group", "results", ["result"]),
+        ("group", "results", []),
+        ("group result", "rule", False),
+        ("group result", "status", "unknown"),
+        ("group result", "detail", {}),
     ],
 )
 def test_check_refuses_json_with_invalid_report_fields(
-    root: Path, tmp_path: Path, field: str, value: object
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    record: str,
+    field: str,
+    value: object,
 ) -> None:
-    """A reusable report needs both a precise marker and recognizable report fields."""
+    """One malformed field anywhere in a real report must stop both outputs before scanning."""
+    for name in ("a.md", "b.md"):
+        _ladder(root, name, ["a\n", "a\nb\n"])
     path = tmp_path / "report.json"
+    flagged = tmp_path / "flagged.txt"
     assert _run("check", root, "--json", path) == 0
     report = json.loads(path.read_bytes())
-    report[field] = value
+    group = report["groups"][-1]
+    records = {
+        "report": report,
+        "rule": report["rules"][-1],
+        "folder result": report["folder_results"][-1],
+        "group": group,
+        "copy": group["copies"][-1],
+        "group result": group["results"][-1],
+    }
+    if value is sentinel.missing:
+        del records[record][field]
+    else:
+        records[record][field] = value
     original = json.dumps(report).encode()
     path.write_bytes(original)
+    scan = Mock(wraps=scan_folder)
+    monkeypatch.setattr(cli, "scan_folder", scan)
 
-    assert _run("check", root, "--json", path) == 2
+    assert _run("check", root, "--json", path, "--write-flagged", flagged) == 2
     assert path.read_bytes() == original
+    assert not flagged.exists()
+    scan.assert_not_called()
 
 
 @pytest.mark.parametrize("option", ["--json", "--write-flagged"])
@@ -1432,6 +1536,8 @@ def test_keep_all_with_plain_and_other_decisions(root: Path, tmp_path: Path) -> 
     assert [g["acceptance"]["method"] for g in groups] == ["keep-all", "trust-from", "accept"]
     assert groups[0]["kept"] is None
     assert [c["target"] for c in groups[0]["copies"]] == ["all.md", "all - 1.md"]
+    assert _run("check", root, "--json", report) == 2
+    assert all(g["acceptance"] is None for g in json.loads(report.read_bytes())["groups"])
     assert _run("clean", *args, "--apply", "--yes", "--backup-dir", backup) == 0
     assert os.path.samestat(before, plain.stat())
     assert plain.read_bytes() == b"longer"

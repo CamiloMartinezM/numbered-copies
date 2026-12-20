@@ -98,6 +98,8 @@ _WORD = {
     Status.YELLOW: "[bold yellow]● YELLOW[/]",
     Status.RED: "[bold red]● RED[/]",
 }
+_JSON_VERDICTS = ("green", "yellow", "red")
+_JSON_STATUSES = (*_JSON_VERDICTS, "na")
 _DIFF_LINES = 40
 # Most paths one list under the summary shows before it ends with "and N more".
 _PATH_LIST_LIMIT = 20
@@ -843,26 +845,118 @@ def _is_json_report(report: object) -> bool:
     if not isinstance(report, dict):
         return False
     tool = report.get("tool")
-    scanned = report.get("files_scanned")
     rules = report.get("rules")
+    groups = report.get("groups")
     return (
         isinstance(tool, str)
         and re.fullmatch(r"numbered-copies [0-9]+\.[0-9]+\.[0-9]+", tool) is not None
         and isinstance(report.get("folder"), str)
         and isinstance(report.get("checked_at"), str)
-        and report.get("verdict") in ("green", "yellow", "red")
-        and type(scanned) is int
-        and scanned >= 0
+        and report.get("verdict") in _JSON_VERDICTS
+        and _is_count(report.get("files_scanned"))
         and isinstance(rules, list)
         and len(rules) > 0
+        and all(_is_json_rule(rule) for rule in rules)
+        and _is_json_result_list(report.get("folder_results"))
+        and _is_path_list(report.get("numbered_dirs"))
+        and _is_path_list(report.get("unreadable_dirs"))
+        and _is_path_list(report.get("lone_files", []))  # Absent from early reports.
+        and isinstance(groups, list)
+        and all(_is_json_group(group) for group in groups)
+    )
+
+
+def _is_count(value: object) -> bool:
+    """Require a nonnegative integer, excluding JSON booleans."""
+    return type(value) is int and value >= 0
+
+
+def _is_path_list(paths: object) -> bool:
+    """Recognize a list of path strings without looking them up."""
+    return isinstance(paths, list) and all(isinstance(path, str) for path in paths)
+
+
+def _is_json_rule(rule: object) -> bool:
+    """Check a rule summary, allowing empty counts when no group used the rule."""
+    if not isinstance(rule, dict):
+        return False
+    counts = rule.get("counts")
+    return (
+        type(rule.get("rule")) is int
+        and rule["rule"] > 0
+        and isinstance(rule.get("title"), str)
+        and isinstance(counts, dict)
+        and all(status in _JSON_STATUSES and _is_count(n) for status, n in counts.items())
+    )
+
+
+def _is_json_result_list(results: object) -> bool:
+    """Recognize the rule results shared by folders and groups, regardless of wording."""
+    return (
+        isinstance(results, list)
+        and len(results) > 0
         and all(
-            isinstance(rule, dict) and {"rule", "title", "counts"} <= rule.keys() for rule in rules
+            isinstance(result, dict)
+            and type(result.get("rule")) is int
+            and result["rule"] > 0
+            and result.get("status") in _JSON_STATUSES
+            and isinstance(result.get("detail"), str)
+            for result in results
         )
-        and isinstance(report.get("folder_results"), list)
-        and isinstance(report.get("numbered_dirs"), list)
-        and isinstance(report.get("unreadable_dirs"), list)
-        and isinstance(report.get("lone_files", []), list)  # Absent from early reports.
-        and isinstance(report.get("groups"), list)
+    )
+
+
+def _is_json_group(group: object) -> bool:
+    """Check one group, including each copy and the optional review record."""
+    if not isinstance(group, dict):
+        return False
+    copies = group.get("copies")
+    return (
+        isinstance(group.get("group"), str)
+        and group.get("verdict") in _JSON_VERDICTS
+        and isinstance(group.get("accepted"), bool)
+        and "kept" in group
+        and _is_json_decision(group["kept"], group.get("acceptance"))
+        and isinstance(copies, list)
+        and len(copies) > 0
+        and all(_is_json_copy(copy) for copy in copies)
+        and _is_json_result_list(group.get("results"))
+    )
+
+
+def _is_json_decision(kept: object, acceptance: object) -> bool:
+    """Allow a null kept number only for keep-all and missing acceptance in early reports."""
+    if isinstance(acceptance, dict) and acceptance.get("method") == "keep-all":
+        return kept is None
+    if type(kept) is not int or kept < 1:
+        return False
+    if acceptance is None:
+        return True
+    if not isinstance(acceptance, dict):
+        return False
+    return acceptance.get("method") == "accept" or (
+        acceptance.get("method") == "trust-from"
+        and isinstance(acceptance.get("path"), str)
+        and isinstance(acceptance.get("sha256"), str)
+    )
+
+
+def _is_json_copy(copy: object) -> bool:
+    """Allow null metadata for failed reads and unchecked copies sharing a number."""
+    return (
+        isinstance(copy, dict)
+        and _is_count(copy.get("number"))
+        and isinstance(copy.get("name"), str)
+        and {"size", "mtime_ns", "sha256", "characters", "error"} <= copy.keys()
+        and (copy["size"] is None or _is_count(copy["size"]))
+        and (copy["mtime_ns"] is None or type(copy["mtime_ns"]) is int)
+        and isinstance(copy["sha256"], str | None)
+        and (copy["characters"] is None or _is_count(copy["characters"]))
+        and isinstance(copy["error"], str | None)
+        and copy.get("kind") in (None, "text", "binary", "empty", "too large")
+        and isinstance(copy.get("changed_during_check"), bool | None)
+        and isinstance(copy.get("collision", False), bool)
+        and isinstance(copy.get("target", ""), str)
     )
 
 

@@ -108,6 +108,8 @@ If multiple files share a copy number, `scan` and `check` list each file and mar
 
 Before scanning, `check` validates both report paths. Their parent folders must exist. Use different files for `--json`, `--write-flagged` and `--accept`, even when multiple names refer to the same file. Each destination must be new, empty or an earlier report of the same kind. A flagged report is reusable only while all entries remain commented out. Save your review under a separate name before requesting another report.
 
+`check --json` recognizes an earlier report by its versioned tool name and the structure of its records, including rule counts, results, paths, groups and copies. This cannot prove who wrote the file. A file that matches the format can be overwritten, including any extra fields you added. Keep annotations in a separate file.
+
 An invalid path or an unreadable accept file exits with code 2 before scanning. A write failure after the verdict also exits with code 2. The command identifies the affected option, path and reason. When both reports are requested, JSON is written first. A failed write stops the command and any completed report remains available.
 
 ## Merging a numbered folder
