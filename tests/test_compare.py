@@ -67,15 +67,19 @@ def test_read_only_comparison_prioritizes_hashes_then_strict_time(
 
 
 @pytest.mark.parametrize("apply", [False, True])
-def test_restore_shows_line_loss_only_for_the_selected_warned_note(
+def test_restore_shows_warnings_only_for_selected_notes(
     trees: tuple[Path, Path, Path],
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     *,
     apply: bool,
 ) -> None:
-    """Preview and confirmation distinguish a replaced line from an added one."""
+    """Distinguish line loss from an added line inside nested numbered folders."""
     vault, mirror, backup = trees
+    mirror = mirror.rename(mirror.with_name("mirror (1)"))
+    nested = "Work/Ideas (2)/Drafts (3)/a.md"
+    _write(vault / nested, b"old", 0)
+    _group(mirror, "work/ideas (2)/Drafts (3)/a.md", kept=b"old\nnew")
     _write(vault / "Ideas/Edit.md", b"old", 0)
     _group(mirror, "ideas/edit.md", kept=b"replacement")
     _write(vault / "clear.md", b"old", 0)
@@ -83,11 +87,11 @@ def test_restore_shows_line_loss_only_for_the_selected_warned_note(
     _write(vault / "short.md", b"old", 0)
     _group(mirror, "short.md", kept=b"x")
     before = _contents(vault), _contents(mirror)
-    selection = ("--restore", "Ideas/Edit.md", "--restore", "clear.md", "--backup-dir", backup)
+    selection = ("--restore", nested, "--restore", "Ideas/Edit.md", "--restore", "clear.md")
 
     if apply:
         monkeypatch.setattr(sys, "stdin", io.StringIO("n\n"))
-        assert _compare(vault, mirror, *selection, "--apply") == 1
+        assert _compare(vault, mirror, *selection, "--apply", "--backup-dir", backup) == 1
     else:
         assert _compare(vault, mirror, *selection) == 0
 
@@ -96,9 +100,10 @@ def test_restore_shows_line_loss_only_for_the_selected_warned_note(
     assert end
     assert "restore blocked by rule 3" in " ".join(plan.split())
     assert "Restore clear.md from" in plan
+    assert f"Warning for {nested} (rule 10): inside the numbered folder work/ideas (2)\n" in plan
     warning = "Warning for Ideas/Edit.md (rule 8)"
     assert f"{warning}: 1 line of other copies not in (1) (plain: 1)" in plan
-    assert out.count("Warning") == 1  # Neither clear.md nor the unselected Note.md.
+    assert out.count("Warning") == 2  # Neither clear.md nor the unselected Note.md.
     assert before == (_contents(vault), _contents(mirror))
     assert not backup.exists()
 
@@ -214,13 +219,15 @@ def test_refuse_unsafe_groups(
     """Block an empty, smaller or nested kept copy before changing any note."""
     vault, mirror, backup = trees
     _group(mirror, "empty.md", kept=b"")
-    _group(mirror, "smaller.md", kept=b"x")
+    smaller = "Ideas (1)/smaller.md"
+    _group(mirror, smaller, kept=b"x")
     _group(mirror, "nested.md")
     _write(mirror / "nested (1) (1).md", b"new", 3)
-    for name in ("empty.md", "smaller.md", "nested.md"):
+    for name in ("empty.md", smaller, "nested.md"):
         _write(vault / name, b"old", 0)
         assert _apply(vault, mirror, backup, "--restore", name) == 2
     out = capsys.readouterr().out
+    assert "restore blocked by rule 3" in " ".join(out.split())
     assert "rule 9" in out
     assert "ambiguous  nested.md" in out
     assert not backup.exists()

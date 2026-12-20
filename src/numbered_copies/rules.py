@@ -237,9 +237,13 @@ class FolderReport:
 
 
 def evaluate_group(
-    group: Group, contents: dict[int, FileContent], *, accepted: bool = False
+    group: Group,
+    contents: dict[int, FileContent],
+    *,
+    root: Path | None = None,
+    accepted: bool = False,
 ) -> GroupReport:
-    """Evaluate rules 2 to 9 for one group.
+    """Evaluate rules 2 to 9 and, when given a root, the group's part of rule 10.
 
     When a copy cannot be stat'ed or read, or changed during the check, rule 9 is red and rules
     3 to 8 are n/a, because their comparisons would rest on missing or mixed data.
@@ -248,6 +252,7 @@ def evaluate_group(
     Args:
         group: The group to judge.
         contents: Results of `read_content` keyed by copy number, including decoded text.
+        root: Check for numbered folders between this root (excluded) and the group.
         accepted: Whether the user reviewed and accepted the group; its red results for rules
             2 to 7 then count as yellow. Ignored for a group that fails rule 9, which cannot
             be accepted.
@@ -256,7 +261,8 @@ def evaluate_group(
         GroupReport: The results in rule order.
 
     Raises:
-        ValueError: If rules 4, 5 or 8 need text that has been released.
+        ValueError: If rules 4, 5 or 8 need text that has been released or the group lies
+            outside the supplied root.
     """
     kept = group.max_number
     unreadable = [
@@ -297,6 +303,10 @@ def evaluate_group(
             else r
             for r in results
         ]
+    if root is not None:
+        in_numbered_folder = _numbered_folder_rule(group, root)
+        if in_numbered_folder is not None:
+            results.append(in_numbered_folder)
     return GroupReport(group, contents, results, accepted)
 
 
@@ -353,7 +363,7 @@ def check_folder(
         reviewed = (
             review is not None and problem is None and review.fingerprint == fingerprint(contents)
         )
-        report = evaluate_group(group, contents, accepted=reviewed)
+        report = evaluate_group(group, contents, root=scan.root, accepted=reviewed)
         if review is not None:
             if not report.acceptable:
                 if review.keep_all:
@@ -373,10 +383,7 @@ def check_folder(
                 stale.append(relative)
             elif review.keep_all:
                 report = replace(report, keep_all=True)
-        in_numbered_folder = _numbered_folder_rule(group, scan.root)
-        if in_numbered_folder is not None:
-            report = replace(report, results=[*report.results, in_numbered_folder])
-        # Rule 10 can add a warning. A later trusted match leaves the group at least yellow.
+        # A later trusted match leaves the group at least yellow.
         if not diff or report.verdict is Status.GREEN or contents[group.max_number].text is None:
             contents = {
                 n: replace(c, text=None) if c.text is not None else c for n, c in contents.items()

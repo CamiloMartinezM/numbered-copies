@@ -170,7 +170,11 @@ numbered-copies compare ~/Vault ~/Mirror --restore "Ideas/Travel.md" --restore N
 | Newer in vault | It differs from every copy and its modification time is strictly later than all of theirs. Device clocks can disagree |
 | Diverged | The bytes differ and at least one mirror copy is as recent or newer |
 
-Only a possible revert in an unflagged group is eligible. Review any warnings and check the actual files. Specify the **exact vault spelling** of each relative path, once per `--restore`. An invalid selection or incomplete scan blocks the whole request. Each invocation checks the current files afresh. With `--apply`, the command asks for confirmation unless you pass `--yes`. The backup folder must be empty or missing, outside both trees and on the vault's filesystem. The mirror stays unchanged.
+Only a possible revert in an unflagged group is eligible. Specify the **exact vault spelling** of each relative path, once per `--restore`. An invalid selection or incomplete scan blocks the whole request. Each invocation checks the current files afresh.
+
+Review the warnings for each selected note in the preview and before confirmation. If the mirror group is inside a numbered folder, rule 10 names the outermost such folder below the mirror root. The root itself does not count. Warnings leave the note eligible, so check the actual files before proceeding.
+
+With `--apply`, the command asks for confirmation unless you pass `--yes`. The backup folder must be empty or missing, outside both trees and on the vault's filesystem. The mirror stays unchanged.
 
 Before moving any note, the command writes `manifest.json` with the planned paths and SHA-256 hashes, saves vault snapshots under `files/` and stages the kept copies under `staged/`. Once all files are ready, it rechecks the whole selection and verifies every snapshot and staged file against the recorded hashes. It checks each pair again just before moving that vault original to `originals/` and installing the staged file. Neither move can replace an occupied name.
 

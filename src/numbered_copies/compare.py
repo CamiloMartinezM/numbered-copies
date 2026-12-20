@@ -120,7 +120,7 @@ def compare_folders(vault: Path, mirror: Path) -> list[Finding]:
             findings.append(Finding(paths[0], "no mirror group"))
         else:
             try:
-                result = _compare_note(vault, paths[0], matches[0])
+                result = _compare_note(vault, mirror, paths[0], matches[0])
             except OSError as error:
                 result = Finding(paths[0], "unreadable", str(error))
             findings.append(result)
@@ -290,11 +290,12 @@ def _note_folders(root: Path, findings: list[Finding]) -> Iterator[tuple[Path, s
             yield folder, names
 
 
-def _compare_note(vault: Path, path: str, group: Group) -> Finding:
+def _compare_note(vault: Path, mirror: Path, path: str, group: Group) -> Finding:
     """Prefer exact hashes to clocks and let the existing rules guard restores.
 
     Args:
         vault: Root of the live notes.
+        mirror: Root of the mirror, excluded from the numbered folder check.
         path: The note's exact relative path.
         group: Its sole matching mirror group.
 
@@ -339,7 +340,7 @@ def _compare_note(vault: Path, path: str, group: Group) -> Finding:
     if live.sha256 in hashes.values():
         matched = next(n for n, digest in hashes.items() if digest == live.sha256)
         detail = f"matches {group.copies[matched].path.name}, {detail}"
-        report = evaluate_group(group, contents)
+        report = evaluate_group(group, contents, root=mirror)
         red = [f"rule {r.rule}" for r in report.results if r.status == Status.RED]
         if red:
             return Finding(
