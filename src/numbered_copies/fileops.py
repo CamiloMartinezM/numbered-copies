@@ -27,6 +27,7 @@ __all__ = [
     "check_folders",
     "check_trusted_tree",
     "digest_matches",
+    "folder_identity",
     "fsync_folder",
     "hash_stream",
     "open_regular_file",
@@ -83,6 +84,27 @@ def check_folders(folder: Path, *, missing_ok: bool = False, create: bool = Fals
             raise
         if not S_ISDIR(info.st_mode) or path.is_junction():
             raise OSError(f"Expected a folder without links: {path}")
+
+
+def folder_identity(folder: Path) -> tuple[int, int] | None:
+    """Read the identity of an ordinary folder without following the final link.
+
+    Args:
+        folder: Scan root to identify for cleanup.
+
+    Returns:
+        The device and inode (file ID on Windows), or None if either is zero,
+        the lookup fails or the entry is not an ordinary folder.
+    """
+    try:
+        info = folder.lstat()
+        if not S_ISDIR(info.st_mode) or folder.is_junction():
+            return None
+    except OSError:
+        return None
+    if not info.st_dev or not info.st_ino:
+        return None
+    return info.st_dev, info.st_ino
 
 
 def require_separate(first: Path, second: Path) -> None:

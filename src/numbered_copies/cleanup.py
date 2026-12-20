@@ -100,6 +100,7 @@ class CleanupPlan:
         flagged: Flagged groups left out by request.
         omitted_warned: Warned groups left out without ``--include-warned``.
         trust_from: Independent tree to keep separate from the backup.
+        root_identity: The scan's device and inode, or None for an unverifiable root.
     """
 
     root: Path
@@ -108,6 +109,24 @@ class CleanupPlan:
     flagged: list[GroupReport]
     omitted_warned: list[GroupReport]
     trust_from: Path | None
+    root_identity: tuple[int, int] | None = None
+
+    def check_root_identity(self) -> None:
+        """Require the scanned name to identify the same folder before cleanup.
+
+        Raises:
+            CleanupRefusedError: If the folder changed or its identity cannot be verified.
+        """
+        current = fileops.folder_identity(self.root)
+        if self.root_identity is None or current is None:
+            raise CleanupRefusedError(
+                "Cannot verify the scanned folder's identity. Check folder access and use a "
+                "filesystem with stable file IDs, or run clean without --apply."
+            )
+        if current != self.root_identity:
+            raise CleanupRefusedError(
+                "The scanned folder's identity changed. Check the folder and scan again."
+            )
 
 
 @dataclass(frozen=True)
@@ -244,7 +263,8 @@ def plan_cleanup(
             accepted, and accepted groups inside numbered folders.
 
     Returns:
-        CleanupPlan: The selection and omissions, for preview only if the scan was incomplete.
+        CleanupPlan: The selection and omissions. An incomplete scan or an unverifiable
+            root allows only a preview.
 
     Raises:
         CleanupRefusedError: For an unsafe keep-all request or an unskipped flagged group.
@@ -278,6 +298,7 @@ def plan_cleanup(
         flagged=flagged,
         omitted_warned=omitted_warned,
         trust_from=report.trust_from,
+        root_identity=report.scan.root_identity,
     )
 
 
@@ -463,7 +484,8 @@ def apply_cleanup(
 
     Args:
         plan: Selection from `plan_cleanup` for a complete scan.
-        root: Must name the same path as the scanned folder. Backups keep paths relative to it.
+        root: Must match the scanned folder's absolute spelling and filesystem identity,
+            even for an empty selection. Backups keep paths relative to it.
         backup_dir: Empty or missing folder outside `root` on the same filesystem, for
             the snapshots, originals and records. No other run may use it.
         on_group: Called with each group's outcome, for progress output. The manifest may
@@ -492,6 +514,7 @@ def apply_cleanup(
     if str(root) != str(plan.root):
         raise CleanupRefusedError("The cleanup root must match the scanned folder.")
     check_cleanup_volume(root)
+    plan.check_root_identity()
     _check_destinations([p.report for p in plan.selected])
     if plan.trust_from is not None:
         check_trust_from(root, plan.trust_from, backup_dir)
@@ -500,6 +523,7 @@ def apply_cleanup(
     except OSError as error:
         raise _cannot_check(backup_dir, error) from error
     check_backup_dir(root, backup_dir)
+    plan.check_root_identity()
     with ExitStack() as run:
         backup = _reserve_backup_dir(backup_dir, existed=existed, run=run)
         return _apply_groups(plan, _Journal(backup), on_group)
