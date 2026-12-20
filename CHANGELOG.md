@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `clean --apply` spends less time matching copy names in folders with many unrelated files. It still lists the folder again after each change (#196).
+
 - For Python callers, `flagged_report(report)` now returns a `FlaggedReport`. Read `.text`, `.count` and `.rule_9` for the previous three tuple values. `.path_omissions` counts other omitted entries by reason in the order they first occur (#188).
 
 - `clean --apply` skips a group if a file it would move or rename has another hard link. This includes reviewed `keep-all` renames. `compare --apply` checks all selected vault notes and staged replacements before moving any note. Read-only checks and previews still count each path separately (#184).

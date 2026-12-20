@@ -256,6 +256,22 @@ For [#124](https://github.com/CamiloMartinezM/numbered-copies/issues/124), each 
 
 Times are medians of three local runs on Windows with Python 3.12.14, timing `apply_cleanup` including backups and journal flushes. Disk timings varied, so the parsing column gives a better estimate of the work saved. In a separate ten-group run that moved each kept copy to copy 7, both versions parsed all 145 names in step 5. All runs verified the final files, snapshots and retained originals by SHA-256 and checked the manifest and journal against the recorded actions.
 
+### Matching names in fresh listings
+
+Every copy name contains a space followed by `(`, whether the number comes before the last extension or the full archive suffix. In [#196](https://github.com/CamiloMartinezM/numbered-copies/issues/196), `parse_copy_name` gained an early return for names without that pair. This avoids both regular expressions and the suffix lookup while keeping the matching rule in one place. Steps 3 and 6 still check plain names separately.
+
+| One folder | Calls to `_copy_names` | Names reaching the first regex, before → after | Matching time, before → after | Whole command, before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 1 group | 2 | 3 → 1 | 5.67 → 2.64 µs | 0.378 → 0.380 s |
+| 5 groups and 20 pictures | 10 | 275 → 25 | 556 → 72 µs | 0.492 → 0.500 s |
+| 100 groups and 2,000 pictures | 200 | 430,000 → 10,000 | 853 → 39 ms | 5.34 → 4.22 s |
+
+Each group had a plain Markdown file and a newer copy 1 with one extra line. Matching times cover only `_copy_names` in steps 3 and 6, replaying the recorded names and group keys. Whole commands ran `uv run numbered-copies clean` with `--apply --yes` and an explicit backup folder on fresh inputs, including startup and disk flushes.
+
+Times are medians on Windows 11 with Python 3.12.14, alternating which version ran first. Matching and the busy-folder command each used eight pairs of runs. Each small-folder command used 32 pairs. The command finished sooner in all eight busy-folder pairs. In the small folders, matching saved less than a millisecond and the command medians rose slightly.
+
+Both versions made 300 fresh listings and 300 rule 9 checks in the busy folder. In a separate run, moving each of ten kept copies to copy 7 forced the step 5 search. Both versions found all ten across the same 145 names. Live files, snapshots and moved originals matched by SHA-256. Manifests and journals matched after accounting for the temporary paths and start times.
+
 ### Recording and recovering changes
 
 The initial manifest describes every group before the first move. Each `copies` entry includes the scanned path, size, modification time, SHA-256 and planned snapshot path. The ordered `move` list maps each older source to its destination under `originals/`. Ordinary groups record the kept copy and target separately. For `keep-all`, the move list is empty and the ordered `rename` list gives each numbered source and destination in the same folder. Even if the process dies immediately after a change, both candidate locations and the independent snapshot are known.
