@@ -284,7 +284,7 @@ A group is **clear** with no yellow or red result, **warned** with yellow but no
 | 6 | `(max)` is the newest copy | red; yellow when it shares its time with a copy of different content |
 | 7 | The newest copy is the largest | red; when copies with different content share the newest time, red if every one of them is smaller than the largest copy, yellow otherwise |
 | 8 | No missing lines or differing binary or oversized content | yellow |
-| 9 | Safe to act on: every copy readable and unchanged during the check, `(max)` not empty, no nested copies (`a (1) (1).md`, or `a (2) (1).md` next to `a.md` even without `a (2).md`), no two files for one copy number (`a (1).md` and `A (1).md` on a case-sensitive file system) | red, never acceptable |
+| 9 | Safe to act on: every copy readable and unchanged during the check, `(max)` not empty, no nested groups, no two files for one copy number (`a (1).md` and `A (1).md` on a case-sensitive file system) | red, never acceptable |
 | 10 | Every folder was listed and none is named like a numbered copy | yellow (`clean` leaves numbered folders in place and each group inside one is warned) |
 
 Rules 4 and 5 count Unicode code points in UTF-8 text up to 64 MiB. A NUL byte or invalid UTF-8 makes a file binary. A change between text and binary in either direction is red. Empty and oversized copies are left out of the character counts.
@@ -292,6 +292,8 @@ Rules 4 and 5 count Unicode code points in UTF-8 text up to 64 MiB. A NUL byte o
 Rule 8 compares nonblank lines exactly, including repeated lines. An edited line counts as missing, a moved line is preserved, and two occurrences reduced to one count as one loss. If either file in a comparison with `(max)` is binary or exceeds 64 MiB, rule 8 warns when their SHA-256 hashes differ, even at the same size. Identical bytes add no warning. Rule 8 skips empty files. An empty kept copy still fails rule 9.
 
 A copy whose size or modification time differs from the scan's, or that changes while it is read (a sync client still downloading, an editor saving), *changed during the check*: rule 9 names it, rules 3 to 8 show n/a for that group, and the group cannot be accepted. Run `check` again once the files are stable.
+
+In one folder, `a.md`, `a (1).md`, `a (2) (1).md` and `a (2) (2).md` form two groups. The last two files are copies 1 and 2 of `a (2).md`, so they form a group even though that plain file is missing. Rule 9 flags both groups as nested because `a (2).md` is also the name of copy 2 of `a.md`.
 
 A folder counts as numbered if its whole name ends in ` (N)` for a positive number with no leading zeros, even after dots, as in `1. Projects (1)` or `D.v1 (1)`. It also counts if the file parser recognizes a numbered copy, as in `Report (1).pdf` or `archive (1).tar.gz`. Names like `v1.2` and `Report (final)` do not count.
 
