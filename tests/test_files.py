@@ -152,7 +152,7 @@ def test_find_files_accepts_a_list_of_name_patterns(nested_folder: Path) -> None
 def test_find_files_extensions_and_name_patterns_must_both_match(nested_folder: Path) -> None:
     """With extensions and name patterns together, a file needs to match both."""
     by_pattern = find_files(nested_folder, name_patterns="a_*")
-    by_extension = find_files(nested_folder, extensions="txt")
+    by_extension = find_files(nested_folder, extensions="txt", name_patterns=None)
     both = find_files(nested_folder, extensions="txt", name_patterns="a_*")
 
     assert sorted(Path(f).name for f in by_pattern) == ["a_file.txt", "a_image.png"]
@@ -226,12 +226,19 @@ def test_find_files_required_args(nested_folder: Path) -> None:
         find_files(nested_folder)
 
 
-def test_find_files_empty_filter_lists_match_nothing(nested_folder: Path) -> None:
-    """An empty list of extensions or name patterns matches no file, alone or with the other."""
+@pytest.mark.parametrize("name_patterns", ["", [""], []])
+@pytest.mark.parametrize("extensions", [None, "txt"])
+def test_find_files_empty_name_patterns_match_nothing(
+    nested_folder: Path, name_patterns: str | list[str], extensions: str | None
+) -> None:
+    """Empty name patterns match no file, even when the extension matches."""
+    assert find_files(nested_folder, name_patterns=name_patterns, extensions=extensions) == []
+
+
+def test_find_files_empty_extension_list_matches_nothing(nested_folder: Path) -> None:
+    """An empty extension list matches no file, even with a wildcard name pattern."""
     assert find_files(nested_folder, extensions=[]) == []
-    assert find_files(nested_folder, name_patterns=[]) == []
     assert find_files(nested_folder, extensions=[], name_patterns="*") == []
-    assert find_files(nested_folder, extensions="txt", name_patterns=[]) == []
 
     # A single "*" pattern is not an empty filter: it still finds every file.
     assert len(find_files(nested_folder, name_patterns="*")) == 9

@@ -70,6 +70,7 @@
 - By default, `check_folder` now sets `FileContent.text` to `None` after checking each group. Use `check_folder(scan, diff=True)` to keep the checked text for warned and flagged groups whose kept copy was decoded (#122).
 - `evaluate_group` now raises `ValueError` if text needed for rules 4, 5 or 8 was released. Previously it could report a flagged group as clear. Use the saved `GroupReport.results` and `GroupReport.verdict` for a completed check (#168).
 - The set `trash_exports.FILE_PULLS` replaces `trash_exports.PULL`, which held the single decision string `"remote_is_created_then_pull"`. Use `decision in FILE_PULLS` to test for any of the four recognized file pulls (#108).
+- In Python, `find_files(folder, name_patterns="")` now matches no files, just like `[""]` and `[]`, even with an extension filter. Use `name_patterns=None` to filter by extension alone or `name_patterns="*"` to match all names (#181).
 
 - `compare --apply` rechecks every staged replacement and vault snapshot after preparation. Damage detected in a later selection now stops the restore before the first note moves. Changes during installation can still stop a restore partway through (#113).
 
