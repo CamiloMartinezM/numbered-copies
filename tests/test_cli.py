@@ -2122,6 +2122,55 @@ def test_streamed_drive_allows_review_but_refuses_cleanup_before_confirmation(
     assert {p.name: p.read_bytes() for p in root.iterdir()} == original
 
 
+@pytest.mark.parametrize("with_group", [False, True], ids=["empty", "selected"])
+@pytest.mark.parametrize("missing", ["device", "inode"])
+def test_zero_root_identifier_allows_review_but_refuses_apply(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    missing: str,
+    *,
+    with_group: bool,
+) -> None:
+    """Even matching zero identifiers cannot establish that the scanned folder is unchanged.
+
+    Args:
+        root: Scanned folder.
+        tmp_path: Parent of the proposed backup.
+        monkeypatch: Supplies a missing identifier and records any prompt.
+        capsys: Captures the refusal.
+        missing: Component the filesystem cannot supply.
+        with_group: Include a clear group or leave the selection empty.
+    """
+    paths = _ladder(root, "note.md", ["a\n", "a\nb\n"]) if with_group else []
+    backup = tmp_path / "backup"
+    lstat = Path.lstat
+
+    def missing_identifier(path: Path) -> os.stat_result:
+        """Return the normal entry type but no usable identity for the root."""
+        info = lstat(path)
+        if path != root:
+            return info
+        inode = 0 if missing == "inode" else info.st_ino
+        device = 0 if missing == "device" else info.st_dev
+        return os.stat_result((info.st_mode, inode, device, *info[3:]))
+
+    monkeypatch.setattr(Path, "lstat", missing_identifier)
+    assert _run("scan", root) == 0
+    assert _run("check", root) == 0
+    assert _run("clean", root) == 0
+    capsys.readouterr()
+    questions = _record_confirmations(monkeypatch, answer=True)
+    assert _run("clean", root, "--apply", "--backup-dir", backup) == 2
+    message = capsys.readouterr().out
+    assert "identity" in message
+    assert "without --apply" in message
+    assert not questions
+    assert not backup.exists()
+    assert all(p.exists() for p in paths)
+
+
 def test_clean_rechecks_the_volume_after_confirmation(
     root: Path,
     tmp_path: Path,

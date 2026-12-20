@@ -174,6 +174,7 @@ class ScanResult:
         lone_files: Numbered files with a number below 1000 that belong to no group: no plain
             file and no other copy of their plain name in their folder, such as a lone
             ``notes (1).md``. Sorted by relative path; reported for information, never cleaned.
+        root_identity: Device and inode of the root, or None if unavailable or unstable.
     """
 
     root: Path
@@ -182,6 +183,7 @@ class ScanResult:
     numbered_dirs: list[Path]
     unreadable_dirs: list[Path]
     lone_files: list[Path]
+    root_identity: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -317,7 +319,8 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
     A group needs at least two files: the plain file and a copy, or two copies. A numbered
     file that is in no group, with a number below 1000, is reported as a lone file. Symlinked
     folders and Windows junctions are not followed. Anchor relative paths at scan time
-    so a later change of working folder cannot redirect the check or cleanup.
+    so a later change of working folder cannot redirect the check or cleanup. If the
+    root's identity cannot be verified across the walk, the scan still allows review.
 
     Args:
         root: Folder to scan.
@@ -334,6 +337,7 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
     if not root.is_dir():
         raise NotADirectoryError(f"Not a folder: {root}")
 
+    root_identity = fileops.folder_identity(root)
     unreadable: set[Path] = set()
 
     def note_unreadable(error: OSError) -> None:
@@ -365,6 +369,8 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
         groups += folder_groups
         lone_files += folder_lone_files
 
+    if fileops.folder_identity(root) != root_identity:
+        root_identity = None
     groups.sort(key=lambda group: group.relative_to(root))
     lone_files.sort(key=lambda path: path.relative_to(root).as_posix())
     return ScanResult(
@@ -374,6 +380,7 @@ def scan_folder(root: Path, *, exclude_dirs: Sequence[str] = ()) -> ScanResult:
         numbered_dirs=sorted(numbered_dirs),
         unreadable_dirs=sorted(unreadable),
         lone_files=lone_files,
+        root_identity=root_identity,
     )
 
 

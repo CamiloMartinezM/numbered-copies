@@ -280,7 +280,8 @@ def clean(
 
     If any folder could not be listed, a dry run shows a partial plan unless a flagged
     group blocks it. With --apply, an incomplete scan always stops cleanup before
-    confirmation or backup, even when there are no groups.
+    confirmation or backup, even when there are no groups. Cleanup also requires
+    the folder's identity to stay verifiable and unchanged from scan to backup.
 
     On Windows, --apply exits 2 if the volume matches the tested streamed Google Drive
     setup or cannot be checked. This includes keep-all. Detection is limited. Use a
@@ -351,6 +352,8 @@ def clean(
         return 2
     try:
         plan = plan_cleanup(report, skip_flagged=skip_flagged, include_warned=include_warned)
+        if apply:
+            plan.check_root_identity()
     except CleanupRefusedError as error:
         _console.print(f"[bold red]Not cleaning:[/] {escape(str(error))}")
         return 2

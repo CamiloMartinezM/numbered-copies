@@ -22,7 +22,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from numbered_copies import cleanup, fileops
+from numbered_copies import cleanup, copies, fileops
 from numbered_copies.cleanup import (
     CleanupRefusedError,
     CleanupStoppedError,
@@ -583,6 +583,107 @@ def test_apply_refuses_a_different_root_before_backup(
 
     assert not backup.exists()
     assert all(path.exists() for path in paths)
+
+
+@pytest.mark.parametrize("with_group", [False, True], ids=["empty", "selected"])
+@pytest.mark.parametrize("when", ["after scan", "after planning", "after backup check"])
+def test_apply_refuses_a_replaced_root_before_backup(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str, *, with_group: bool
+) -> None:
+    """Matching paths, contents and times cannot authorize cleanup of a different folder.
+
+    Args:
+        root: Scanned folder.
+        tmp_path: Parent of both folders and the proposed backup.
+        monkeypatch: Allows a change just before backup reservation.
+        when: Point at which the replacement takes the scanned name.
+        with_group: Include a clear group or plan no changes.
+    """
+    if with_group:
+        _ladder(root, "a.md", _growing(2))
+    expected = {p.name: p.read_bytes() for p in root.iterdir()}
+    saved = tmp_path / "saved"
+    backup = tmp_path / "backup"
+
+    def replace_root() -> None:
+        """Keep the original folder and put an identical tree at the same path."""
+        root.rename(saved)
+        shutil.copytree(saved, root)
+
+    scan = scan_folder(root)
+    if when == "after scan":
+        replace_root()
+    planned = plan_cleanup(check_folder(scan), skip_flagged=False)
+    if when == "after planning":
+        replace_root()
+    if when == "after backup check":
+        _after_backup_check(monkeypatch, replace_root)
+
+    assert bool(planned.selected) is with_group
+    with pytest.raises(CleanupRefusedError, match="scanned folder"):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+
+    assert not backup.exists()
+    for folder in (root, saved):
+        assert {p.name: p.read_bytes() for p in folder.iterdir()} == expected
+
+
+def test_link_to_the_original_root_cannot_authorize_a_backup(root: Path, tmp_path: Path) -> None:
+    """A link or junction to the same folder still changes the scanned entry."""
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    saved = root.rename(tmp_path / "saved")
+    make_folder_link(root, saved)
+    backup = tmp_path / "backup"
+
+    with pytest.raises(CleanupRefusedError, match="scanned folder's identity"):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+    assert not backup.exists()
+    assert not list(saved.iterdir())
+
+
+def test_root_changed_during_scan_stays_unverified(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A walk across two identities cannot authorize either folder, even after a swap back."""
+    saved = tmp_path / "saved"
+    backup = tmp_path / "backup"
+
+    def replace_root() -> None:
+        """Start the walk in a different folder."""
+        root.rename(saved)
+        root.mkdir()
+
+    before_first_call(monkeypatch, copies, "walk_tree", replace_root)
+    planned = plan_cleanup(_check(root), skip_flagged=False)
+    with pytest.raises(CleanupRefusedError, match="scanned folder's identity"):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+    root.rmdir()
+    saved.rename(root)
+    with pytest.raises(CleanupRefusedError, match="scanned folder's identity"):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+    assert not backup.exists()
+
+
+@pytest.mark.parametrize("when", ["scan", "apply"])
+def test_unavailable_root_identity_allows_only_preview(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """A failed identity lookup at either end blocks even a complete, clear plan."""
+    paths = _ladder(root, "a.md", _growing(2))
+    with monkeypatch.context() as patch:
+        if when == "scan":
+            deny_path(patch, "lstat", root)
+        scan = scan_folder(root)
+    planned = plan_cleanup(check_folder(scan), skip_flagged=False)
+    assert planned.selected
+    assert not planned.incomplete
+    if when == "apply":
+        deny_path(monkeypatch, "lstat", root)
+    backup = tmp_path / "backup"
+    with pytest.raises(CleanupRefusedError, match="scanned folder's identity"):
+        apply_cleanup(planned, root=root, backup_dir=backup)
+    assert not backup.exists()
+    assert all(p.exists() for p in paths)
 
 
 def test_apply_cannot_redirect_a_relative_scan_by_changing_folders(

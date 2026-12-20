@@ -350,6 +350,8 @@ On Windows, `clean --apply` exits 2 before confirmation or backup if the scanned
 
 If even one folder could not be listed, `clean` shows a partial plan and exits 1 unless a flagged group blocks the plan (exit 2). **`clean --apply` refuses an incomplete scan with exit 2** before confirmation, backup or file changes, even with no groups to clean. The options `--yes`, `--skip-flagged` and `--include-warned` cannot override this check. Check access to the named folders and run the command again. Folders deliberately skipped with `--exclude-dir` are outside the scan.
 
+`clean --apply` also exits 2 before backup if the scanned folder was replaced at the same path or its filesystem identity cannot be verified, even with nothing selected. Check the folder and scan again. If the filesystem cannot supply stable identifiers, use `scan`, `check` or a dry run. Keep sync and other writers paused. The [identity checks](docs/design.md#cleanup) cannot detect reused identifiers or lock the folder against later changes.
+
 `clean` changes nothing without `--apply`. Accept reviewed groups or use `--skip-flagged` to leave flagged groups alone. Cleanup includes clear and accepted groups by default. Warned groups and accepted groups inside numbered folders require `--include-warned`. The command asks for confirmation unless you pass `--yes`. If input ends at the prompt, cleanup cancels and exits 1.
 
 **Choose a backup folder on the same filesystem as the scanned folder.** It must be outside the scanned folder and either empty or missing. The default is `~/numbered-copies-backups/<folder name>-<YYYYmmdd-HHMMSS>`, with `-2`, `-3`, ... added if that name is taken. If your home folder is on another drive, use `--backup-dir` to choose a suitable location.
@@ -388,7 +390,7 @@ Each move and rename requires an atomic operation that refuses an occupied desti
 |---|---|
 | 0 | Cleanup finished or a dry run completed with a full scan |
 | 1 | Partial dry run, cancellation or a skipped group |
-| 2 | Refused because of a failed Windows volume check or incomplete scan with `--apply`, a flagged group, an unusable accept file, an invalid trusted tree or an unusable backup folder |
+| 2 | Refused because of a failed Windows volume check, an unverifiable or changed folder identity, an incomplete scan with `--apply`, a flagged group, an unusable accept file, an invalid trusted tree or an unusable backup folder |
 | 3 | Stopped part-way, including a changed backup folder, manifest or journal after a group started |
 | 130 | Interrupted with Ctrl+C |
 
