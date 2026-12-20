@@ -16,7 +16,6 @@ import json
 import os
 import re
 import sys
-from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import islice
@@ -63,7 +62,6 @@ from numbered_copies.rules import (
     flagged_report,
     format_time,
     read_accept_file,
-    review_path_problem,
 )
 
 if TYPE_CHECKING:
@@ -1002,20 +1000,13 @@ def _flagged_output(report: FolderReport, path: str) -> tuple[str, str]:
     Returns:
         tuple[str, str]: File contents and the message to print after a successful write.
     """
-    text, count, rule_9 = flagged_report(report)
-    message = f"{count} flagged group(s) written to {path}"
-    if rule_9:
-        message += f"; {rule_9} of them cannot be accepted (rule 9)"
-    if count > rule_9:
-        omitted = Counter(
-            review_path_problem(g.group.relative_to(report.scan.root))
-            for g in report.groups
-            if g.verdict is Status.RED and g.acceptable
-        )
-        for reason, total in omitted.items():
-            if reason is not None:
-                message += f"; {total} without an entry ({reason} in path)"
-    return text, message
+    flagged = flagged_report(report)
+    message = f"{flagged.count} flagged group(s) written to {path}"
+    if flagged.rule_9:
+        message += f"; {flagged.rule_9} of them cannot be accepted (rule 9)"
+    for reason, total in flagged.path_omissions.items():
+        message += f"; {total} without an entry ({reason} in path)"
+    return flagged.text, message
 
 
 def _write_report(output: _ReportOutput, text: str, *, errors: str) -> None:

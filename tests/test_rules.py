@@ -856,10 +856,11 @@ def test_write_flagged_starts_every_entry_commented_out(tmp_path: Path) -> None:
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    text, count, blocked = flagged_report(report)
-    flagged_file.write_text(text, encoding="utf-8")
+    flagged = flagged_report(report)
+    flagged_file.write_text(flagged.text, encoding="utf-8")
 
-    assert (count, blocked) == (2, 0)
+    assert (flagged.count, flagged.rule_9) == (2, 0)
+    assert flagged.path_omissions == {}
     assert read_accept_file(flagged_file) == {}
 
 
@@ -870,8 +871,7 @@ def test_accept_file_round_trip(tmp_path: Path) -> None:
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    text, _, _ = flagged_report(report)
-    flagged_file.write_text(text, encoding="utf-8")
+    flagged_file.write_text(flagged_report(report).text, encoding="utf-8")
     _uncomment(flagged_file, "sub/bad.md")
     accepted = read_accept_file(flagged_file)
     rechecked = check_folder(scan_folder(tmp_path), accepted=accepted)
@@ -890,13 +890,14 @@ def test_write_flagged_writes_rule_9_groups_as_comments_only(tmp_path: Path) -> 
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    text, count, blocked = flagged_report(report)
-    flagged_file.write_text(text, encoding="utf-8")
+    flagged = flagged_report(report)
+    text = flagged.text
     flagged_file.write_text(re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", "", text), encoding="utf-8")
 
     empty = next(g for g in report.groups if g.group.plain_name == "e.md")
     bad = next(g for g in report.groups if g.group.plain_name == "bad.md")
-    assert (count, blocked) == (2, 1)
+    assert (flagged.count, flagged.rule_9) == (2, 1)
+    assert flagged.path_omissions == {}
     assert "rule 9: (1) is empty" in text
     assert re.search(r"cannot be accepted.*e\.md", text)
     assert fingerprint(empty.contents) not in text
@@ -911,7 +912,7 @@ def test_a_line_end_in_a_file_name_cannot_smuggle_an_entry_into_the_flagged_file
     _ladder(tmp_path, f"y{LINE_SEPARATOR}{fp}  x.md", FLAGGED)
     flagged_file = tmp_path / "flagged.txt"
 
-    text, _, _ = flagged_report(check_folder(scan_folder(tmp_path)))
+    text = flagged_report(check_folder(scan_folder(tmp_path))).text
     flagged_file.write_text(text, encoding="utf-8")
     accepted = read_accept_file(flagged_file)
 
@@ -930,10 +931,12 @@ def test_a_line_end_in_a_name_a_reason_quotes_cannot_smuggle_an_entry(tmp_path: 
     report = check_folder(scan_folder(scanned))
     flagged_file = tmp_path / "flagged.txt"
 
-    text, count, blocked = flagged_report(report)
+    flagged = flagged_report(report)
+    text = flagged.text
     flagged_file.write_text(text, encoding="utf-8")
 
-    assert (count, blocked) == (1, 0)
+    assert (flagged.count, flagged.rule_9) == (1, 0)
+    assert flagged.path_omissions == {"line separator": 1}
     assert "spellings differ" in text
     assert text.splitlines() == text.removesuffix("\n").split("\n")
     assert read_accept_file(flagged_file) == {}
@@ -946,7 +949,7 @@ def test_a_line_end_in_the_scanned_folders_path_cannot_smuggle_an_entry(tmp_path
     _ladder(scanned, "x.md", FLAGGED)
     flagged_file = tmp_path / "flagged.txt"
 
-    text, _, _ = flagged_report(check_folder(scan_folder(scanned)))
+    text = flagged_report(check_folder(scan_folder(scanned))).text
     flagged_file.write_text(text, encoding="utf-8")
 
     assert r"sync\u2028" in text
@@ -964,13 +967,15 @@ def test_write_flagged_writes_a_group_with_a_line_end_in_its_path_as_comments_on
     report = check_folder(scan_folder(tmp_path))
     flagged_file = tmp_path / "flagged.txt"
 
-    text, count, blocked = flagged_report(report)
+    flagged = flagged_report(report)
+    text = flagged.text
     flagged_file.write_text(text, encoding="utf-8")
     unedited = read_accept_file(flagged_file)
     flagged_file.write_text(re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", "", text), encoding="utf-8")
 
     plain = next(g for g in report.groups if g.group.relative_to(tmp_path) == "bad.md")
-    assert (count, blocked) == (2, 0)
+    assert (flagged.count, flagged.rule_9) == (2, 0)
+    assert flagged.path_omissions == {"line separator": 1}
     assert text.splitlines() == text.removesuffix("\n").split("\n")
     assert re.search(rf"cannot be accepted.*dir{re.escape(escape)}name/bad\.md", text)
     assert unedited == {}
@@ -1081,11 +1086,13 @@ def test_only_the_nested_group_has_a_review_entry(tmp_path: Path, prefix: str) -
     _ladder(tmp_path / "sub", "a.md", FLAGGED)
     scan = scan_folder(tmp_path)
     report = check_folder(scan)
-    text, count, blocked = flagged_report(report)
+    output = flagged_report(report)
+    text = output.text
     review = tmp_path / "review.txt"
     review.write_text(text, encoding="utf-8")
 
-    assert (count, blocked) == (2, 0)
+    assert (output.count, output.rule_9) == (2, 0)
+    assert output.path_omissions == {"backslash": 1}
     assert re.search(r"^# .*backslash.*sub\\a\.md$", text, re.MULTILINE)
     assert read_accept_file(review) == {}
     edited = re.sub(r"(?m)^# (?=[0-9a-f]{16}  )", prefix, text)
