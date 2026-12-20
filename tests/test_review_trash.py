@@ -247,7 +247,21 @@ def test_simultaneous_file_pull_blocks_recovery_unless_dry(
     name: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Conflicting proposals must stop recovery before either tree changes."""
+    """Block recovery when active plans propose a pull and deletion at the same time.
+
+    Dry pulls add only ignored lines to the preview and allow recovery. A
+    simultaneous active pull for the same note must leave both trees unchanged
+    and create no backup.
+
+    Args:
+        trees: Vault, mirror and proposed backup folder.
+        pull: File pull decision used in both dry and active plans.
+        deletion: Plan decision reporting a local or remote deletion.
+        option: Quarantine the mirror note for a local deletion or restore the
+            missing vault note for a remote deletion.
+        name: Mirror-prefixed quarantine path or vault-relative restore path.
+        capsys: Capture the preview, ignored pulls and conflicting decisions.
+    """
     vault, mirror, backup = trees
     _write(mirror / _NOTE)
     _write(vault / ".trash" / _NOTE)

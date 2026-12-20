@@ -850,7 +850,20 @@ def _check_previous_report(option: str, path: Path) -> None:
 
 
 def _is_json_report(report: object) -> bool:
-    """Recognize the versioned marker and stable fields written by _report_json."""
+    """Recognize the format of a previous `check --json` report before replacement.
+
+    Rule titles and explanations can change between versions. Early reports can
+    omit `lone_files`, group `acceptance` and the copy fields `kind` and
+    `changed_during_check`. A match cannot establish who wrote the file.
+    Replacing the report discards any extra fields.
+
+    Args:
+        report: Decoded JSON value after the caller has ruled out cleanup manifests.
+
+    Returns:
+        True if the `numbered-copies X.Y.Z` marker, scan metadata, path lists
+        and nested rule, result, group and copy records match the report format.
+    """
     if not isinstance(report, dict):
         return False
     tool = report.get("tool")
@@ -934,7 +947,17 @@ def _is_json_group(group: object) -> bool:
 
 
 def _is_json_decision(kept: object, acceptance: object) -> bool:
-    """Allow a null kept number only for keep-all and missing acceptance in early reports."""
+    """Check that the kept copy number fits the recorded review method.
+
+    Args:
+        kept: Required `kept` value from the group, possibly null.
+        acceptance: Review record or None for a null or missing field.
+
+    Returns:
+        True for a null number with `keep-all`, or a positive number with no
+        record, `accept` or `trust-from`. A `trust-from` record also needs
+        string values for `path` and `sha256`.
+    """
     if isinstance(acceptance, dict) and acceptance.get("method") == "keep-all":
         return kept is None
     if type(kept) is not int or kept < 1:
@@ -951,7 +974,16 @@ def _is_json_decision(kept: object, acceptance: object) -> bool:
 
 
 def _is_json_copy(copy: object) -> bool:
-    """Allow null metadata for failed reads and unchecked copies sharing a number."""
+    """Recognize a copy record even when the file could not be checked.
+
+    Args:
+        copy: One entry from a group's `copies` list, including the plain file.
+
+    Returns:
+        True if the required fields are present and all recognized fields have
+        compatible types. Failed reads and unchecked copies sharing a number can
+        leave null metadata. The `collision` and `target` fields are optional.
+    """
     return (
         isinstance(copy, dict)
         and _is_count(copy.get("number"))

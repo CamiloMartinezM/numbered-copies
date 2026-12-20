@@ -3438,7 +3438,19 @@ def test_lost_journal_after_flush_prevents_the_next_change(
 def test_failure_flushing_the_journal_preserves_the_manifest_action(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str
 ) -> None:
-    """Keep the last change even if the run stops while flushing its journal record."""
+    """Keep the last completed action and the reason for stopping in the manifest.
+
+    The plain file stays in the backup. An interruption leaves the kept copy
+    under its numbered name. A link during the final flush leaves the rename
+    to the plain name in effect.
+
+    Args:
+        root: Scanned folder containing one group.
+        tmp_path: Parent of the backup folder and the extra journal link.
+        monkeypatch: Inject the event just after the real journal sync.
+        event: Interrupt after moving the plain file, or hard-link the journal
+            after renaming the kept copy to the plain name.
+    """
     plain, kept = _ladder(root, "a.md", _growing(2))
     planned = plan_cleanup(_check(root), skip_flagged=False)
     backup = tmp_path / "backup"
