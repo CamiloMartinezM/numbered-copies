@@ -282,14 +282,20 @@ def run_command(folder: Path, *arguments: str | Path) -> str:
     if result.returncode != expected:
         raise RuntimeError(f"{command} exited {result.returncode}, expected {expected}. {reason}")
     output = result.stdout.decode().replace("\r\n", "\n").strip("\n")
-    # Rich can wrap before or inside a long resolved path, even replacing a space.
-    for path, shown in ((folder, SHOWN_FOLDER), (folder.parent / "backups", SHOWN_BACKUPS)):
-        wrapped = "".join(
-            r"\n?" + (r"[ \n]" if char == " " else re.escape(char)) for char in str(path)
-        )
-        output = re.sub(wrapped, shown, output)
-    if f"Folder:\x1b[0m {SHOWN_FOLDER}" not in output:
-        raise RuntimeError(f"the output does not name the folder on one line:\n{reason or output}")
+    # Let Rich reproduce each wrap, including any spaces it drops at the right margin.
+    console = Console(width=COLUMNS, color_system="standard", legacy_windows=False)
+    for label, path, shown in (
+        ("\x1b[1mFolder:\x1b[0m ", folder, SHOWN_FOLDER),
+        ("Backups, originals and records: ", folder.parent / "backups", SHOWN_BACKUPS),
+    ):
+        with console.capture() as capture:
+            console.print(Text.from_ansi(label).append(str(path)), end="")
+        pattern = rf"^{re.escape(capture.get())}$"
+        output, count = re.subn(pattern, label + shown, output, flags=re.MULTILINE)
+        if path == folder and not count:
+            raise RuntimeError(
+                f"the output does not name the folder on one line:\n{reason or output}"
+            )
     return output
 
 
