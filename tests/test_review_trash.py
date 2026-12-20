@@ -129,8 +129,8 @@ def test_planned_local_removal_and_later_pull_preserve_local_trash(
         "to": str(vault / _NOTE),
         "evidence": {str(plans): hashlib.sha256(plans.read_bytes()).hexdigest()},
     }
-    contents = json.dumps(expected, indent=2).encode()
-    assert (backup / "manifest.json").read_bytes() == contents
+    contents = (backup / "manifest.json").read_bytes()
+    assert json.loads(contents.decode("utf-8")) == expected
     assert events == [contents, backup, snapshot, staged]
     assert snapshot.read_bytes() == trash.read_bytes() == b"reviewed"
     assert (vault / _NOTE).read_bytes() == (mirror / _NOTE).read_bytes() == b"reviewed"

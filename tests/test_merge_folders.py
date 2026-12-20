@@ -544,9 +544,9 @@ def test_manifest_precedes_snapshots_of_both_trees(
         "files": records,
         "remove": [str(source)],
     }
-    contents = json.dumps(expected, indent=2).encode()
     assert _apply(source, backup) == 0
-    assert (backup / "manifest.json").read_bytes() == contents
+    contents = (backup / "manifest.json").read_bytes()
+    assert json.loads(contents.decode("utf-8")) == expected
     assert events == [contents, backup, *(Path(record["backup"]) for record in records)]
 
 

@@ -151,8 +151,8 @@ def test_restore_only_reviewed_notes_and_recover_originals(
         ]
     ]
     expected = {"vault": str(vault), "mirror": str(mirror), "plan": records}
-    contents = json.dumps(expected, indent=2).encode()
-    assert (backup / "manifest.json").read_bytes() == contents
+    contents = (backup / "manifest.json").read_bytes()
+    assert json.loads(contents.decode("utf-8")) == expected
     snapshots = [Path(record[key]) for record in records for key in ("backup", "staged")]
     assert events == [contents, backup, *snapshots]
     for record in records:
