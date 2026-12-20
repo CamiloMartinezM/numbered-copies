@@ -291,6 +291,8 @@ Rules 4 and 5 count Unicode code points in UTF-8 text up to 64 MiB. A NUL byte o
 
 Rule 8 compares nonblank lines exactly, including repeated lines. An edited line counts as missing, a moved line is preserved, and two occurrences reduced to one count as one loss. If either file in a comparison with `(max)` is binary or exceeds 64 MiB, rule 8 warns when their SHA-256 hashes differ, even at the same size. Identical bytes add no warning. Rule 8 skips empty files. An empty kept copy still fails rule 9.
 
+`check --diff` shows up to 40 lines per comparison. When an added or removed line contains a tab, the preview puts `[escaped]` before the `+` or `-` sign. On those lines, `\t` means a tab and `\\` means one backslash. For example, `[escaped] -\tChecklist` shows a tab before `Checklist`, while `-\tChecklist` shows a literal backslash and the letter `t`.
+
 A copy whose size or modification time differs from the scan's, or that changes while it is read (a sync client still downloading, an editor saving), *changed during the check*: rule 9 names it, rules 3 to 8 show n/a for that group, and the group cannot be accepted. Run `check` again once the files are stable.
 
 A folder counts as numbered if its whole name ends in ` (N)` for a positive number with no leading zeros, even after dots, as in `1. Projects (1)` or `D.v1 (1)`. It also counts if the file parser recognizes a numbered copy, as in `Report (1).pdf` or `archive (1).tar.gz`. Names like `v1.2` and `Report (final)` do not count.

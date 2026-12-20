@@ -2545,26 +2545,59 @@ def test_check_json_report_has_a_rule_10_result_for_groups_in_numbered_folders(
     assert next(r for r in report["rules"] if r["rule"] == 10)["counts"] == {"yellow": 2}
 
 
-def test_diff_keeps_latex_backslashes(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """`--diff` prints lines literally, including LaTeX line breaks ending in two backslashes."""
-    _ladder(root, "m.md", ["x\ny \\\\\n", "x\nz \\\\\n"])
+def test_diff_distinguishes_a_tab_from_seven_spaces(
+    root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
+) -> None:
+    """Rich would expand the tab after the minus sign to the same seven spaces."""
+    _ladder(root, "note.md", ["\tChecklist\n", "       Checklist\n"])
+
+    assert _run("check", root, "--diff") == 1
+
+    output = capsys.readouterr().out
+    assert "8: 1 line of other copies not in (1) (plain: 1)" in output
+    lines = output.splitlines()
+    assert r"[escaped] -\tChecklist" in lines
+    assert "+       Checklist" in lines
+    assert r"[escaped] lines use \t for a tab and \\ for a backslash." in lines
+
+
+def test_diff_distinguishes_literal_escapes_from_tabs(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A literal tab spelling stays distinct even within a line containing real tabs."""
+    plain = r"\t[red] \\" + "\n"
+    kept = "\t" + r"[red] \\" + "\n\t\t" + r"\t[escaped]" + "\t\n"
+    _ladder(root, "note.md", [plain, kept])
+
+    assert _run("check", root, "--diff") == 1
+
+    lines = capsys.readouterr().out.splitlines()
+    assert r"-\t[red] \\" in lines
+    assert r"[escaped] +\t[red] \\\\" in lines
+    assert r"[escaped] +\t\t\\t[escaped]\t" in lines
+
+
+def test_diff_keeps_ordinary_lines_literal(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Keep spaces, brackets, literal escapes and LaTeX line breaks with no escape hint."""
+    _ladder(root, "m.md", [r"  [red] \text \\", r"   [blue] \t  \\"])
 
     _run("check", root, "--diff")
 
     lines = capsys.readouterr().out.splitlines()
-    assert "-y \\\\" in lines
-    assert "+z \\\\" in lines
+    assert r"-  [red] \text \\" in lines
+    assert r"+   [blue] \t  \\" in lines
+    assert not any("[escaped]" in line for line in lines)
 
 
 def test_diff_previews_use_checked_text_and_limit_each_older_copy(
     root: Path, capsys: pytest.CaptureFixture[str], wide_console: None
 ) -> None:
     """The four diffs have 40, 41, zero and 1,004 lines, including the headers."""
-    old = [f"old {n}\r\n".encode() for n in range(37)]
-    (root / "note.md").write_bytes(b"".join(old[:36]))
-    (root / "note (1).md").write_bytes(b"".join(old))
+    old = b"".join(f"old {n}\r\n".encode() for n in range(36))
+    (root / "note.md").write_bytes(old)
+    (root / "note (1).md").write_bytes(old + b"\tvisible\r\n")
     (root / "note (2).md").write_bytes(b"kept\n")
-    (root / "note (3).md").write_bytes(b"other\n" * 1000)
+    (root / "note (3).md").write_bytes(b"other\n" * 37 + b"\tomitted\n" * 963)
     (root / "note (4).md").write_bytes(b"kept")
     (report,) = check_folder(scan_folder(root), diff=True).groups
     root.rename(root.with_name("moved"))
@@ -2581,8 +2614,10 @@ def test_diff_previews_use_checked_text_and_limit_each_older_copy(
         "--- (1)",
         "+++ (4)",
         "@@ -1,37 +1 @@",
-        *(f"-old {n}" for n in range(37)),
+        *(f"-old {n}" for n in range(36)),
+        r"[escaped] -\tvisible",
         "... 1 more diff lines",
+        r"[escaped] lines use \t for a tab and \\ for a backslash.",
         "--- (3)",
         "+++ (4)",
         "@@ -1,1000 +1 @@",

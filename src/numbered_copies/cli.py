@@ -1346,8 +1346,8 @@ def _group_table(title: str, reports: list[GroupReport], root: Path) -> Table:
 def _print_diffs(report: GroupReport, root: Path) -> None:
     """Print a unified diff from each other copy to the kept copy, for text groups.
 
-    Lines are printed as plain text, never parsed as markup, so backslashes and brackets
-    (LaTeX line breaks, Markdown links) show exactly as they are in the files.
+    Rich expands tabs to spaces, so escape tabs and backslashes on changed lines with tabs.
+    Put the label before the diff sign so file content cannot imitate it.
 
     Args:
         report: The group report.
@@ -1373,12 +1373,22 @@ def _print_diffs(report: GroupReport, root: Path) -> None:
             lineterm="",
             n=1,
         )
+        showed_tabs = False
         for line in islice(lines, _DIFF_LINES):
             style = {"+": "green", "-": "red", "@": "cyan"}.get(line[:1], "")
-            _console.print(Text(line, style=style))
+            if "\t" in line and line.startswith(("+", "-")):
+                display = "[escaped] " + line.replace("\\", r"\\").replace("\t", r"\t")
+                showed_tabs = True
+            else:
+                display = line
+            _console.print(Text(display, style=style))
         omitted = sum(1 for _ in lines)
         if omitted:
             _console.print(f"[dim]... {omitted} more diff lines[/]")
+        if showed_tabs:
+            _console.print(
+                Text(r"[escaped] lines use \t for a tab and \\ for a backslash.", style="dim")
+            )
 
 
 def _plan_summary(planned: list[PlannedGroup]) -> str:
