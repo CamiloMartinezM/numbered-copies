@@ -54,6 +54,16 @@ def text_ladder(folder: Path, name: str, contents: list[str]) -> list[Path]:
     return paths
 
 
+def capitalized_root_and_backup(root: Path, kind: str) -> tuple[Path, Path]:
+    """Use the capitalized root itself, an empty child or a missing child as the backup."""
+    alternate = root.with_name(root.name.capitalize())
+    alternate.mkdir(exist_ok=True)  # Only a case-sensitive folder needs a new sibling.
+    backup = alternate if kind == "root" else alternate / "backup"
+    if kind == "empty":
+        backup.mkdir()
+    return alternate, backup
+
+
 def before_first_call(
     monkeypatch: pytest.MonkeyPatch, owner: object, name: str, action: Callable[[], object]
 ) -> None:
