@@ -1,4 +1,4 @@
-"""Exercise review-trash through the public command on disposable local notes."""
+"""Exercise review-trash with synthetic exports and disposable local notes."""
 
 import hashlib
 import io
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from numbered_copies import cleanup
+from numbered_copies import cleanup, trash_exports
 from tests import manifests
 from tests.helpers import before_first_call, deny_path, make_folder_link, run_cli
 
@@ -269,6 +269,84 @@ def test_malformed_dry_entry_still_blocks_review(
     plans = _plans(backup.parent, _plan(_LOCAL), dry)
     args = ("--sync-plans", plans, "--quarantine", f"mirror/{_NOTE}", "--sha256", _DIGEST)
     assert _apply(trees, *args) == 2
+    assert _contents(vault, mirror) == before
+    assert not backup.exists()
+
+
+@pytest.mark.parametrize("decision", [_LOCAL, _REMOTE, *_FILE_PULLS])
+@pytest.mark.parametrize("trigger", ["manual", "dry"])
+@pytest.mark.parametrize(
+    "change", [{"change": True}, {"change": False}, {}], ids=["true", "false", "absent"]
+)
+def test_file_decisions_on_folder_keys_are_invalid(
+    decision: str, trigger: str, change: dict[str, bool]
+) -> None:
+    """A trailing slash contradicts a file decision regardless of the change flag."""
+    plan = _plan(_LOCAL, trigger=trigger)
+    key = f"{_NOTE}/"
+    plan[key] = {"key": key, "decision": decision, **change}
+    with pytest.raises(ValueError, match="folder key"):
+        trash_exports.sync_plans(_export(plan))
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        None,
+        {"key": "notes/", "decision": "folder_to_skip"},
+        {"key": "Notes/"},
+        {"key": "Notes/", "decision": ""},
+        {"key": "Notes/", "decision": True},
+    ],
+)
+def test_folder_entries_need_a_matching_key_and_decision(entry: object) -> None:
+    """Even ignored folders must be well-formed entries in a dry plan."""
+    plan = _plan(_PULL, trigger="dry")
+    plan["Notes/"] = entry
+    with pytest.raises(ValueError, match="Invalid sync plan"):
+        trash_exports.sync_plans(_export(plan))
+
+
+@pytest.mark.parametrize("trigger", ["manual", "dry"])
+def test_folder_actions_and_unknown_decisions_are_ignored(trigger: str) -> None:
+    """Folder changes, skips and the no-op without change supply no file evidence."""
+    plan = _plan("unknown", path="Other/", trigger=trigger)
+    for key, decision, change in (
+        ("New/", "folder_to_be_created", True),
+        ("Old/", "folder_to_be_deleted_on_local", True),
+        ("Skipped/", "folder_to_skip", False),
+    ):
+        plan[key] = {"key": key, "decision": decision, "change": change}
+    assert trash_exports.sync_plans(_export(plan)) == []
+
+
+@pytest.mark.parametrize(
+    ("deletion", "option", "name"),
+    [(_LOCAL, "--quarantine", f"mirror/{_NOTE}"), (_REMOTE, "--restore", _NOTE)],
+)
+@pytest.mark.parametrize(("decision", "trigger"), [(_PULL, "manual"), (_LOCAL, "dry")])
+def test_file_decision_on_folder_key_blocks_recovery_before_confirmation(
+    trees: tuple[Path, Path, Path],
+    deletion: str,
+    option: str,
+    name: str,
+    decision: str,
+    trigger: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An inconsistent proposal invalidates the whole export for either action."""
+    vault, mirror, backup = trees
+    _write(mirror / _NOTE)
+    _write(vault / ".trash" / _NOTE)
+    before = _contents(vault, mirror)
+    invalid = _plan(decision, path=f"{_NOTE}/", trigger=trigger)
+    plans = _plans(backup.parent, _plan(deletion), invalid)
+    args = ("--sync-plans", plans, option, name, "--sha256", _DIGEST)
+    assert _run(trees, *args, "--apply", "--backup-dir", backup) == 2
+    out = capsys.readouterr().out
+    assert "folder key" in out
+    assert f"{_NOTE}/" in out
+    assert "Apply this one decision?" not in out
     assert _contents(vault, mirror) == before
     assert not backup.exists()
 
@@ -875,12 +953,15 @@ def _plan(
     }
 
 
+def _export(*plans: dict[str, object]) -> str:
+    """Build the fenced Markdown produced by Export Sync Plans."""
+    return "Sync plans found:\n\n" + "".join(f"```json\n{json.dumps(p)}\n```\n\n" for p in plans)
+
+
 def _plans(root: Path, *plans: dict[str, object]) -> Path:
-    """Write the fenced Markdown produced by Export Sync Plans."""
+    """Write a synthetic export for the command."""
     path = root / "plans.md"
-    path.write_text(
-        "Sync plans found:\n\n" + "".join(f"```json\n{json.dumps(p)}\n```\n\n" for p in plans)
-    )
+    path.write_text(_export(*plans))
     return path
 
 

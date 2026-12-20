@@ -22,6 +22,8 @@
 
 - `review-trash` now lists dry deletions and pulls in excluded folders and dry attachment proposals as ignored. Unusual names in those plans no longer block quarantine or restore. Malformed exports and unsafe non-dry proposals still stop review (#158).
 
+- `review-trash` now refuses sync plan exports that pair a recognized file deletion or pull with a folder key ending in `/`, even in dry runs. Folder entries also need a nonempty string decision (#185).
+
 - `review-trash VAULT MIRROR` reports possible returns, losses and uncertain or conflicting evidence from local Markdown notes, vault trash and optional Remotely Save and Drive exports. Preview one reviewed file by exact path and SHA-256. With `--apply` and an external backup, quarantine a possible return or restore a missing note from local trash or a verified download (#58).
 - `review-trash` now recognizes all four Remotely Save file pulls. A planned pull and a planned removal at the same time for the same path block quarantine and restore. Dry pulls at that path remain visible and do not count as conflicts (#108).
 

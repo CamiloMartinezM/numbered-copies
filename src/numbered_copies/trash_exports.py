@@ -97,13 +97,13 @@ def sync_plans(text: str) -> list[Plan]:
         for path, entry in data.items():
             if not isinstance(entry, dict) or entry.get("key") != path:
                 raise ValueError(f"Invalid sync plan entry: {path!r}")
-            if path.endswith("/"):
-                continue
             decision = entry.get("decision")
             if not isinstance(decision, str) or not decision:
                 raise ValueError(f"Invalid sync plan decision: {path!r}")
             if decision not in _DECISIONS:
                 continue
+            if path.endswith("/"):
+                raise ValueError(f"File decision on a sync plan folder key: {path!r}")
             if trigger != "dry":
                 check_name(path.split("/")[-1])
                 if not path.casefold().endswith(".md"):
