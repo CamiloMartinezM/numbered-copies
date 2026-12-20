@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 __all__ = [
     "FileState",
     "check_folders",
+    "digest_matches",
     "fsync_folder",
     "hash_stream",
     "open_regular_file",
@@ -178,6 +179,29 @@ def hash_stream(handle: BinaryIO) -> str:
     while chunk := handle.read(_HASH_CHUNK):
         digest.update(chunk)
     return digest.hexdigest()
+
+
+def digest_matches(path: Path, size: int, sha256: str | None) -> bool:
+    """Verify the reviewed bytes and probe one byte beyond them for growth.
+
+    Args:
+        path: Saved file to check.
+        size: Reviewed length in bytes.
+        sha256: Expected digest.
+
+    Returns:
+        True only if both the length and the full digest match.
+
+    Raises:
+        OSError: If the regular file cannot be opened or read.
+    """
+    digest = hashlib.sha256()
+    remaining = size
+    with open_regular_file(path) as handle:
+        while remaining > 0 and (chunk := handle.read(min(remaining, _HASH_CHUNK))):
+            digest.update(chunk)
+            remaining -= len(chunk)
+        return remaining == 0 and not handle.read(1) and digest.hexdigest() == sha256
 
 
 def write_new_file(path: Path, contents: bytes) -> None:

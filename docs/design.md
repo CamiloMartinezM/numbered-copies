@@ -129,6 +129,8 @@ The command refuses an incomplete scan or a selection outside the eligible possi
 
 Recovery uses the same exclusive snapshot and no-replace operations as cleanup. The mirror can be on another filesystem because the kept bytes are staged in the backup folder on the vault's filesystem. A flushed manifest describes all planned paths and both hashes before any note moves. After preparing every snapshot and staged file, the command repeats the comparison and checks the requested paths against the reviewed plan. It rechecks each mirror group on both sides of moving the vault original, verifies the moved original and staged file, then installs and verifies the staged bytes. Preserving the original separately from the snapshot protects late writes through open handles.
 
+Each snapshot is checked against the reviewed vault note's size and each staged replacement against the kept copy's size. The verifier hashes that many bytes in chunks and probes for one extra byte. Early EOF, an extra byte or a different SHA-256 stops the restore. This limit applies to each check after copying, before the first move and before moving each note. The staged file gets one final check before installation. Copying from the source still runs to EOF. The manifest check reads at most the serialized plan's length plus one byte.
+
 Each rename is atomic. The pair leaves a gap in which another program can take the vault name. Failures stop the batch and leave the recovery files for inspection. Automatic rollback could overwrite a concurrent edit. The command assumes stable folder trees and paused writers, with no locks or control over sync clients.
 
 ## Local trash review
