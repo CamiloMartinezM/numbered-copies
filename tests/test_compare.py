@@ -734,7 +734,18 @@ def test_damaged_second_restore_file_stops_before_any_move(
     damage: bytes,
     seconds: int,
 ) -> None:
-    """Damage the last selection after copying, preserving its size and timestamp."""
+    """Detect damage to the second note after staging and before the first move.
+
+    The damaged file must remain available for inspection. Both live trees must
+    retain their original bytes and no vault note may reach `originals/`.
+
+    Args:
+        trees: Vault, mirror and proposed backup folder.
+        monkeypatch: Alter the selected file just after verifying the last replacement.
+        folder: `files` for the vault snapshot or `staged` for the replacement.
+        damage: Different bytes of the same length as the selected file.
+        seconds: Offset from the test epoch that preserves its modification time.
+    """
     vault, mirror, backup = trees
     _write(vault / "next.md", b"old", 0)
     _group(mirror, "next.md")
@@ -745,7 +756,20 @@ def test_damaged_second_restore_file_stops_before_any_move(
     def damage_after_staging(
         source: Path, dest: Path, sha256: str | None, *, expected_size: int
     ) -> bool:
-        """Corrupt one saved file after the last replacement passed verification."""
+        """Return the real verification result even when the saved bytes change afterward.
+
+        Args:
+            source: Vault note or kept mirror copy.
+            dest: Snapshot or staging path. Staging the second note triggers the edit.
+            sha256: Expected digest of the saved bytes.
+            expected_size: Reviewed byte count for the verification read.
+
+        Returns:
+            Whether the copy passed verification before the edit.
+
+        Raises:
+            OSError: If copying, verifying or editing the file fails.
+        """
         verified = real_copy(source, dest, sha256, expected_size=expected_size)
         if dest == backup / "staged" / "next.md":
             _write(target, damage, seconds)
@@ -765,7 +789,19 @@ def test_damage_after_first_install_stops_before_moving_second_note(
     capsys: pytest.CaptureFixture[str],
     folder: str,
 ) -> None:
-    """Recheck the second live note and both saved versions after the first install."""
+    """Stop before moving the second note if its live or saved bytes change.
+
+    The first replacement stays live and only its original moves to `originals/`.
+    A late vault edit must survive alongside the intact snapshot and staged
+    replacement. The mirror stays unchanged in every case.
+
+    Args:
+        trees: Vault, mirror and proposed backup folder.
+        monkeypatch: Alter the second note just after installing the first.
+        capsys: Capture the warning to keep sync paused and the recovery paths.
+        folder: Edit the live note (`vault`), its snapshot (`files`) or its
+            replacement (`staged`). A live edit preserves size and modification time.
+    """
     vault, mirror, backup = trees
     _write(vault / "next.md", b"old", 0)
     _group(mirror, "next.md")

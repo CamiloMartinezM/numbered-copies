@@ -256,7 +256,18 @@ def test_merge_leaves_existing_groups_in_unchanged_listings(
     match: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An empty match or a move inside an existing child leaves the same conflicts."""
+    """Allow existing conflicts when the immediate names in `Archive` stay the same.
+
+    Preview must warn without changing either tree. Applying the merge must
+    back up both trees, remove the source and leave the conflicting files in place.
+
+    Args:
+        trees: Numbered source folder, plain sibling and proposed backup folder.
+        names: Destination files that create duplicate copy numbers or nested groups.
+        match: The source has no `Archive`, an empty one or a file under an
+            existing child of the destination's `Archive`.
+        capsys: Capture the preview warning about remaining conflicts.
+    """
     source, destination, backup = trees
     archive = destination / "Archive"
     (archive / "child").mkdir(parents=True)
@@ -288,7 +299,17 @@ def test_merge_leaves_existing_groups_in_unchanged_listings(
 def test_refuse_group_conflicts_in_new_or_changed_listings(
     trees: tuple[Path, Path, Path], names: tuple[str, ...], arrival: str
 ) -> None:
-    """Even an unrelated addition requires checking the whole immediate listing."""
+    """Refuse conflicts anywhere in a new or changed `Archive` listing.
+
+    Preview and apply must both refuse the merge, leaving both siblings intact
+    and the backup folder absent.
+
+    Args:
+        trees: Numbered source folder, plain sibling and proposed backup folder.
+        names: Files that create duplicate copy numbers or nested groups.
+        arrival: Add an unrelated file or empty folder beside the conflicting
+            files, or bring in the entire conflicting `Archive` as a new tree.
+    """
     source, destination, backup = trees
     incoming = source / "Archive"
     incoming.mkdir()

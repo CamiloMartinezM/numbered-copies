@@ -476,7 +476,17 @@ def test_rule_5_names_skipped_files_even_when_text_and_binary_differ(
 
 @pytest.mark.parametrize("entry", ["symlink", "directory after scan"])
 def test_non_regular_copy_cannot_be_accepted(tmp_path: Path, entry: str) -> None:
-    """A review or a trusted match cannot authorize a non-regular group entry."""
+    """Keep rule 9 red when the reviewed kept copy is no longer a regular file.
+
+    The copy supplies no digest or text. Neither review nor trusted evidence
+    can authorize cleanup. Re-evaluation must preserve the flagged result and
+    an explicit `keep-all` decision must fail.
+
+    Args:
+        tmp_path: Parent of the scanned folder, trusted tree and symlink target.
+        entry: Replace the kept copy with a symlink before scanning or with a
+            directory between scanning and checking.
+    """
     root = tmp_path / "scanned"
     reviewed = _reviewed_fingerprint(root)
     kept = root / "x (1).md"
@@ -515,7 +525,17 @@ def test_non_regular_copy_cannot_be_accepted(tmp_path: Path, entry: str) -> None
 def test_replacement_during_open_cannot_supply_approval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
 ) -> None:
-    """A different file with the same bytes, size and time is still a replacement."""
+    """Reject a replacement plain file with the same bytes and modification time.
+
+    Rule 9 must turn red. The check must withhold the digest and approval,
+    leaving the group out of the cleanup plan.
+
+    Args:
+        tmp_path: Parent of the scanned folder, replacement and saved original.
+        monkeypatch: Swap the file during the read of the reviewed group.
+        when: Replace the name just before opening it or after opening it but
+            before checking the descriptor.
+    """
     root = tmp_path / "scanned"
     reviewed = _reviewed_fingerprint(root)
     plain = root / "x.md"

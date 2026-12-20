@@ -19,12 +19,18 @@ def check_failure(
     failure: str,
     apply: Callable[[], int],
 ) -> None:
-    """Interrupt the initial recovery record after preflight and check both live trees.
+    """Fail the initial manifest write after preflight and before any snapshots.
+
+    The command must exit with code 3 and leave both trees unchanged. The manifest
+    must be the only backup entry, with the other writer's bytes intact if it won
+    the race to create the file.
 
     Args:
         trees: The two disposable trees and the proposed backup folder.
         monkeypatch: Fixture for injecting the failure.
-        failure: Which step of the manifest write to interrupt.
+        failure: Let another writer create the manifest first (`occupied`) or
+            raise OSError on the first `write`, `flush`, file `fsync` or
+            parent folder sync (`folder`).
         apply: Run the confirmed command and return its exit code.
     """
     first, second, backup = trees
@@ -45,7 +51,21 @@ def check_failure(
         raise OSError(f"manifest {failure} failed")
 
     def open_file(path: Path, *args: Any, **kwargs: Any) -> Any:
-        """Race the real open or fail an operation on the newly created file."""
+        """Intercept only the manifest open, leaving other files alone.
+
+        Args:
+            path: File the command is opening.
+            *args: Positional arguments to the real `Path.open`, including the mode.
+            **kwargs: Keyword arguments passed through to `Path.open`.
+
+        Returns:
+            The real handle. For `write` or `flush`, the first call to that method
+            on the manifest raises OSError.
+
+        Raises:
+            FileExistsError: For `occupied`, a competing writer creates the manifest
+                just before the command opens it exclusively.
+        """
         if path != manifest:
             return real_open(path, *args, **kwargs)
         if failure == "occupied":

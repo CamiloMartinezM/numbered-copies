@@ -1006,7 +1006,14 @@ def test_check_names_every_unusable_output_path(
 def test_check_refreshes_empty_files_and_its_own_reports(
     root: Path, tmp_path: Path, *, older_format: bool
 ) -> None:
-    """Empty files and earlier reports, including those before lone_files, can be reused."""
+    """Refresh both reports when a flagged group appears between checks.
+
+    Args:
+        root: Scanned folder.
+        tmp_path: Parent of the initially empty JSON and flagged reports.
+        older_format: Simulate an early JSON report by changing the version,
+            rule title and explanation and removing fields added later.
+    """
     report = tmp_path / "report.json"
     flagged = tmp_path / "flagged.txt"
     report.touch()
@@ -1147,7 +1154,16 @@ def test_check_refuses_json_with_invalid_report_fields(
     field: str,
     value: object,
 ) -> None:
-    """One malformed field anywhere in a real report must stop both outputs before scanning."""
+    """Refuse a malformed report before scanning or writing either output.
+
+    Args:
+        root: Folder with two groups used to generate a valid report.
+        tmp_path: Parent of the JSON file to preserve and the proposed flagged report.
+        monkeypatch: Record any attempt to scan again after altering the report.
+        record: The report itself or the last entry in the selected list of records.
+        field: Key to change in that record.
+        value: Invalid replacement, or `sentinel.missing` to remove the key.
+    """
     for name in ("a.md", "b.md"):
         _ladder(root, name, ["a\n", "a\nb\n"])
     path = tmp_path / "report.json"
@@ -1755,7 +1771,20 @@ def test_bad_keep_all_refuses_whole_selection(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No other group, automatic match or cleanup option can bypass a bad decision."""
+    """Refuse a bad `keep-all` decision before trusted matching in both `check` and `clean`.
+
+    Even with flagged groups skipped and warned groups included, all numbered
+    copies must stay in place and no backup folder may be created.
+
+    Args:
+        root: Folder with a potential trusted match, a clear group and the reviewed group.
+        tmp_path: Parent of the review file, trusted tree and proposed backup.
+        problem: Duplicate or conflicting decisions, a missing group, a rule 9
+            failure or a line separator in the name. The `now clear` and `trusted`
+            cases change the reviewed bytes to clear the group or match a trusted file.
+        capsys: Capture the `keep-all` diagnostic.
+        monkeypatch: Record any attempt to match a group against the trusted tree.
+    """
     review, trusted, backup = tmp_path / "review", tmp_path / "trusted", tmp_path / "bk"
     # Even an earlier group with qualifying evidence must wait for all keep-all decisions.
     _ladder(root, "a.md", ["longer", "new"])
