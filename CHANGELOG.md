@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The README demo now shows a dry run and confirmation before cleanup. Its animated WebP uses 60 fps transitions and a smaller download (#242).
+
 - `clean --apply` now reads back each flushed manifest before publishing it. If the bytes differ, cleanup stops and leaves the empty claim or last valid manifest in place (#236).
 
 - `clean --apply` spends less time matching copy names in folders with many unrelated files. It still lists the folder again after each change (#196).

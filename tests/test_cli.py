@@ -10,12 +10,14 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Sequence
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, sentinel
 
 import pytest
 from cyclopts import CycloptsError
+from PIL import Image, ImageStat
 from rich.console import Console, ConsoleDimensions
 from rich.prompt import Confirm
 
@@ -24,7 +26,7 @@ from numbered_copies.cli import app
 from numbered_copies.compare import compare_folders
 from numbered_copies.copies import ScanResult, scan_folder
 from numbered_copies.rules import check_folder, fingerprint, format_time
-from scripts import make_demo_gif as demo
+from scripts import make_demo as demo
 from tests.helpers import (
     T0,
     before_first_call,
@@ -3537,7 +3539,14 @@ def test_clean_help_names_the_default_backup_folder(
 def test_demo_commands_in_temporary_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, linked: bool, spaces: str
 ) -> None:
-    """The demo checks and cleans its notes with unwrapped and wrapped temporary paths."""
+    """Preview and confirm only the clear group, hiding the real temporary paths.
+
+    Args:
+        tmp_path: Disposable parent of the demo workspace.
+        monkeypatch: Overrides the temporary root and terminal width.
+        linked: Reach the workspace through a folder link.
+        spaces: Whitespace at the wrap boundary, or empty for an unwrapped path.
+    """
     monkeypatch.setattr(demo, "COLUMNS", 80 if spaces else 400)
     # A full line of x's makes Rich drop the following spaces in both path reports.
     prefix = f"temp {'x' * demo.COLUMNS}{spaces}" if spaces else "temporary  "
@@ -3548,16 +3557,42 @@ def test_demo_commands_in_temporary_folder(
         temporary = tmp_path / "link"
     monkeypatch.setattr(tempfile, "tempdir", str(temporary))
 
-    before, check, clean, after = demo.run_demo()
+    before, check, preview, clean, after = demo.run_demo()
 
-    for output in (check, clean):
+    for output in (check, preview, clean):
         assert f"\x1b[1mFolder:\x1b[0m {demo.SHOWN_FOLDER}" in output.splitlines()
         assert "demo-root" not in output
     assert "thesis.tex" in check
+    assert "budget.xlsx" in check
+    assert "Dry run:" in preview
+    assert "meeting-notes.md" in preview
+    assert "Proceed?" not in preview
+    assert f"Backup folder: {demo.SHOWN_BACKUPS}" in clean.splitlines()
+    assert clean.index("Proceed?") < clean.index("1 group cleaned")
     assert f"Backups, originals and records: {demo.SHOWN_BACKUPS}" in clean.splitlines()
-    assert "meeting-notes (3).md" in {name for name, *_ in before}
-    assert "meeting-notes (3).md" not in {name for name, *_ in after}
+    original = {name: (size, modified) for name, size, modified in before}
+    original["meeting-notes.md"] = original.pop("meeting-notes (3).md")
+    del original["meeting-notes (1).md"], original["meeting-notes (2).md"]
+    assert {name: (size, modified) for name, size, modified in after} == original
     assert not any(temporary.iterdir())
+
+
+def test_demo_transitions_are_smooth_in_both_directions_across_the_loop() -> None:
+    """Two solid views each hold once, with a 60 fps reveal between them and back."""
+    size = (demo.WIDTH * demo.SCALE, demo.HEIGHT * demo.SCALE)
+    dark = demo.Shot(Image.new("RGB", size, "black"), demo.WHOLE_VIEW, 1500)
+    light = demo.Shot(Image.new("RGB", size, "white"), demo.WHOLE_VIEW, 2000)
+    frames = demo.render(iter([dark, light]))
+    samples = [(ImageStat.Stat(frame).mean[0], delay) for frame, delay in frames]
+    assert [delay for _, delay in samples if delay > 17] == [1500, 2000]
+    turn = samples.index((255, 2000))
+    for motion in (samples[1:turn], samples[turn + 1 :]):
+        assert all(delay in {16, 17} for _, delay in motion)
+        assert 350 <= sum(delay for _, delay in motion) <= 400
+    brightness = [value for value, _ in samples]
+    assert brightness[0] == 0
+    assert all(a < b for a, b in pairwise(brightness[: turn + 1]))
+    assert all(a > b for a, b in pairwise(brightness[turn:]))
 
 
 def test_demo_rejects_a_different_unwrapped_path(
