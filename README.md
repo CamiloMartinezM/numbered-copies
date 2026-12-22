@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/demo.gif" alt="The check flags a shorter thesis revision and warns about two differing budget spreadsheets. Cleanup backs up the meeting notes and keeps copy 3 under the plain name. The thesis and budget stay untouched for review.">
+  <img src="docs/demo.webp" alt="The check flags a shorter thesis revision and warns about differing spreadsheets. A dry run selects only the meeting notes. After confirmation, cleanup backs up all four versions and keeps copy 3 under the plain name. The thesis and budget stay untouched.">
 </p>
 
 Sync clients sometimes leave several versions of one file side by side: `notes.md`, `notes (1).md`, `notes (2).md`. The highest number is usually the latest version, but not always: in the animation above, `thesis (2).tex` is the newest copy and still smaller than `thesis (1).tex`. `numbered-copies` finds these groups in any folder (a synced drive, a notes folder, a downloads folder), checks each one against ten rules, and keeps the highest-numbered copy under the plain name only where the check finds nothing wrong, after backing up every copy.
@@ -463,6 +463,6 @@ git config core.hooksPath .githooks   # once per clone: lint and type gate on co
 
 GitHub Actions runs the same checks on every pull request and every push to `main`, with the tests on Linux, macOS and Windows under Python 3.12, 3.13 and 3.14, and keeps the test and coverage badges above up to date. The test badge counts successful test runs across the matrix, excluding skips. A failure in any job turns it red.
 
-After changing what `check` or `clean` prints, redraw the animation at the top with `uv run python scripts/make_demo_gif.py`. The generator resolves its own temporary folder before running both commands there. It shows `~/Sync/Notes` and a sample backup path even when the real paths wrap across lines. The CLI still refuses paths through symlinks or Windows junctions.
+After changing what `check` or `clean` prints, run `uv run python scripts/make_demo.py` and inspect the animated WebP at the top of this page. The generator resolves its own temporary folder and runs a check, a dry run and a confirmed cleanup there. It shows excerpts of the output with `~/Notes` and a sample backup path in place of the temporary paths, even when they wrap across lines. The CLI still refuses paths through symlinks or Windows junctions.
 
 `docs/design.md` explains why the tool works the way it does; `AGENTS.md` and `CODING_STANDARDS.md` hold the working rules for contributors and coding agents.

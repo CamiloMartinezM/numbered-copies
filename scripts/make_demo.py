@@ -1,15 +1,14 @@
-"""Draw ``docs/demo.gif``, the animation at the top of README.md.
+"""Draw ``docs/demo.webp``, the animation at the top of README.md.
 
-The animation shows a synced folder with numbered copies, then ``check`` and ``clean`` on it.
-The terminal output is real: the script builds the folder in a temporary folder, runs the
-command line on it, and draws what it printed, with the temporary folder shown as
-``~/Sync/Notes`` and the backup folder as a default one.
+The script runs ``check``, a dry run and a confirmed cleanup in a temporary folder. It
+draws excerpts of the real output with the folder shown as ``~/Notes`` and the backup
+folder as a default one.
 
 Run it from the repository root after a change to what ``check`` or ``clean`` print::
 
-    uv run python scripts/make_demo_gif.py
+    uv run python scripts/make_demo.py
 
-Fonts are looked up where Windows, Linux and macOS keep them. The GIF in the repository was
+Fonts are looked up where Windows, Linux and macOS keep them. The animation in the repository was
 drawn on Windows, with Consolas and Segoe UI.
 """
 
@@ -30,18 +29,19 @@ from rich.console import Console
 from rich.terminal_theme import TerminalTheme
 from rich.text import Text
 
-OUTPUT = Path("docs/demo.gif")
-WIDTH, HEIGHT = 960, 600  # size of the GIF in pixels
+OUTPUT = Path("docs/demo.webp")
+WIDTH, HEIGHT = 960, 600
 SCALE = 3  # scenes are drawn this many times larger, so zoomed-in frames stay sharp
 CAPTION_SPACE = 96  # pixels at the bottom of a frame that a caption may cover
-MOVE_FRAME_MS = 60  # one frame of a camera move or a fade
+FPS = 60
+TRANSITION_FRAMES = 24
 TYPE_FRAME_MS = 30  # one typed character
 COLUMNS = 96  # terminal width the commands print for
-PALETTE_COLORS = 128  # colors of the GIF; fewer make a smaller file and coarser text
-SHOWN_FOLDER = "~/Sync/Notes"
+SHOWN_FOLDER = "~/Notes"
 SHOWN_BACKUPS = "~/numbered-copies-backups/Notes-20261210-091500"
 CHECK_COMMAND = f"numbered-copies check {SHOWN_FOLDER}"
-CLEAN_COMMAND = f"numbered-copies clean {SHOWN_FOLDER} --skip-flagged --apply --yes"
+CLEAN_COMMAND = f"numbered-copies clean {SHOWN_FOLDER} --skip-flagged"
+APPLY_COMMAND = f"{CLEAN_COMMAND} --apply"
 # Rich colors a Windows console through the console API, which a pipe does not have, so the
 # command line runs with Rich's legacy-Windows detection off and writes ANSI colors instead.
 CLI_BOOTSTRAP = (
@@ -153,7 +153,7 @@ TERMINAL_BAR = 34
 TERMINAL_PAD = 16
 MONO_SIZE = 16
 # The view of a whole file list scene, and of the top of a terminal scene.
-WHOLE_VIEW = TOP_VIEW = (0.0, 0.0, float(WIDTH), float(HEIGHT))
+WHOLE_VIEW = (0.0, 0.0, float(WIDTH), float(HEIGHT))
 
 type Box = tuple[float, float, float, float]  # left, top, right, bottom in scene coordinates
 type Span = tuple[str, tuple[int, int, int], bool]  # text, color, bold
@@ -176,15 +176,13 @@ class Mark:
 class Shot:
     """One step of the animation: a scene, the part of it to show, and what to say about it.
 
-    The frames get from the previous shot's view to this one in ``move_ms``, by moving the
-    camera or, with ``fade``, by fading, and then stay on this view for ``hold_ms``.
+    Each view holds for ``hold_ms`` after the transition. Keystrokes appear immediately.
     """
 
     scene: Image.Image
     view: Box
     hold_ms: int
-    move_ms: int = 0
-    fade: bool = False
+    transition: bool = True
     marks: tuple[Mark, ...] = ()
     caption: str = ""
 
@@ -246,20 +244,21 @@ def build_folder(folder: Path) -> None:
         os.utime(path, ns=(moment, moment))
 
 
-def run_command(folder: Path, *arguments: str | Path) -> str:
+def run_command(folder: Path, *arguments: str | Path, reply: str = "") -> str:
     """Run the command line on the demo folder and return what it printed, paths replaced.
 
     Args:
         folder: The demo folder.
         *arguments: The command and its options; the folder is added after the command.
+        reply: Input to the cleanup prompt in the disposable folder.
 
     Returns:
-        str: The output with ANSI colors, the folder as ``~/Sync/Notes``, and the backup
+        str: The output with ANSI colors, the folder as ``~/Notes``, and the backup
         folder ``backups`` next to it as a default one.
 
     Raises:
         RuntimeError: If the demo's check does not flag the thesis, cleanup fails,
-            or the output does not show the folder on one line.
+            or a folder heading is missing.
     """
     environment = os.environ | {
         "TERM": "xterm-256color",
@@ -276,6 +275,7 @@ def run_command(folder: Path, *arguments: str | Path) -> str:
         capture_output=True,
         check=False,
         env=environment,
+        input=reply.encode(),
     )
     expected = 2 if command == "check" else 0
     reason = result.stderr.decode(errors="replace").replace("\r\n", "\n").strip()
@@ -286,15 +286,16 @@ def run_command(folder: Path, *arguments: str | Path) -> str:
     console = Console(width=COLUMNS, color_system="standard", legacy_windows=False)
     for label, path, shown in (
         ("\x1b[1mFolder:\x1b[0m ", folder, SHOWN_FOLDER),
+        ("Backup folder: ", folder.parent / "backups", SHOWN_BACKUPS),
         ("Backups, originals and records: ", folder.parent / "backups", SHOWN_BACKUPS),
     ):
         with console.capture() as capture:
             console.print(Text.from_ansi(label).append(str(path)), end="")
         pattern = rf"^{re.escape(capture.get())}$"
         output, count = re.subn(pattern, label + shown, output, flags=re.MULTILINE)
-        if path == folder and not count:
+        if (path == folder or "--apply" in options) and not count:
             raise RuntimeError(
-                f"the output does not name the folder on one line:\n{reason or output}"
+                f"the output does not name the folder for {label!r}:\n{reason or output}"
             )
     return output
 
@@ -408,7 +409,7 @@ def draw_terminal(command: str, output: str = "", *, cursor: bool = False) -> Te
     Args:
         command: The command line, as far as it is typed.
         output: What the command printed, with ANSI colors.
-        cursor: Whether to draw the cursor after the command.
+        cursor: Whether to show the cursor at the end of the last line.
 
     Returns:
         Terminal: The scene, at least as large as a frame, and its lines of text.
@@ -417,7 +418,8 @@ def draw_terminal(command: str, output: str = "", *, cursor: bool = False) -> Te
     rows: list[list[Span]] = [[prompt, (command, COLORS["bold text"], True)]]
     if output:
         rows += [_spans(line) for line in Text.from_ansi(output).split("\n", allow_blank=True)]
-        rows.append([prompt])  # the next prompt, once the command is done
+        if not cursor and not output.endswith("…"):
+            rows.append([prompt])  # the next prompt, once the command is done
     # Room below the last line, so that a view of it can sit above the caption.
     height = max(HEIGHT, _terminal_cell(len(rows), 0)[1] + TERMINAL_PAD + 20 + CAPTION_SPACE)
     scene = Image.new("RGB", (WIDTH * SCALE, math.ceil(height * SCALE)), COLORS["backdrop"])
@@ -439,8 +441,8 @@ def draw_terminal(command: str, output: str = "", *, cursor: bool = False) -> Te
         for text, color, bold in spans:
             _mono(draw, _terminal_cell(row, column), text, color, bold=bold)
             column += len(text)
-        if cursor and row == 0:
-            cell_left, cell_top = _terminal_cell(0, column)
+        if cursor and row == len(rows) - 1:
+            cell_left, cell_top = _terminal_cell(row, column)
             cell = (cell_left, cell_top, cell_left + _char_width(), cell_top + _line_height())
             _rectangle(draw, cell, COLORS["terminal text"])
     lines = ["".join(text for text, _color, _bold in spans) for spans in rows]
@@ -474,6 +476,7 @@ def fit(box: Box, scene: Image.Image, margin: float = 20) -> Box:
 def timeline(
     before: list[tuple[str, int, int]],
     check_output: str,
+    preview: str,
     clean_output: str,
     after: list[tuple[str, int, int]],
 ) -> Iterator[Shot]:
@@ -482,7 +485,8 @@ def timeline(
     Args:
         before: The demo folder's files before the cleanup.
         check_output: What ``check`` printed.
-        clean_output: What ``clean`` printed.
+        preview: What the dry run printed.
+        clean_output: What the confirmed cleanup printed.
         after: The demo folder's files after the cleanup.
 
     Yields:
@@ -510,9 +514,8 @@ def timeline(
         folder,
         fit(thesis, folder),
         1300,
-        move_ms=600,
         marks=(Mark(thesis, "amber"),),
-        caption="Usually the highest number is the latest version. But here?",
+        caption="Which version of the thesis should you keep?",
     )
     yield Shot(
         folder,
@@ -526,80 +529,84 @@ def timeline(
         caption="Copy 2 is newer, but copy 1 is larger.\nKeeping only copy 2 could lose work.",
     )
 
-    caption = "numbered-copies check reads every copy and tests ten rules"
+    caption = "Check the folder against ten rules. No files change."
     yield from _typing(CHECK_COMMAND, caption)
-    check = draw_terminal(CHECK_COMMAND, check_output)
-    yield Shot(check.scene, TOP_VIEW, 1200, caption=caption)
-    flagged, _column = check.find("Flagged groups")
-    group_row, _column = check.find("│ thesis.tex", flagged)
-    kept_row, _column = check.find("<- kept", flagged)
-    _row, copies_column = check.find("Copies (", flagged)
-    _row, rules_column = check.find("Rules ", flagged)
-    copies = check.box(group_row, copies_column - 1, kept_row, rules_column - 2)
-    larger_row, larger_column = check.find("│ (1) ", group_row)
-    kept_column = check.lines[kept_row - 1].index("(2) ")
+    check = draw_terminal(CHECK_COMMAND, _excerpt(check_output, stop="│  4 │"))
+    yield Shot(check.scene, WHOLE_VIEW, 1600, caption=caption)
+
+    thesis_output = _excerpt(check_output, start="Flagged groups", stop="Warned groups")
+    red = draw_terminal(CHECK_COMMAND, thesis_output)
+    first, _ = red.find("Flagged groups")
+    bottom, end = red.find("┘", first)
     yield Shot(
-        check.scene,
-        fit(copies, check.scene),
-        3400,
-        move_ms=660,
-        marks=(
-            Mark(copies, "red"),
-            Mark(check.box(larger_row, larger_column + 2, larger_row, larger_column + 14), "red"),
-            Mark(check.box(kept_row - 1, kept_column, kept_row - 1, kept_column + 12), "amber"),
-        ),
-        caption="The thesis is flagged red because copy 2 has\n"
-        "fewer bytes and characters than copy 1.",
+        red.scene,
+        WHOLE_VIEW,
+        3600,
+        marks=(Mark(red.box(first, 0, bottom, end + 1), "red"),),
+        caption="The thesis is flagged. Copy 2 has fewer bytes\nand characters than copy 1.",
     )
-    warned, _column = check.find("Warned groups")
-    bottom, end = check.find("┘", warned)
-    budget = check.box(warned, 0, bottom, end + 1)
+
+    yellow = draw_terminal(CHECK_COMMAND, _excerpt(check_output, start="Warned groups"))
+    first, _ = yellow.find("Warned groups")
+    bottom, end = yellow.find("┘", first)
     yield Shot(
-        check.scene,
-        fit(budget, check.scene),
+        yellow.scene,
+        WHOLE_VIEW,
         2900,
-        move_ms=600,
-        marks=(Mark(budget, "amber"),),
+        marks=(Mark(yellow.box(first, 0, bottom, end + 1), "amber"),),
         caption="The spreadsheets differ. Size and date alone\n"
         "can't tell you which version to keep.",
     )
-    verdict_row, _column = check.find("Verdict:")
-    _row, verdict_end = check.find("clear groups.", verdict_row)
-    verdict = check.box(verdict_row, 0, verdict_row, verdict_end + len("clear groups."))
+    verdict_row, _ = yellow.find("Verdict:")
+    _, verdict_end = yellow.find("clear groups.", verdict_row)
+    verdict = yellow.box(verdict_row, 0, verdict_row, verdict_end + len("clear groups."))
     yield Shot(
-        check.scene,
-        fit(verdict, check.scene),
-        2600,
-        move_ms=600,
+        yellow.scene,
+        WHOLE_VIEW,
+        2400,
         marks=(Mark(verdict, "red"),),
         caption="Only the meeting notes are clear for cleanup.",
     )
 
-    yield from _typing(CLEAN_COMMAND, "clean leaves the flagged group out with --skip-flagged")
-    clean = draw_terminal(CLEAN_COMMAND, clean_output)
-    plan_row, _column = clean.find("Plan:")
-    table_top, _column = clean.find("┏", plan_row)
-    table_bottom, table_end = clean.find("┘", table_top)
-    plan = clean.box(table_top, 0, table_bottom, table_end + 1)
+    yield from _typing(CLEAN_COMMAND, "Preview cleanup with the flagged group left out.")
+    dry = draw_terminal(CLEAN_COMMAND, _excerpt(preview, start="Plan:"))
+    table_top, _ = dry.find("┏")
+    dry_row, _ = dry.find("Dry run:")
+    plan_box = dry.box(table_top, 0, dry_row, len(dry.lines[dry_row]))
     yield Shot(
-        clean.scene,
-        fit(plan, clean.scene),
-        3200,
-        move_ms=720,
-        marks=(Mark(plan, "green"),),
-        caption="It keeps the highest copy of each clear group\n"
-        "under the plain name and moves the rest to originals/",
+        dry.scene,
+        WHOLE_VIEW,
+        3600,
+        marks=(Mark(plan_box, "green"),),
+        caption="The plan keeps copy 3 and moves the older notes\n"
+        "to originals/. A dry run changes nothing.",
     )
-    done_row, _column = clean.find("1 group cleaned")
-    _row, backups_end = clean.find(SHOWN_BACKUPS, done_row)
-    result = clean.box(done_row, 0, done_row + 1, backups_end + len(SHOWN_BACKUPS))
+
+    yield from _typing(
+        APPLY_COMMAND,
+        "Pause sync and close editors before applying the plan.",
+        start=CLEAN_COMMAND,
+    )
+    # Piped input is not echoed. Show the answer at the real confirmation prompt.
+    plan = _excerpt(clean_output, start="Plan:").splitlines()
+    question = next(i for i, line in enumerate(plan) if "Proceed?" in line)
+    prompt = "\n".join(plan[: question + 1])
+    caption = "Check the backup folder and confirm the moves."
+    confirm = draw_terminal(APPLY_COMMAND, prompt, cursor=True)
+    yield Shot(confirm.scene, WHOLE_VIEW, 3000, caption=caption)
+    answer = prompt + "y"
+    answered = draw_terminal(APPLY_COMMAND, answer, cursor=True)
+    yield Shot(answered.scene, WHOLE_VIEW, 500, transition=False, caption=caption)
+    clean = draw_terminal(APPLY_COMMAND, "\n".join([answer, *plan[question + 1 :]]))
+    done_row, _ = clean.find("1 group cleaned")
+    backup_row, backups_end = clean.find(SHOWN_BACKUPS, done_row)
+    result = clean.box(done_row, 0, backup_row, backups_end + len(SHOWN_BACKUPS))
     yield Shot(
         clean.scene,
-        fit(result, clean.scene),
-        2800,
-        move_ms=600,
+        WHOLE_VIEW,
+        2900,
         marks=(Mark(result, "green"),),
-        caption="Every copy of the meeting notes was backed up first.",
+        caption="Cleanup backed up all four versions first.\nCopy 3 is now meeting-notes.md.",
     )
 
     cleaned = draw_folder(after)
@@ -607,8 +614,6 @@ def timeline(
         cleaned,
         WHOLE_VIEW,
         4000,
-        move_ms=360,
-        fade=True,
         marks=(
             Mark(row_box(after, "budget.xlsx", "budget (1).xlsx"), "amber", "warned", "right"),
             Mark(row_box(after, "meeting-notes.md"), "green", "kept (3)", "right"),
@@ -627,45 +632,98 @@ def render(shots: Iterator[Shot]) -> Iterator[tuple[Image.Image, int]]:
     Yields:
         tuple[Image.Image, int]: A frame and its duration in milliseconds.
     """
-    previous: tuple[Box, Image.Image] | None = None  # the last shot's view and frame
+    first = previous = None
     for shot in shots:
-        if previous is not None:
-            view, frame = previous
-            steps = shot.move_ms // MOVE_FRAME_MS
-            for step in range(1, steps):
-                progress = _ease(step / steps)
-                if shot.fade:
-                    target = _shoot(shot.scene, shot.view, (), shot.caption)
-                    yield Image.blend(frame, target, progress), MOVE_FRAME_MS
-                else:
-                    between = _between(view, shot.view, progress)
-                    yield _shoot(shot.scene, between, (), shot.caption), MOVE_FRAME_MS
         frame = _shoot(shot.scene, shot.view, shot.marks, shot.caption)
-        previous = (shot.view, frame)
+        if previous is None:
+            first = frame
+        elif shot.transition:
+            yield from _transition(previous, frame)
         yield frame, shot.hold_ms
+        previous = frame
+    if first is not None and previous is not None:
+        yield from _transition(previous, first)
 
 
-def _typing(command: str, caption: str) -> Iterator[Shot]:
-    """Yield the shots of typing a command into an empty terminal, one character at a time.
+def _transition(start: Image.Image, end: Image.Image) -> Iterator[tuple[Image.Image, int]]:
+    """Reveal the next view from top to bottom, changing only a narrow band per frame.
+
+    Args:
+        start: The last held frame.
+        end: The next held frame, including its highlights and caption.
+
+    Yields:
+        The intermediate frames and their durations. Rounding absolute frame times
+        keeps millisecond delays in step with a 60 Hz display.
+    """
+    width, height = start.size
+    band = 20
+    mask = Image.new("L", (1, height * 2 + band))
+    mask.paste(Image.linear_gradient("L").resize((1, band)), (0, height))
+    mask.paste(255, (0, height + band, 1, mask.height))
+    for step in range(1, TRANSITION_FRAMES):
+        t = step / TRANSITION_FRAMES
+        eased = t * t * (3 - 2 * t)
+        top = round((1 - eased) * (height + band))
+        strip = mask.crop((0, top, 1, top + height))
+        frame = Image.composite(
+            start, end, strip.resize((width, height), Image.Resampling.NEAREST)
+        )
+        yield frame, round((step + 1) * 1000 / FPS) - round(step * 1000 / FPS)
+
+
+def _excerpt(output: str, *, start: str = "", stop: str = "") -> str:
+    """Keep whole lines of CLI output, marking omitted sections with an ellipsis.
+
+    Args:
+        output: Command output including ANSI colors.
+        start: Text on the first line to show, or empty to start at the top.
+        stop: Text on the first line to omit, or empty to show the rest.
+
+    Returns:
+        The selected lines with their original formatting.
+
+    Raises:
+        ValueError: If a requested section is missing from the command output.
+    """
+    lines = output.splitlines()
+    try:
+        if start:
+            first = next(i for i, line in enumerate(lines) if start in line)
+            lines = ["…", *lines[first:]]
+        if stop:
+            last = next(i for i, line in enumerate(lines) if stop in line)
+            lines = [*lines[:last], "…"]
+    except StopIteration as error:
+        raise ValueError(f"Cannot find demo section from {start!r} to {stop!r}") from error
+    return "\n".join(lines)
+
+
+def _typing(command: str, caption: str, *, start: str = "") -> Iterator[Shot]:
+    """Yield the shots of typing a command, one character at a time.
 
     Args:
         command: The command to type.
         caption: The caption to show meanwhile.
+        start: A previous command recalled before typing more options.
 
     Yields:
         Shot: The next shot.
     """
-    empty = draw_terminal("", cursor=True).scene
-    yield Shot(empty, TOP_VIEW, 300, move_ms=360, fade=True, caption=caption)
-    for typed in range(1, len(command) + 1):
-        hold = 400 if typed == len(command) else TYPE_FRAME_MS
+    yield Shot(draw_terminal(start, cursor=True).scene, WHOLE_VIEW, 300, caption=caption)
+    for typed in range(len(start) + 1, len(command) + 1):
+        hold = 600 if typed == len(command) else TYPE_FRAME_MS
         yield Shot(
-            draw_terminal(command[:typed], cursor=True).scene, TOP_VIEW, hold, caption=caption
+            draw_terminal(command[:typed], cursor=True).scene,
+            WHOLE_VIEW,
+            hold,
+            transition=False,
+            caption=caption,
         )
 
 
 def _shoot(scene: Image.Image, view: Box, marks: tuple[Mark, ...], caption: str) -> Image.Image:
-    """Return one frame: the view of the scene, its marks and its caption.
+    """Draw the view with its marks and caption.
 
     Args:
         scene: The scene.
@@ -704,7 +762,13 @@ def _shoot(scene: Image.Image, view: Box, marks: tuple[Mark, ...], caption: str)
             lefts = {"above": box[2] - width, "left": box[0] - width - 8, "right": box[2] + 8}
             pill = (lefts[mark.side], top, lefts[mark.side] + width, top + 24)
             draw.rounded_rectangle(pill, radius=12, fill=COLORS[mark.color])
-            draw.text((pill[0] + 8, top + 12), mark.label, font=font, fill="white", anchor="lm")
+            draw.text(
+                (pill[0] + 8, top + 12),
+                mark.label,
+                font=font,
+                fill=COLORS["terminal"],
+                anchor="lm",
+            )
     if caption:
         font = _font("ui bold", 21)
         left, top, right, bottom = draw.multiline_textbbox(
@@ -722,39 +786,6 @@ def _shoot(scene: Image.Image, view: Box, marks: tuple[Mark, ...], caption: str)
             spacing=6,
         )
     return frame
-
-
-def _between(start: Box, end: Box, progress: float) -> Box:
-    """Return the view a share of the way from `start` to `end`.
-
-    The center moves evenly and the zoom changes by a constant factor per step, so zooming in
-    and out looks steady.
-
-    Args:
-        start: The view to start from.
-        end: The view to end at.
-        progress: How far along, from 0 to 1.
-
-    Returns:
-        Box: The view in between.
-    """
-    width = (start[2] - start[0]) * ((end[2] - end[0]) / (start[2] - start[0])) ** progress
-    height = width * HEIGHT / WIDTH
-    start_x, start_y = (start[0] + start[2]) / 2, (start[1] + start[3]) / 2
-    end_x, end_y = (end[0] + end[2]) / 2, (end[1] + end[3]) / 2
-    center_x = start_x + (end_x - start_x) * progress
-    center_y = start_y + (end_y - start_y) * progress
-    return (
-        center_x - width / 2,
-        center_y - height / 2,
-        center_x + width / 2,
-        center_y + height / 2,
-    )
-
-
-def _ease(progress: float) -> float:
-    """Return `progress` eased in and out, so a move starts and ends slowly."""
-    return progress * progress * (3 - 2 * progress)
 
 
 def _spans(line: Text) -> list[Span]:
@@ -881,30 +912,6 @@ def _line(draw: ImageDraw.ImageDraw, top: float) -> None:
     _rectangle(draw, (FOLDER_LEFT, top, FOLDER_RIGHT, top + 1), COLORS["window line"])
 
 
-def _palette(frames: list[Image.Image]) -> Image.Image:
-    """Return one palette for every frame, so that colors do not shift from frame to frame.
-
-    Most colors come from the given frames. The marks' and the terminal's colors are added as
-    they are, because they cover too few pixels to survive the reduction otherwise.
-
-    Args:
-        frames: The frames that show longest.
-
-    Returns:
-        Image.Image: A one-pixel image that carries the palette, for ``Image.quantize``.
-    """
-    accents = [COLORS[name] for name in ("amber", "red", "green", "blue", "prompt")]
-    accents += ANSI_COLORS[1:4] + list(ICON_COLORS.values())
-    sample = Image.new("RGB", (WIDTH, HEIGHT * len(frames)))
-    for index, frame in enumerate(frames):
-        sample.paste(frame, (0, index * HEIGHT))
-    reduced = sample.quantize(colors=PALETTE_COLORS - len(accents))
-    colors = (reduced.getpalette() or [])[: 3 * (PALETTE_COLORS - len(accents))]
-    palette = Image.new("P", (1, 1))
-    palette.putpalette(colors + [value for color in accents for value in color])
-    return palette
-
-
 @functools.cache
 def _font(name: str, size: int) -> ImageFont.FreeTypeFont:
     """Return a font of ``FONT_FILES`` in a size.
@@ -925,11 +932,11 @@ def _font(name: str, size: int) -> ImageFont.FreeTypeFont:
     raise FileNotFoundError(f"no font file for {name!r}; add one to FONT_FILES")
 
 
-def run_demo() -> tuple[list[tuple[str, int, int]], str, str, list[tuple[str, int, int]]]:
+def run_demo() -> tuple[list[tuple[str, int, int]], str, str, str, list[tuple[str, int, int]]]:
     """Run the demo commands in a disposable folder.
 
     Returns:
-        The file list before cleanup, the check and clean output, and the final file list.
+        The initial files, check, preview and confirmed cleanup output, and final files.
 
     Raises:
         RuntimeError: If a command fails or its report lacks the folder heading.
@@ -939,27 +946,33 @@ def run_demo() -> tuple[list[tuple[str, int, int]], str, str, list[tuple[str, in
         build_folder(folder)
         before = list_folder(folder)
         check_output = run_command(folder, "check")
+        preview = run_command(folder, "clean", "--skip-flagged")
         backups = folder.parent / "backups"
         clean_output = run_command(
-            folder, "clean", "--skip-flagged", "--apply", "--yes", "--backup-dir", backups
+            folder, "clean", "--skip-flagged", "--apply", "--backup-dir", backups, reply="y\n"
         )
-        return before, check_output, clean_output, list_folder(folder)
+        return before, check_output, preview, clean_output, list_folder(folder)
 
 
 def main() -> None:
     """Run the commands on the demo folder and write the animation."""
-    demo = run_demo()
-    # The frames are drawn twice, first to pick the palette, so that only one is kept in memory
-    # at a time before it is reduced to the palette.
-    shots = timeline(*demo)
-    palette = _palette([frame for frame, duration in render(shots) if duration >= 1000])
     frames: list[Image.Image] = []
     durations: list[int] = []
-    for frame, duration in render(timeline(*demo)):
-        frames.append(frame.quantize(palette=palette, dither=Image.Dither.NONE))
+    for frame, duration in render(timeline(*run_demo())):
+        frames.append(frame)
         durations.append(duration)
-    frames[0].save(OUTPUT, save_all=True, append_images=frames[1:], duration=durations, loop=0)
-    print(f"{OUTPUT}: {len(frames)} frames, {OUTPUT.stat().st_size / 1e6:.1f} MB")
+    frames[0].save(
+        OUTPUT,
+        save_all=True,
+        append_images=frames[1:],
+        duration=durations,
+        loop=0,
+        lossless=True,
+        minimize_size=True,
+        quality=95,
+        method=6,
+    )
+    print(f"{OUTPUT}: {sum(durations) / 1000:.1f} s, {OUTPUT.stat().st_size / 1e6:.1f} MB")
 
 
 if __name__ == "__main__":
