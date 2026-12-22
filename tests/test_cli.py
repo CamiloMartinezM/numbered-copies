@@ -17,7 +17,7 @@ from unittest.mock import Mock, sentinel
 
 import pytest
 from cyclopts import CycloptsError
-from PIL import Image, ImageStat
+from PIL import Image
 from rich.console import Console, ConsoleDimensions
 from rich.prompt import Confirm
 
@@ -3577,22 +3577,49 @@ def test_demo_commands_in_temporary_folder(
     assert not any(temporary.iterdir())
 
 
-def test_demo_transitions_are_smooth_in_both_directions_across_the_loop() -> None:
-    """Two solid views each hold once, with a 60 fps reveal between them and back."""
+def test_demo_scene_changes_fade_the_whole_frame_including_the_loop() -> None:
+    """Two solid views fade uniformly, without a moving boundary across the picture."""
     size = (demo.WIDTH * demo.SCALE, demo.HEIGHT * demo.SCALE)
     dark = demo.Shot(Image.new("RGB", size, "black"), demo.WHOLE_VIEW, 1500)
     light = demo.Shot(Image.new("RGB", size, "white"), demo.WHOLE_VIEW, 2000)
     frames = demo.render(iter([dark, light]))
-    samples = [(ImageStat.Stat(frame).mean[0], delay) for frame, delay in frames]
-    assert [delay for _, delay in samples if delay > 17] == [1500, 2000]
+    samples: list[tuple[int, int]] = []
+    for frame, delay in frames:
+        low, high = frame.getchannel("R").getextrema()
+        assert isinstance(low, int)
+        assert low == high
+        samples.append((low, delay))
+    assert [(value, delay) for value, delay in samples if delay > 17] == [(0, 1500), (255, 2000)]
     turn = samples.index((255, 2000))
     for motion in (samples[1:turn], samples[turn + 1 :]):
         assert all(delay in {16, 17} for _, delay in motion)
-        assert 350 <= sum(delay for _, delay in motion) <= 400
-    brightness = [value for value, _ in samples]
-    assert brightness[0] == 0
-    assert all(a < b for a, b in pairwise(brightness[: turn + 1]))
-    assert all(a > b for a, b in pairwise(brightness[turn:]))
+        assert any(0 < value < 255 for value, _ in motion)
+
+
+def test_demo_closeup_magnifies_the_scene_and_returns_to_the_overview() -> None:
+    """A centered shape grows continuously and shrinks again before the loop."""
+    width, height = demo.WIDTH, demo.HEIGHT
+    scene = Image.new("RGB", (width * demo.SCALE, height * demo.SCALE), "black")
+    w, h = scene.size
+    scene.paste("white", (3 * w // 8, 3 * h // 8, 5 * w // 8, 5 * h // 8))
+    view = (width / 4, height / 4, 3 * width / 4, 3 * height / 4)
+    close = demo.Shot(scene, view, 2500)
+    widths = []
+    for frame, delay in demo.render(iter([close])):
+        # Ignore the soft edge from resampling. A fade or wipe between two
+        # pre-rendered pictures would jump straight to the final width.
+        box = frame.getchannel("R").point(lambda x: 255 if x >= 128 else 0).getbbox()
+        assert box is not None
+        widths.append(box[2] - box[0])
+        if width // 4 < widths[-1] < width // 2:
+            assert delay in {16, 17}
+    assert widths[0] == widths[-1] == width // 4
+    assert max(widths) == width // 2
+    turn = widths.index(width // 2)
+    assert len(set(widths[:turn])) >= 20
+    assert len(set(widths[turn:])) >= 20
+    assert all(a <= b for a, b in pairwise(widths[: turn + 1]))
+    assert all(a >= b for a, b in pairwise(widths[turn:]))
 
 
 def test_demo_rejects_a_different_unwrapped_path(

@@ -1,4 +1,4 @@
-"""Draw ``docs/demo.webp``, the animation at the top of README.md.
+"""Draw ``docs/demo.avif``, the animation at the top of README.md.
 
 The script runs ``check``, a dry run and a confirmed cleanup in a temporary folder. It
 draws excerpts of the real output with the folder shown as ``~/Notes`` and the backup
@@ -23,18 +23,20 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from PIL import Image, ImageDraw, ImageFont
 from rich.console import Console
 from rich.terminal_theme import TerminalTheme
 from rich.text import Text
 
-OUTPUT = Path("docs/demo.webp")
+OUTPUT = Path("docs/demo.avif")
 WIDTH, HEIGHT = 960, 600
 SCALE = 3  # scenes are drawn this many times larger, so zoomed-in frames stay sharp
 CAPTION_SPACE = 96  # pixels at the bottom of a frame that a caption may cover
 FPS = 60
-TRANSITION_FRAMES = 24
+ZOOM_FRAMES = 36
+FADE_FRAMES = 16
 TYPE_FRAME_MS = 30  # one typed character
 COLUMNS = 96  # terminal width the commands print for
 SHOWN_FOLDER = "~/Notes"
@@ -176,13 +178,15 @@ class Mark:
 class Shot:
     """One step of the animation: a scene, the part of it to show, and what to say about it.
 
-    Each view holds for ``hold_ms`` after the transition. Keystrokes appear immediately.
+    A close-up starts and ends at the overview, holding the requested view for
+    ``hold_ms``. Blend changes to the same scene, fade between unrelated scenes
+    and cut directly to each keystroke.
     """
 
     scene: Image.Image
     view: Box
     hold_ms: int
-    transition: bool = True
+    transition: Literal["blend", "fade", "cut"] = "blend"
     marks: tuple[Mark, ...] = ()
     caption: str = ""
 
@@ -513,13 +517,6 @@ def timeline(
     yield Shot(
         folder,
         fit(thesis, folder),
-        1300,
-        marks=(Mark(thesis, "amber"),),
-        caption="Which version of the thesis should you keep?",
-    )
-    yield Shot(
-        folder,
-        fit(thesis, folder),
         3400,
         marks=(
             Mark(thesis, "amber"),
@@ -537,12 +534,15 @@ def timeline(
     thesis_output = _excerpt(check_output, start="Flagged groups", stop="Warned groups")
     red = draw_terminal(CHECK_COMMAND, thesis_output)
     first, _ = red.find("Flagged groups")
-    bottom, end = red.find("┘", first)
+    bottom, _ = red.find("┘", first)
+    _, rules = red.find("Rules ", first)
+    copies = red.box(first, 0, bottom, rules - 1)
     yield Shot(
         red.scene,
-        WHOLE_VIEW,
+        fit(copies, red.scene),
         3600,
-        marks=(Mark(red.box(first, 0, bottom, end + 1), "red"),),
+        transition="fade",
+        marks=(Mark(copies, "red"),),
         caption="The thesis is flagged. Copy 2 has fewer bytes\nand characters than copy 1.",
     )
 
@@ -553,6 +553,7 @@ def timeline(
         yellow.scene,
         WHOLE_VIEW,
         2900,
+        transition="fade",
         marks=(Mark(yellow.box(first, 0, bottom, end + 1), "amber"),),
         caption="The spreadsheets differ. Size and date alone\n"
         "can't tell you which version to keep.",
@@ -562,7 +563,7 @@ def timeline(
     verdict = yellow.box(verdict_row, 0, verdict_row, verdict_end + len("clear groups."))
     yield Shot(
         yellow.scene,
-        WHOLE_VIEW,
+        fit(verdict, yellow.scene),
         2400,
         marks=(Mark(verdict, "red"),),
         caption="Only the meeting notes are clear for cleanup.",
@@ -575,7 +576,7 @@ def timeline(
     plan_box = dry.box(table_top, 0, dry_row, len(dry.lines[dry_row]))
     yield Shot(
         dry.scene,
-        WHOLE_VIEW,
+        fit(plan_box, dry.scene),
         3600,
         marks=(Mark(plan_box, "green"),),
         caption="The plan keeps copy 3 and moves the older notes\n"
@@ -596,7 +597,7 @@ def timeline(
     yield Shot(confirm.scene, WHOLE_VIEW, 3000, caption=caption)
     answer = prompt + "y"
     answered = draw_terminal(APPLY_COMMAND, answer, cursor=True)
-    yield Shot(answered.scene, WHOLE_VIEW, 500, transition=False, caption=caption)
+    yield Shot(answered.scene, WHOLE_VIEW, 500, transition="cut", caption=caption)
     clean = draw_terminal(APPLY_COMMAND, "\n".join([answer, *plan[question + 1 :]]))
     done_row, _ = clean.find("1 group cleaned")
     backup_row, backups_end = clean.find(SHOWN_BACKUPS, done_row)
@@ -614,6 +615,7 @@ def timeline(
         cleaned,
         WHOLE_VIEW,
         4000,
+        transition="fade",
         marks=(
             Mark(row_box(after, "budget.xlsx", "budget (1).xlsx"), "amber", "warned", "right"),
             Mark(row_box(after, "meeting-notes.md"), "green", "kept (3)", "right"),
@@ -634,42 +636,71 @@ def render(shots: Iterator[Shot]) -> Iterator[tuple[Image.Image, int]]:
     """
     first = previous = None
     for shot in shots:
-        frame = _shoot(shot.scene, shot.view, shot.marks, shot.caption)
+        frame = _shoot(shot, WHOLE_VIEW)
         if previous is None:
             first = frame
-        elif shot.transition:
-            yield from _transition(previous, frame)
-        yield frame, shot.hold_ms
+        elif shot.transition != "cut":
+            yield from _fade(previous, frame, through_backdrop=shot.transition == "fade")
+        if shot.view == WHOLE_VIEW:
+            yield frame, shot.hold_ms
+        else:
+            yield frame, 500
+            motion = list(_zoom(shot))
+            yield from motion
+            yield _shoot(shot, shot.view), shot.hold_ms
+            yield from reversed(motion)
+            yield frame, 250
         previous = frame
-    if first is not None and previous is not None:
-        yield from _transition(previous, first)
+    if first is not None and previous is not None and first is not previous:
+        yield from _fade(previous, first, through_backdrop=True)
 
 
-def _transition(start: Image.Image, end: Image.Image) -> Iterator[tuple[Image.Image, int]]:
-    """Reveal the next view from top to bottom, changing only a narrow band per frame.
+def _delay(step: int) -> int:
+    """Round absolute frame times so millisecond delays stay in step with 60 Hz."""
+    return round((step + 1) * 1000 / FPS) - round(step * 1000 / FPS)
+
+
+def _zoom(shot: Shot) -> Iterator[tuple[Image.Image, int]]:
+    """Move from the overview to the selected detail on the full-resolution scene.
+
+    Args:
+        shot: The scene, target view and annotations for this close-up.
+
+    Yields:
+        Intermediate views with the highlights attached to the content and
+        the caption fixed to the screen. The same frames play in reverse on return.
+    """
+    for step in range(1, ZOOM_FRAMES):
+        t = step / ZOOM_FRAMES
+        eased = t * t * (3 - 2 * t)
+        left, top, right, bottom = (
+            a + (b - a) * eased for a, b in zip(WHOLE_VIEW, shot.view, strict=True)
+        )
+        yield _shoot(shot, (left, top, right, bottom)), _delay(step)
+
+
+def _fade(
+    start: Image.Image, end: Image.Image, *, through_backdrop: bool
+) -> Iterator[tuple[Image.Image, int]]:
+    """Fade a whole view at once so unrelated scenes never share the screen.
 
     Args:
         start: The last held frame.
-        end: The next held frame, including its highlights and caption.
+        end: The next held frame.
+        through_backdrop: Fade out before fading in when changing scenes.
 
     Yields:
-        The intermediate frames and their durations. Rounding absolute frame times
-        keeps millisecond delays in step with a 60 Hz display.
+        Intermediate frames with their durations in milliseconds.
     """
-    width, height = start.size
-    band = 20
-    mask = Image.new("L", (1, height * 2 + band))
-    mask.paste(Image.linear_gradient("L").resize((1, band)), (0, height))
-    mask.paste(255, (0, height + band, 1, mask.height))
-    for step in range(1, TRANSITION_FRAMES):
-        t = step / TRANSITION_FRAMES
-        eased = t * t * (3 - 2 * t)
-        top = round((1 - eased) * (height + band))
-        strip = mask.crop((0, top, 1, top + height))
-        frame = Image.composite(
-            start, end, strip.resize((width, height), Image.Resampling.NEAREST)
-        )
-        yield frame, round((step + 1) * 1000 / FPS) - round(step * 1000 / FPS)
+    backdrop = Image.new("RGB", start.size, COLORS["backdrop"]) if through_backdrop else None
+    for step in range(1, FADE_FRAMES):
+        t = step / FADE_FRAMES
+        if backdrop is not None:
+            source = start if t < 0.5 else end
+            frame = Image.blend(backdrop, source, abs(2 * t - 1))
+        else:
+            frame = Image.blend(start, end, t)
+        yield frame, _delay(step)
 
 
 def _excerpt(output: str, *, start: str = "", stop: str = "") -> str:
@@ -710,32 +741,36 @@ def _typing(command: str, caption: str, *, start: str = "") -> Iterator[Shot]:
     Yields:
         Shot: The next shot.
     """
-    yield Shot(draw_terminal(start, cursor=True).scene, WHOLE_VIEW, 300, caption=caption)
+    yield Shot(
+        draw_terminal(start, cursor=True).scene,
+        WHOLE_VIEW,
+        300,
+        transition="fade",
+        caption=caption,
+    )
     for typed in range(len(start) + 1, len(command) + 1):
         hold = 600 if typed == len(command) else TYPE_FRAME_MS
         yield Shot(
             draw_terminal(command[:typed], cursor=True).scene,
             WHOLE_VIEW,
             hold,
-            transition=False,
+            transition="cut",
             caption=caption,
         )
 
 
-def _shoot(scene: Image.Image, view: Box, marks: tuple[Mark, ...], caption: str) -> Image.Image:
+def _shoot(shot: Shot, view: Box) -> Image.Image:
     """Draw the view with its marks and caption.
 
     Args:
-        scene: The scene.
+        shot: The scene, annotations and caption.
         view: The part of the scene to show.
-        marks: Parts of the view to point at.
-        caption: Text for the bottom of the frame.
 
     Returns:
         Image.Image: The frame.
     """
     crop = (view[0] * SCALE, view[1] * SCALE, view[2] * SCALE, view[3] * SCALE)
-    frame = scene.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS, box=crop)
+    frame = shot.scene.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS, box=crop)
     zoom = WIDTH / (view[2] - view[0])
     boxes = [
         (
@@ -744,16 +779,16 @@ def _shoot(scene: Image.Image, view: Box, marks: tuple[Mark, ...], caption: str)
             (mark.box[2] - view[0]) * zoom,
             (mark.box[3] - view[1]) * zoom,
         )
-        for mark in marks
+        for mark in shot.marks
     ]
-    if marks:
+    if shot.marks:
         shade = Image.new("L", frame.size, 140)
         shade_draw = ImageDraw.Draw(shade)
         for box in boxes:
             shade_draw.rounded_rectangle(box, radius=8, fill=0)
         frame = Image.composite(Image.new("RGB", frame.size), frame, shade)
     draw = ImageDraw.Draw(frame, "RGBA")
-    for mark, box in zip(marks, boxes, strict=True):
+    for mark, box in zip(shot.marks, boxes, strict=True):
         draw.rounded_rectangle(box, radius=8, outline=COLORS[mark.color], width=3)
         if mark.label:
             font = _font("ui bold", 15)
@@ -769,7 +804,7 @@ def _shoot(scene: Image.Image, view: Box, marks: tuple[Mark, ...], caption: str)
                 fill=COLORS["terminal"],
                 anchor="lm",
             )
-    if caption:
+    if caption := shot.caption:
         font = _font("ui bold", 21)
         left, top, right, bottom = draw.multiline_textbbox(
             (WIDTH / 2, HEIGHT - 18), caption, font=font, anchor="md", align="center", spacing=6
@@ -966,11 +1001,11 @@ def main() -> None:
         save_all=True,
         append_images=frames[1:],
         duration=durations,
-        loop=0,
-        lossless=True,
-        minimize_size=True,
-        quality=95,
-        method=6,
+        # AVIF reuses detail across moving frames. Keep full color resolution
+        # so colored outlines and terminal text stay sharp.
+        subsampling="4:4:4",
+        quality=65,
+        speed=5,
     )
     print(f"{OUTPUT}: {sum(durations) / 1000:.1f} s, {OUTPUT.stat().st_size / 1e6:.1f} MB")
 

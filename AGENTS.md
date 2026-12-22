@@ -17,7 +17,7 @@ Instructions for anyone, human or coding agent, who changes this repository.
 - `src/numbered_copies/trash_exports.py`: local Remotely Save plan and Drive trash export readers.
 - `src/numbered_copies/review_trash.py`: local evidence for missing and returning notes and one reviewed quarantine or restore.
 - `src/numbered_copies/cli.py`: the `scan`, `check`, `clean`, `merge-folders`, `compare` and `review-trash` commands (cyclopts and rich).
-- `scripts/make_demo.py`: draws `docs/demo.webp`, the animation at the top of README.md, from what `check` and `clean` print for a demo folder.
+- `scripts/make_demo.py`: draws `docs/demo.avif`, the animation at the top of README.md, from what `check` and `clean` print for a demo folder.
 - `.github/workflows/ci.yml`: lint, types and the tests on Linux, macOS and Windows under Python 3.12 to 3.14, with combined coverage and the badges.
 
 ## Safety
@@ -49,7 +49,7 @@ After a change, review the diff against `CODING_STANDARDS.md`, then run:
 
 `tests/test_cli_golden.py` compares what `scan`, `check` and `clean` print with the expected files in `tests/golden`. When an output change is intended, rewrite those files by running that test once with the environment variable `UPDATE_GOLDEN=1` (`UPDATE_GOLDEN=1 uv run pytest tests/test_cli_golden.py`; in PowerShell set `$env:UPDATE_GOLDEN = "1"` first and remove it afterwards), then review their diff like any other change.
 
-When what `check` or `clean` print changes, draw the README animation again with `uv run python scripts/make_demo.py` and look at the new `docs/demo.webp` before committing it.
+When what `check` or `clean` print changes, draw the README animation again with `uv run python scripts/make_demo.py` and inspect `docs/demo.avif`, including the zooms and transitions, before committing it.
 
 CI (`.github/workflows/ci.yml`) runs the checks above on every pull request and every push to `main`. On `main` it also rewrites the `badges` branch, which holds only the test and coverage badges that README.md shows; never base work on that branch.
 
