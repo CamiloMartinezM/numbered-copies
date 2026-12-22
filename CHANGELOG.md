@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The README demo now shows a dry run and confirmation before cleanup. Its animated WebP uses 60 fps transitions and a smaller download (#242).
+- The README demo now shows a dry run and confirmation before cleanup (#242). The animated AVIF zooms in and out at 60 fps and fades between scenes without a downward wipe (#244).
 
 - `clean --apply` now reads back each flushed manifest before publishing it. If the bytes differ, cleanup stops and leaves the empty claim or last valid manifest in place (#236).
 
